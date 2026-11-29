@@ -274,8 +274,8 @@ def test_android_headers_and_body_sync_override_stale_vps_config(isolated_env_an
 
 def test_android_v262_static_contracts():
     gradle_kts = (REPO_ROOT / "android-app/app/build.gradle.kts").read_text(encoding="utf-8")
-    assert "versionCode = 34" in gradle_kts
-    assert 'versionName = "2.6.2"' in gradle_kts
+    assert "versionCode = 36" in gradle_kts
+    assert 'versionName = "2.6.4"' in gradle_kts
 
     overlay_kt = (REPO_ROOT / "android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt").read_text(encoding="utf-8")
     assert "PREF_OVERLAY_ENABLED" in overlay_kt

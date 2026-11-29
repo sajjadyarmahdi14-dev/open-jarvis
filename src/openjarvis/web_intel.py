@@ -18,7 +18,7 @@ logger = logging.getLogger("openjarvis.web_intel")
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 WIKI_USER_AGENT = "JarvisAssistant/2.2 (https://github.com/open-jarvis; support@openjarvis.ai)"
-DEFAULT_TIMEOUT = 8.0
+DEFAULT_TIMEOUT = 3.0
 
 WMO_WEATHER_CODES: Dict[int, tuple[str, str]] = {
     0: ("Clear sky", "آسمان صاف"),

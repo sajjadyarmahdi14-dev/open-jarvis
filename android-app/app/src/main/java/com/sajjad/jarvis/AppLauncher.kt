@@ -281,16 +281,28 @@ object AppLauncher {
                 conn.readTimeout = 6000
                 conn.doOutput = true
 
-                val sb = StringBuilder("[")
-                dynamicAppIndex.forEachIndexed { i, entry ->
-                    val escapedLabel = entry.label.replace("\"", "\\\"")
-                    val variantsJson = entry.bilingualVariants.joinToString(",") { """"${it.replace("\"", "\\\"")}"""" }
-                    sb.append("""{"name":"$escapedLabel","label":"$escapedLabel","pkg":"${entry.packageName}","package":"${entry.packageName}","variants":[$variantsJson]}""")
-                    if (i < dynamicAppIndex.size - 1) sb.append(",")
+                val jsonArray = org.json.JSONArray()
+                val ctrlRegex = Regex("[\\u0000-\\u001F\\u007F]")
+                for (entry in dynamicAppIndex) {
+                    val cleanLabel = entry.label.replace(ctrlRegex, " ").trim()
+                    val cleanPkg = entry.packageName.replace(ctrlRegex, "").trim()
+                    if (cleanPkg.isBlank()) continue
+                    val variantsArr = org.json.JSONArray()
+                    for (v in entry.bilingualVariants) {
+                        val cleanVar = v.replace(ctrlRegex, " ").trim()
+                        if (cleanVar.isNotBlank()) variantsArr.put(cleanVar)
+                    }
+                    val obj = org.json.JSONObject().apply {
+                        put("name", cleanLabel)
+                        put("label", cleanLabel)
+                        put("pkg", cleanPkg)
+                        put("package", cleanPkg)
+                        put("variants", variantsArr)
+                    }
+                    jsonArray.put(obj)
                 }
-                sb.append("]")
 
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(sb.toString()) }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(jsonArray.toString()) }
                 val code = conn.responseCode
                 Log.i(TAG, "syncAppsToServer completed with HTTP $code (${dynamicAppIndex.size} apps synced)")
             } catch (e: Exception) {

@@ -86,7 +86,7 @@ object JarvisHttpClient {
         OkHttpClient.Builder()
             .connectionPool(pool)
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -100,15 +100,17 @@ object JarvisHttpClient {
 
     val chatClient: OkHttpClient by lazy {
         sharedClient.newBuilder()
-            .readTimeout(22, TimeUnit.SECONDS)
+            .readTimeout(26, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(28, TimeUnit.SECONDS)
             .build()
     }
 
     val streamClient: OkHttpClient by lazy {
         sharedClient.newBuilder()
-            .readTimeout(22, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(30, TimeUnit.SECONDS)
             .build()
     }
 
@@ -1078,6 +1080,8 @@ class JarvisVoiceService : Service() {
             val body = JSONObject().apply {
                 put("message", prompt)
                 put("tts", false)
+                put("mode", "voice")
+                put("is_voice", true)
                 put("device_battery", batPct)
                 put("device_charging", isCharging)
             }
@@ -2204,7 +2208,7 @@ class JarvisVoiceService : Service() {
             var call: Call? = null
             var spokenSentences = 0
             try {
-                withTimeout<Unit>(20_000L) {
+                withTimeout<Unit>(25_000L) {
                     val server = getServerUrl()
                     val url = "$server/api/chat/stream"
                     val (batPct, isCharging) = getBatteryTelemetry()
@@ -2213,6 +2217,8 @@ class JarvisVoiceService : Service() {
                     val bodyJson = JSONObject().apply {
                         put("message", prompt)
                         put("tts", false)
+                        put("mode", "voice")
+                        put("is_voice", true)
                         put("device_battery", batPct)
                         put("device_charging", isCharging)
                     }
@@ -2321,6 +2327,8 @@ class JarvisVoiceService : Service() {
             val bodyJson = JSONObject().apply {
                 put("message", prompt)
                 put("tts", false)
+                put("mode", "voice")
+                put("is_voice", true)
                 put("device_battery", batPct)
                 put("device_charging", isCharging)
             }

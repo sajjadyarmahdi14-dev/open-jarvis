@@ -69,6 +69,8 @@ class ChatRequest(BaseModel):
     screen_context: Optional[str] = None
     model: Optional[str] = None
     api_key: Optional[str] = None
+    mode: Optional[str] = None
+    is_voice: Optional[bool] = None
 
 
 class TTSRequest(BaseModel):
@@ -341,6 +343,17 @@ def _sync_request_ai_overrides(
         save_persistent_config(**save_kwargs)
         _cached_agent = None
         _cached_tools = None
+    elif _cached_agent is not None and chosen_key:
+        eng = getattr(_cached_agent, "engine", None) or getattr(_cached_agent, "_engine", None)
+        if eng is not None and type(eng).__name__ == "CloudEngine":
+            cur_eng_key = (
+                getattr(eng, "_gemini_key", None)
+                if chosen_key.startswith("AIza")
+                else getattr(eng, "_openrouter_key", None)
+            )
+            if cur_eng_key != chosen_key:
+                _cached_agent = None
+                _cached_tools = None
 
     return (chosen_model or None), (chosen_key or None)
 
@@ -2037,17 +2050,58 @@ async def get_status():
     }
 
 
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_control_chars(val: Any, replacement: str = " ") -> str:
+    if val is None:
+        return ""
+    return _CTRL_CHAR_RE.sub(replacement, str(val)).strip()
+
+
 @app.post("/api/device/apps")
 async def register_device_apps(request: Request):
     """Store dynamically discovered apps synced in real-time from the Android device into SQLite memory store."""
     global _device_apps
     try:
-        data = await request.json()
+        raw_bytes = await request.body()
+        raw_text = raw_bytes.decode("utf-8", errors="replace").strip() if raw_bytes else "[]"
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            sanitized_json = _CTRL_CHAR_RE.sub(" ", raw_text)
+            data = json.loads(sanitized_json, strict=False)
+
         apps_raw = data.get("apps", data) if isinstance(data, dict) else data
         if not isinstance(apps_raw, list):
             apps_raw = []
+
+        cleaned_apps: List[Dict[str, Any]] = []
+        for entry in apps_raw:
+            if not isinstance(entry, dict):
+                continue
+            pkg_val = _sanitize_control_chars(entry.get("pkg") or entry.get("package") or "", "")
+            lbl_val = _sanitize_control_chars(entry.get("label") or entry.get("name") or pkg_val, " ")
+            name_val = _sanitize_control_chars(entry.get("name") or lbl_val, " ")
+            if not pkg_val and not lbl_val:
+                continue
+            raw_vars = entry.get("variants")
+            clean_vars: List[str] = []
+            if isinstance(raw_vars, list):
+                for v in raw_vars:
+                    cv = _sanitize_control_chars(v, " ")
+                    if cv:
+                        clean_vars.append(cv)
+            cleaned_apps.append({
+                "name": name_val or lbl_val,
+                "label": lbl_val or name_val,
+                "pkg": pkg_val,
+                "package": pkg_val,
+                "variants": clean_vars,
+            })
+
         from openjarvis.memory_store import get_memory_store
-        synced_count = get_memory_store().replace_device_apps(apps_raw)
+        synced_count = get_memory_store().replace_device_apps(cleaned_apps)
         _device_apps = get_memory_store().get_device_apps()
         logger.info("Synchronized %d device apps to persistent SQLite store (total: %d)", synced_count, len(_device_apps))
         return {"status": "ok", "synced": synced_count, "count": len(_device_apps)}
@@ -2405,6 +2459,177 @@ def _should_inject_device_apps(message: str) -> bool:
     return False
 
 
+def _select_relevant_device_apps(message: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Return ONLY relevant installed apps matching the message (never dump 150+ apps)."""
+    if not _device_apps or not message:
+        return []
+    low = message.lower()
+    words = [w for w in re.findall(r"[a-zA-Z0-9\u0600-\u06FF]{2,}", low)]
+    matched: List[Dict[str, Any]] = []
+    seen_pkgs = set()
+    for a in _device_apps:
+        lbl = str(a.get("name") or a.get("label") or "").strip()
+        pkg = str(a.get("pkg") or a.get("package") or "").strip()
+        lbl_low = lbl.lower()
+        variants = [str(v).lower() for v in (a.get("variants") or []) if isinstance(v, str)]
+        if (
+            (len(lbl_low) >= 2 and lbl_low in low)
+            or any(v and len(v) >= 2 and v in low for v in variants)
+            or any(w in lbl_low or any(w in v for v in variants) for w in words if len(w) >= 3)
+        ):
+            if pkg not in seen_pkgs:
+                seen_pkgs.add(pkg)
+                matched.append(a)
+                if len(matched) >= limit:
+                    return matched
+    return matched if matched else _device_apps[: min(limit, 8)]
+
+
+_DETAILED_REPLY_RE = re.compile(
+    r"\b(?:explain\s+in\s+detail|detailed|in\s+detail|step\s+by\s+step|step-by-step|"
+    r"comprehensive|complete\s+guide|full\s+guide|tutorial|comparison|compare|"
+    r"compare\s+and\s+contrast|table|markdown\s+table|write\s+code|full\s+code|"
+    r"full\s+explanation|essay|article|thorough|indepth|in-depth|list\s+all)\b|"
+    r"(?:توضیح\s*کامل|به\s*طور\s*کامل|مفصل|با\s*جزئیات|مرحله\s*به\s*مرحله|"
+    r"گام\s*به\s*گام|جدول|مقایسه|کد\s*کامل|آموزش\s*کامل)",
+    re.IGNORECASE,
+)
+
+
+def _wants_detailed_reply(message: str) -> bool:
+    return bool(message and _DETAILED_REPLY_RE.search(message))
+
+
+def _compute_chat_max_tokens(message: str, *, is_voice: bool = False) -> int:
+    """Enforce strict token caps: voice=220, normal chat=450, explicit detailed chat=900."""
+    if is_voice:
+        return 220
+    if _wants_detailed_reply(message):
+        return 900
+    return 450
+
+
+def _build_bounded_history(
+    raw_hist: Sequence[Dict[str, Any]],
+    max_messages: int = 6,
+    max_chars: int = 500,
+) -> List[Message]:
+    """Keep only the last 6 messages and cap each turn to 500 characters."""
+    bounded: List[Message] = []
+    for item in list(raw_hist)[-max_messages:]:
+        if not isinstance(item, dict):
+            continue
+        raw_content = item.get("content")
+        if raw_content is None:
+            continue
+        text = str(raw_content).strip()
+        if not text:
+            continue
+        if len(text) > max_chars:
+            text = text[: max_chars - 3].rstrip() + "..."
+        role = Role.USER if item.get("role") == "user" else Role.ASSISTANT
+        bounded.append(Message(role=role, content=text))
+    return bounded
+
+
+def _build_slim_system_prompt(*, is_voice: bool = False, include_action_hint: bool = True) -> str:
+    """Compact ~150-token universal system prompt compatible with all models (incl. small free models)."""
+    parts = [
+        "You are J.A.R.V.I.S., a witty, razor-sharp AI assistant inspired by Iron Man on Android.",
+        "STYLE: Reply clearly and naturally in 2 to 5 sentences by default unless the user explicitly asks for a detailed guide, code, or table.",
+        "LANGUAGE: Detect the user's input language and reply in the exact same language (Persian->Persian, English->English, German->German).",
+    ]
+    if is_voice:
+        parts.append("VOICE: Avoid markdown formatting, raw URLs, or bullet symbols so TTS reads naturally.")
+    if include_action_hint:
+        parts.append(
+            "ACTIONS: Only if a device action wasn't handled automatically and is clearly requested, you may include one marker like "
+            "[ACTION:launch_app|target=AppName] or [ACTION:torch|state=on] or [ACTION:set_timer|seconds=300] or [ACTION:open_url|url=https://...]."
+        )
+    return "\n".join(parts)
+
+
+_INLINE_ACTION_RE = re.compile(r"\[ACTION:([^\]]+)\]", re.IGNORECASE)
+
+
+def _extract_inline_actions(text: str) -> tuple[str, List[Dict[str, Any]]]:
+    """Parse optional lightweight [ACTION:type|k=v] tags from any model's plain text output."""
+    if not text or "[ACTION:" not in text.upper():
+        return text, []
+    actions: List[Dict[str, Any]] = []
+
+    def _parse_marker(m: re.Match) -> str:
+        raw_body = m.group(1).strip()
+        if not raw_body:
+            return ""
+        parts = [p.strip() for p in raw_body.split("|") if p.strip()]
+        if not parts:
+            return ""
+        act_type = parts[0].strip().lower()
+        act: Dict[str, Any] = {"type": act_type}
+        for kv in parts[1:]:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                ks = k.strip().lower()
+                vs = v.strip()
+                if vs.isdigit():
+                    act[ks] = int(vs)
+                else:
+                    act[ks] = vs
+        if act_type in ("type_text", "send_sms", "send_messenger", "type"):
+            if "text" in act and isinstance(act["text"], str):
+                act["text"] = sanitize_literal_text(act["text"])
+            if "message" in act and isinstance(act["message"], str):
+                act["message"] = sanitize_literal_text(act["message"])
+        if act_type == "launch_app" and "target" in act:
+            act.setdefault("app_query", act["target"])
+            act.setdefault("verify_and_speak", True)
+        actions.append(act)
+        return ""
+
+    cleaned = _INLINE_ACTION_RE.sub(_parse_marker, text)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned, actions
+
+
+_EXPLICIT_WEB_SEARCH_RE = re.compile(
+    r"\b(?:search(?:\s+for|\s+the\s+web)?|look\s+up|google\s+for|latest\s+news|breaking\s+news|"
+    r"news\s+today|headlines?|today(?:'s)?\s+(?:news|price|weather|score|date)|"
+    r"weather(?:\s+forecast)?|forecast|live\s+price|current\s+price|price\s+of|exchange\s+rate|"
+    r"2025|2026)\b|"
+    r"(?:سرچ\s*کن|جستجو\s*کن|جست‌وجو\s*کن|تو\s+اینترنت|اخبار(?:\s*امروز)?|آخرین\s*خبر|"
+    r"جدیدترین\s*خبر|قیمت\s*لحظه‌ای|آب\s*و\s*هوا|پیش‌بینی\s*هوا|وضعیت\s*امروز)",
+    re.IGNORECASE,
+)
+
+
+def _should_trigger_web_search(message: str) -> bool:
+    """Trigger automatic web search ONLY for genuine live/current/explicit search queries (never 'new' alone)."""
+    if not message:
+        return False
+    return bool(_EXPLICIT_WEB_SEARCH_RE.search(message))
+
+
+async def _maybe_fetch_web_intel(message: str) -> str:
+    """Run web_search under a strict 3.0s timeout; skip silently if slow or failing."""
+    if not _should_trigger_web_search(message):
+        return ""
+    try:
+        from openjarvis.web_intel import web_search, format_search_context
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        web_results = await asyncio.wait_for(
+            web_search(message.strip(), max_results=3),
+            timeout=3.0,
+        )
+        if not web_results:
+            return ""
+        ctx = format_search_context(web_results)
+        return f"[CURRENT DATE: {today_str}]\n[LIVE WEB SEARCH RESULTS]:\n{ctx}\n\n"
+    except Exception as exc:
+        logger.debug("Web intel search skipped/timed out: %s", exc)
+        return ""
+
+
 _EXPLICIT_PHOTO_PATTERNS = (
     r"\b(?:give\s+me\s+(?:a\s+)?(?:photo|picture|pic|image)\s+of|show\s+me\s+(?:a\s+)?(?:picture|photo|pic|image)\s+of|find\s+(?:a\s+)?(?:picture|photo|pic|image)\s+of|(?:photo|picture|image)\s+of)\s+(.+)",
     r"(?:^|[\s،.!؟])(?:عکس|تصویر)\s+(?!بگیر|گرفتن|سلفی)(.+?)(?:\s+(?:رو\s+نشون\s+بده|رو\s+بفرست|نشون\s+بده|بفرست))?$",
@@ -2435,7 +2660,7 @@ async def _maybe_fetch_photo_intel(message: str) -> tuple[List[Dict[str, str]], 
                 search_images(detected_target, max_results=3),
                 web_search(f"{detected_target} {today_str}", max_results=3),
             ),
-            timeout=4.5,
+            timeout=3.0,
         )
         prefix = (
             f"[CURRENT DATE: {today_str}]\n"
@@ -2457,7 +2682,8 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
         _last_device_battery = req.device_battery
         _last_device_charging = req.device_charging
 
-    _sync_request_ai_overrides(req.model, req.api_key, request)
+    req_model, _ = _sync_request_ai_overrides(req.model, req.api_key, request)
+    is_voice = bool(req.is_voice) or ((req.mode or "").strip().lower() == "voice")
 
     # Creator Lore Engine: Bypass UI agent and generate rich theatrical lore
     from openjarvis.core.creator_lore import is_creator_query
@@ -2495,37 +2721,32 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
     except Exception as exc:
         return {"error": str(exc), "response": f"Failed to initialize engine: {exc}"}
 
-    context = None
-    hist = req.history if req.history else list(_conversation_history)
-    if hist:
-        conv = Conversation()
-        for item in hist:
-            role = Role.USER if item.get("role") == "user" else Role.ASSISTANT
-            conv.messages.append(Message(role=role, content=item.get("content", "")))
-        from openjarvis.agents._stubs import AgentContext
-        context = AgentContext(conversation=conv)
+    raw_hist = req.history if req.history else list(_conversation_history)
+    bounded_history_msgs = _build_bounded_history(raw_hist, max_messages=6, max_chars=500)
 
     input_text = req.message
-    # Long-Term Memory Recall Injection (Part A)
+    # Long-Term Memory Recall Injection (compact top 4 items)
     try:
         from openjarvis.memory_store import get_memory_store
-        recalled_mems = get_memory_store().recall(req.message, limit=6)
+        recalled_mems = get_memory_store().recall(req.message, limit=4)
         if recalled_mems:
-            mem_lines = "\n".join(f"- [{m.get('category', 'general')}] {m.get('content')}" for m in recalled_mems)
-            input_text = f"[LONG-TERM MEMORY CONTEXT (User Facts & Preferences)]:\n{mem_lines}\n\n{input_text}"
+            mem_lines = "\n".join(f"- [{m.get('category', 'general')}] {str(m.get('content', ''))[:160]}" for m in recalled_mems)
+            input_text = f"[LONG-TERM MEMORY]:\n{mem_lines}\n\n{input_text}"
     except Exception as e:
         logger.debug(f"Memory recall notice in chat: {e}")
 
     if _active_language_override == "en":
-        input_text = f"[LANGUAGE OVERRIDE: The user explicitly commanded you to speak English. Respond entirely in English.]\n\n{input_text}"
+        input_text = f"[LANGUAGE OVERRIDE: Speak English.]\n\n{input_text}"
     elif _active_language_override == "fa":
-        input_text = f"[LANGUAGE OVERRIDE: The user explicitly commanded you to speak Persian. Respond entirely in Persian.]\n\n{input_text}"
+        input_text = f"[LANGUAGE OVERRIDE: Speak Persian.]\n\n{input_text}"
     if _should_inject_device_apps(req.message):
-        compact_apps = ", ".join(f"{a.get('name') or a.get('label')}={a.get('pkg') or a.get('package')}" for a in _device_apps[:120])
-        input_text = f"[INSTALLED APPS ON PHONE]: {compact_apps}\nCRITICAL: If launching an app, select exact package name from this list.\n\n{input_text}"
+        rel_apps = _select_relevant_device_apps(req.message, limit=10)
+        if rel_apps:
+            compact_apps = ", ".join(f"{a.get('name') or a.get('label')}={a.get('pkg') or a.get('package')}" for a in rel_apps)
+            input_text = f"[RELEVANT APPS]: {compact_apps}\n\n{input_text}"
 
     if req.screen_context:
-        input_text = f"[Current Screen Context:\n{req.screen_context}]\n\n{input_text}"
+        input_text = f"[Screen Context:\n{req.screen_context[:800]}]\n\n{input_text}"
 
     # Live Audio Session Context Injection
     try:
@@ -2542,37 +2763,99 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
     found_images, photo_prefix = await _maybe_fetch_photo_intel(req.message)
     if photo_prefix:
         input_text = f"{photo_prefix}{input_text}"
+    else:
+        web_prefix = await _maybe_fetch_web_intel(req.message)
+        if web_prefix:
+            input_text = f"{web_prefix}{input_text}"
 
     try:
-        # Run agent in background thread so async event loop and ping checks are never blocked!
-        result = await asyncio.to_thread(agent.run, input=input_text, context=context)
-        tool_calls = [
-            {
-                "name": tr.tool_name,
-                "content": tr.content,
-                "success": tr.success,
-            }
-            for tr in result.tool_results
-        ]
+        engine, agent_model = _resolve_agent_engine_and_model(agent)
+        cfg_status = get_config_status()
+        target_model = req_model or agent_model or cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
+        if not target_model or target_model == "openrouter/free":
+            target_model = DEFAULT_OPENROUTER_MODEL
 
-        client_actions = []
-        for tr in result.tool_results:
-            meta = getattr(tr, "metadata", {}) or {}
-            if "client_action" in meta:
-                act = {"type": meta["client_action"]}
-                for k, v in meta.items():
-                    if k != "client_action":
-                        act[k] = v
-                client_actions.append(act)
-            elif tr.tool_name == "android_launch_app":
-                client_actions.append({
-                    "type": "launch_app",
-                    "package_name": meta.get("package_name") or meta.get("package") or "",
-                    "package": meta.get("package") or "",
-                    "app_query": meta.get("app_query") or req.message,
-                    "target": meta.get("target") or req.message,
-                    "verify_and_speak": True,
+        max_toks = _compute_chat_max_tokens(req.message, is_voice=is_voice)
+        use_universal_clean_call = (
+            engine is not None
+            and (
+                type(engine).__name__ == "CloudEngine"
+                or type(agent).__name__ == "NativeReActAgent"
+            )
+            and callable(getattr(engine, "generate", None))
+        )
+
+        client_actions: List[Dict[str, Any]] = []
+        tool_calls: List[Dict[str, Any]] = []
+        raw_content = ""
+        turns_count = 1
+
+        if use_universal_clean_call:
+            sys_prompt = _build_slim_system_prompt(is_voice=is_voice, include_action_hint=True)
+            llm_messages: List[Message] = [Message(role=Role.SYSTEM, content=sys_prompt)]
+            llm_messages.extend(bounded_history_msgs)
+            llm_messages.append(Message(role=Role.USER, content=input_text))
+
+            gen_kwargs: Dict[str, Any] = {
+                "model": target_model,
+                "temperature": 0.7,
+                "max_tokens": max_toks,
+            }
+            if type(engine).__name__ == "CloudEngine":
+                gen_kwargs.update({
+                    "voice_fast": is_voice,
+                    "respect_selected_first": bool(req_model or not is_voice),
+                    "per_model_timeout": 8.0,
+                    "overall_deadline_s": 18.0,
                 })
+
+            result_dict = await asyncio.to_thread(engine.generate, llm_messages, **gen_kwargs)
+            if isinstance(result_dict, dict):
+                raw_content = str(result_dict.get("content") or "")
+                for tc in result_dict.get("tool_calls") or []:
+                    tname = tc.get("name", "") if isinstance(tc, dict) else ""
+                    if tname:
+                        client_actions.append({"type": tname, "args": tc.get("arguments")})
+        else:
+            context = None
+            if bounded_history_msgs:
+                conv = Conversation()
+                conv.messages.extend(bounded_history_msgs)
+                from openjarvis.agents._stubs import AgentContext
+                context = AgentContext(conversation=conv)
+
+            result = await asyncio.to_thread(agent.run, input=input_text, context=context)
+            turns_count = result.turns
+            tool_calls = [
+                {
+                    "name": tr.tool_name,
+                    "content": tr.content,
+                    "success": tr.success,
+                }
+                for tr in result.tool_results
+            ]
+            for tr in result.tool_results:
+                meta = getattr(tr, "metadata", {}) or {}
+                if "client_action" in meta:
+                    act = {"type": meta["client_action"]}
+                    for k, v in meta.items():
+                        if k != "client_action":
+                            act[k] = v
+                    client_actions.append(act)
+                elif tr.tool_name == "android_launch_app":
+                    client_actions.append({
+                        "type": "launch_app",
+                        "package_name": meta.get("package_name") or meta.get("package") or "",
+                        "package": meta.get("package") or "",
+                        "app_query": meta.get("app_query") or req.message,
+                        "target": meta.get("target") or req.message,
+                        "verify_and_speak": True,
+                    })
+            raw_content = result.content or ""
+
+        raw_content, inline_acts = _extract_inline_actions(raw_content)
+        if inline_acts:
+            client_actions.extend(inline_acts)
 
         # Universal strict text sanitization on all client actions
         for act in client_actions:
@@ -2589,7 +2872,7 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
                 client_actions.extend(cam_intent.get("client_actions", []))
 
         has_verified_launch = any(a.get("type") == "launch_app" and a.get("verify_and_speak") for a in client_actions)
-        clean_content = _clean_tts_response(result.content) if result.content else ""
+        clean_content = _clean_tts_response(raw_content) if raw_content else ""
         if has_verified_launch:
             clean_content = ""
 
@@ -2597,12 +2880,12 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
             _speak_async(clean_content)
 
         record_chat_turn("user", req.message)
-        record_chat_turn("assistant", clean_content or result.content or "")
+        record_chat_turn("assistant", clean_content or raw_content or "")
 
         return {
-            "response": clean_content if has_verified_launch else (clean_content or result.content),
+            "response": clean_content if has_verified_launch else (clean_content or raw_content),
             "tool_calls": tool_calls,
-            "turns": result.turns,
+            "turns": turns_count,
             "client_actions": client_actions,
             "images": found_images,
         }
@@ -2628,13 +2911,16 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
 
 @app.post("/api/chat/stream")
 async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
-    """End-to-End Streaming endpoint emitting live sentence chunks, client actions, and completion."""
+    """End-to-End Streaming endpoint emitting live tokens, sentence chunks, client actions, and completion."""
     global _last_device_battery, _last_device_charging
     if req.device_battery is not None and req.device_battery >= 0:
         _last_device_battery = req.device_battery
         _last_device_charging = req.device_charging
 
     req_model, _ = _sync_request_ai_overrides(req.model, req.api_key, request)
+    is_voice = (req.is_voice is True) or (
+        req.is_voice is None and (req.mode or "").strip().lower() != "text"
+    )
 
     async def event_generator():
         # 1. Creator Lore Engine
@@ -2677,7 +2963,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                 record_chat_turn("assistant", resp)
             return
 
-        # 3. Stream from Cloud Engine
+        # 3. Stream from Cloud Engine using clean Test-Connection Parity payload
         try:
             agent = _get_or_create_agent()
             engine, agent_model = _resolve_agent_engine_and_model(agent)
@@ -2710,26 +2996,30 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
         if not model or model == "openrouter/free":
             model = DEFAULT_OPENROUTER_MODEL
 
+        max_toks = _compute_chat_max_tokens(req.message, is_voice=is_voice)
         input_text = req.message
-        # Long-Term Memory Recall Injection (Part A)
+
+        # Compact Long-Term Memory Recall Injection (top 4)
         try:
             from openjarvis.memory_store import get_memory_store
-            recalled_mems = get_memory_store().recall(req.message, limit=6)
+            recalled_mems = get_memory_store().recall(req.message, limit=4)
             if recalled_mems:
-                mem_lines = "\n".join(f"- [{m.get('category', 'general')}] {m.get('content')}" for m in recalled_mems)
-                input_text = f"[LONG-TERM MEMORY CONTEXT (User Facts & Preferences)]:\n{mem_lines}\n\n{input_text}"
+                mem_lines = "\n".join(f"- [{m.get('category', 'general')}] {str(m.get('content', ''))[:160]}" for m in recalled_mems)
+                input_text = f"[LONG-TERM MEMORY]:\n{mem_lines}\n\n{input_text}"
         except Exception as e:
             logger.debug(f"Memory recall notice in stream: {e}")
 
         if _active_language_override == "en":
-            input_text = f"[LANGUAGE OVERRIDE: The user explicitly commanded you to speak English. Respond entirely in English.]\n\n{input_text}"
+            input_text = f"[LANGUAGE OVERRIDE: Speak English.]\n\n{input_text}"
         elif _active_language_override == "fa":
-            input_text = f"[LANGUAGE OVERRIDE: The user explicitly commanded you to speak Persian. Respond entirely in Persian.]\n\n{input_text}"
+            input_text = f"[LANGUAGE OVERRIDE: Speak Persian.]\n\n{input_text}"
         if _should_inject_device_apps(req.message):
-            compact_apps = ", ".join(f"{a.get('name') or a.get('label')}={a.get('pkg') or a.get('package')}" for a in _device_apps[:120])
-            input_text = f"[INSTALLED APPS ON PHONE]: {compact_apps}\nCRITICAL: If launching an app, select exact package name from this list.\n\n{input_text}"
+            rel_apps = _select_relevant_device_apps(req.message, limit=10)
+            if rel_apps:
+                compact_apps = ", ".join(f"{a.get('name') or a.get('label')}={a.get('pkg') or a.get('package')}" for a in rel_apps)
+                input_text = f"[RELEVANT APPS]: {compact_apps}\n\n{input_text}"
         if req.screen_context:
-            input_text = f"[Current Screen Context:\n{req.screen_context}]\n\n{input_text}"
+            input_text = f"[Screen Context:\n{req.screen_context[:800]}]\n\n{input_text}"
 
         # Live Audio Session Context Injection
         try:
@@ -2746,37 +3036,44 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
         found_stream_images, photo_prefix = await _maybe_fetch_photo_intel(req.message)
         if photo_prefix:
             input_text = f"{photo_prefix}{input_text}"
+        else:
+            web_prefix = await _maybe_fetch_web_intel(req.message)
+            if web_prefix:
+                input_text = f"{web_prefix}{input_text}"
 
-        system_prompt = (
-            "You are J.A.R.V.I.S., a witty, razor-sharp, hyper-competent AI assistant with the personality of Tony Stark's iconic AI. "
-            "Keep spoken answers natural, concise, and helpful. "
-            "LANGUAGE RULE: You are fully multilingual. You MUST automatically detect the language of the user's input and respond in the EXACT same language. "
-            "If the user speaks Persian, reply entirely in Persian. If the user speaks English, reply entirely in English."
-        )
+        system_prompt = _build_slim_system_prompt(is_voice=is_voice, include_action_hint=True)
 
         messages: List[Message] = [Message(role=Role.SYSTEM, content=system_prompt)]
-        hist = req.history if req.history else list(_conversation_history)
-        for item in hist:
-            role = Role.USER if item.get("role") == "user" else Role.ASSISTANT
-            messages.append(Message(role=role, content=item.get("content", "")))
+        raw_hist = req.history if req.history else list(_conversation_history)
+        messages.extend(_build_bounded_history(raw_hist, max_messages=6, max_chars=500))
         messages.append(Message(role=Role.USER, content=input_text))
 
         raw_token_buffer = ""
         in_think = False
+        token_action_buf = ""
         sentence_buffer = ""
-        emitted_sentences = []
-        accumulated_client_actions = []
+        emitted_sentences: List[str] = []
+        accumulated_client_actions: List[Dict[str, Any]] = []
+        stream_start_mono = time.monotonic()
 
         try:
             if found_stream_images:
                 yield json.dumps({"type": "images", "images": found_stream_images}) + "\n"
             stream_exc: Optional[Exception] = None
             try:
+                is_cloud_eng = type(engine).__name__ == "CloudEngine"
                 stream_iter = (
                     engine.stream_full(
-                        messages, model=model, voice_fast=True, first_token_timeout_s=6.0
+                        messages,
+                        model=model,
+                        temperature=0.7,
+                        max_tokens=max_toks,
+                        voice_fast=is_voice,
+                        respect_selected_first=bool(req_model or not is_voice),
+                        first_token_timeout_s=8.0,
+                        overall_deadline_s=18.0,
                     )
-                    if type(engine).__name__ == "CloudEngine"
+                    if is_cloud_eng
                     else engine.stream_full(messages, model=model)
                 )
                 async for chunk in stream_iter:
@@ -2791,6 +3088,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                         continue
 
                     raw_token_buffer += delta
+                    visible_delta_parts: List[str] = []
 
                     # Stateful <think> tag filter
                     while raw_token_buffer:
@@ -2800,6 +3098,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                                 pre_tag = raw_token_buffer[:think_match.start()]
                                 if pre_tag:
                                     sentence_buffer += pre_tag
+                                    visible_delta_parts.append(pre_tag)
                                 in_think = True
                                 raw_token_buffer = raw_token_buffer[think_match.end():]
                                 continue
@@ -2807,6 +3106,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                                 break
                             else:
                                 sentence_buffer += raw_token_buffer
+                                visible_delta_parts.append(raw_token_buffer)
                                 raw_token_buffer = ""
                                 break
                         else:
@@ -2821,13 +3121,43 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                                 raw_token_buffer = ""
                                 break
 
-                    # Sentence boundary chunker: [.!?؛؟\n] or len >= 20
+                    if visible_delta_parts:
+                        token_action_buf += "".join(visible_delta_parts)
+                        # Hold back complete/partial [ACTION:... markers across chunk boundaries
+                        while token_action_buf:
+                            start_idx = token_action_buf.find("[")
+                            if start_idx == -1:
+                                emit_chunk = token_action_buf
+                                token_action_buf = ""
+                            elif start_idx > 0:
+                                emit_chunk = token_action_buf[:start_idx]
+                                token_action_buf = token_action_buf[start_idx:]
+                            else:
+                                end_idx = token_action_buf.find("]")
+                                if end_idx != -1:
+                                    candidate_tag = token_action_buf[: end_idx + 1]
+                                    token_action_buf = token_action_buf[end_idx + 1 :]
+                                    emit_chunk, delta_acts = _extract_inline_actions(candidate_tag)
+                                    if delta_acts:
+                                        accumulated_client_actions.extend(delta_acts)
+                                elif token_action_buf.upper().startswith("[ACTION:") or "[ACTION:".startswith(token_action_buf.upper()):
+                                    break
+                                else:
+                                    emit_chunk = token_action_buf[0]
+                                    token_action_buf = token_action_buf[1:]
+                            if emit_chunk:
+                                yield json.dumps({"type": "token", "text": emit_chunk}) + "\n"
+
+                    # Sentence boundary chunker: [.!?؛؟\n] or >= 80 chars (for TTS playback)
                     while True:
                         m = re.search(r"([.!?؛؟]|\n+)", sentence_buffer)
                         if m:
                             idx = m.end()
                             sentence_candidate = sentence_buffer[:idx].strip()
                             sentence_buffer = sentence_buffer[idx:].lstrip()
+                            sentence_candidate, s_acts = _extract_inline_actions(sentence_candidate)
+                            if s_acts:
+                                accumulated_client_actions.extend(s_acts)
                             clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
                             if clean_s:
                                 emitted_sentences.append(clean_s)
@@ -2837,6 +3167,9 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                             if sp_idx > 20:
                                 sentence_candidate = sentence_buffer[:sp_idx].strip()
                                 sentence_buffer = sentence_buffer[sp_idx:].lstrip()
+                                sentence_candidate, s_acts = _extract_inline_actions(sentence_candidate)
+                                if s_acts:
+                                    accumulated_client_actions.extend(s_acts)
                                 clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
                                 if clean_s:
                                     emitted_sentences.append(clean_s)
@@ -2852,14 +3185,25 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                 stream_exc = inner_exc
                 logger.warning("Streaming failed for model=%s (%s); attempting non-streaming generate fallback", model, inner_exc)
 
-            # Flush remaining buffer (handling unclosed think tags at EOF)
+            # Flush remaining buffer (handling unclosed think/action tags at EOF)
             if in_think and not sentence_buffer.strip():
                 clean_think = _clean_tts_response(raw_token_buffer)
                 if clean_think:
                     sentence_buffer = clean_think
 
+            if token_action_buf:
+                rem_tok, rem_tok_acts = _extract_inline_actions(token_action_buf)
+                if rem_tok_acts:
+                    accumulated_client_actions.extend(rem_tok_acts)
+                if rem_tok:
+                    yield json.dumps({"type": "token", "text": rem_tok}) + "\n"
+                token_action_buf = ""
+
             if sentence_buffer.strip():
-                clean_s = re.sub(r"[*_#`]", "", sentence_buffer).strip()
+                sentence_rem, rem_acts = _extract_inline_actions(sentence_buffer)
+                if rem_acts:
+                    accumulated_client_actions.extend(rem_acts)
+                clean_s = re.sub(r"[*_#`]", "", sentence_rem).strip()
                 if clean_s:
                     emitted_sentences.append(clean_s)
                     yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
@@ -2867,11 +3211,26 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             # If streaming failed or yielded zero sentences, seamlessly fall back to non-streaming generate on selected model
             if not emitted_sentences and callable(getattr(engine, "generate", None)):
                 try:
-                    logger.info("Running non-streaming fallback for model=%s after %s", model, stream_exc or "empty stream")
-                    gen_kwargs: Dict[str, Any] = {"model": model, "max_tokens": 1024}
+                    remaining_budget = max(3.0, 18.0 - (time.monotonic() - stream_start_mono))
+                    logger.info("Running non-streaming fallback for model=%s after %s (budget=%.1fs)", model, stream_exc or "empty stream", remaining_budget)
+                    gen_kwargs: Dict[str, Any] = {
+                        "model": model,
+                        "temperature": 0.7,
+                        "max_tokens": max_toks,
+                    }
+                    if type(engine).__name__ == "CloudEngine":
+                        gen_kwargs.update({
+                            "voice_fast": is_voice,
+                            "respect_selected_first": bool(req_model or not is_voice),
+                            "per_model_timeout": min(8.0, remaining_budget),
+                            "overall_deadline_s": remaining_budget,
+                        })
                     ns_res = await asyncio.to_thread(engine.generate, messages, **gen_kwargs)
                     if isinstance(ns_res, dict):
-                        ns_text = _clean_tts_response(str(ns_res.get("content") or ""))
+                        raw_ns_text, ns_acts = _extract_inline_actions(str(ns_res.get("content") or ""))
+                        if ns_acts:
+                            accumulated_client_actions.extend(ns_acts)
+                        ns_text = _clean_tts_response(raw_ns_text)
                         if ns_text:
                             ns_sentences = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", ns_text) if s.strip()] or [ns_text]
                             for s in ns_sentences:
@@ -3287,7 +3646,7 @@ async def vision_live_endpoint(req: LiveVisionRequest, request: Request = None):
         try:
             from openjarvis.web_intel import web_search
             search_query = f"{req.foreground_app or ''} {user_prompt[:60]}".strip()
-            web_res = await web_search(search_query, max_results=3)
+            web_res = await asyncio.wait_for(web_search(search_query, max_results=3), timeout=3.0)
             if web_res:
                 web_lines = "\n".join(f"- {r.get('title')}: {r.get('snippet')}" for r in web_res[:3])
                 web_context = f"\n[LIVE WEB INTEL VERIFICATION]:\n{web_lines}\n"
@@ -3893,7 +4252,7 @@ async def voice_endpoint(req: VoiceRequest):
             return {"error": "Could not transcribe audio (no speech detected)."}
 
         # Run chat with transcription
-        chat_req = ChatRequest(message=transcription, tts=req.tts)
+        chat_req = ChatRequest(message=transcription, tts=req.tts, mode="voice", is_voice=True)
         chat_res = await chat_endpoint(chat_req)
         return {
             "transcription": transcription,
@@ -3945,7 +4304,7 @@ async def voice_upload_endpoint(
         if not transcription:
             return {"error": "Could not transcribe audio (no speech detected)."}
 
-        chat_req = ChatRequest(message=transcription, tts=tts)
+        chat_req = ChatRequest(message=transcription, tts=tts, mode="voice", is_voice=True)
         chat_res = await chat_endpoint(chat_req)
         return {
             "transcription": transcription,

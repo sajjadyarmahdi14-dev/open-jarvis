@@ -406,8 +406,26 @@ def safe_get_list(obj: Any, key: str) -> List[Any]:
     return val if isinstance(val, list) else []
 
 
+def _clean_reasoning_fallback_text(raw: Any) -> str:
+    """Safely extract usable text from reasoning / reasoning_content without crashing on None."""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    import re
+    text = re.sub(r"</?think\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+    if not text:
+        return ""
+    # Prefer the final concise sentences if reasoning rambled through internal thoughts
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines:
+        return lines[-1] if len(lines[-1]) >= 12 else " ".join(lines[-2:]).strip()
+    return text
+
+
 def safe_extract_message_content(data: Any) -> str:
-    """Never-throw safe extractor for LLM message content string."""
+    """Never-throw safe extractor for LLM message content string (with reasoning fallback)."""
     if not isinstance(data, dict):
         return ""
     choices = safe_get_list(data, "choices")
@@ -416,9 +434,14 @@ def safe_extract_message_content(data: Any) -> str:
     first = choices[0] if isinstance(choices[0], dict) else {}
     msg = safe_get_dict(first, "message")
     content = msg.get("content")
-    if content is None:
-        return ""
-    return str(content)
+    if content is not None:
+        s_content = str(content)
+        if s_content.strip():
+            return s_content
+    reasoning_raw = msg.get("reasoning_content")
+    if not reasoning_raw:
+        reasoning_raw = msg.get("reasoning")
+    return _clean_reasoning_fallback_text(reasoning_raw)
 
 
 def safe_extract_tool_calls(data: Any) -> List[Dict[str, Any]]:
@@ -491,9 +514,15 @@ def _should_send_openrouter_reasoning(model_id: str) -> bool:
     if not ml:
         return False
     base = ml.split("/", 1)[-1]
-    if "deepseek-r1" in ml or ":thinking" in ml or "nemotron" in ml:
+    if (
+        "deepseek-r1" in ml
+        or "nemotron" in ml
+        or "qwq" in ml
+        or "thinking" in ml
+        or "reasoner" in ml
+    ):
         return True
-    if base.startswith(("qwq", "o1-", "o3-", "o4-")) or base in ("o1", "o3", "o4"):
+    if base.startswith(("o1-", "o3-", "o4-", "o1:", "o3:", "o4:")) or base in ("o1", "o3", "o4"):
         return True
     return False
 
@@ -501,13 +530,17 @@ def _should_send_openrouter_reasoning(model_id: str) -> bool:
 def _build_minimal_clean_payload(
     model_id: str,
     messages_dicts: List[Dict[str, Any]],
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Construct a bare-minimum non-streaming payload stripped of optional parameters."""
-    return {
+    payload: Dict[str, Any] = {
         "model": model_id,
         "messages": messages_dicts,
         "stream": False,
     }
+    if max_tokens is not None and max_tokens > 0:
+        payload["max_tokens"] = int(max_tokens)
+    return payload
 
 
 FREE_MODEL_FALLBACK_POOL: List[str] = [
@@ -537,7 +570,7 @@ VOICE_FAST_MODEL_POOL: List[str] = [
 
 def _is_reasoning_model_id(model_id: str) -> bool:
     ml = (model_id or "").lower()
-    return any(k in ml for k in ("reasoning", "nemotron", "deepseek-r1", "thinking", ":thinking"))
+    return any(k in ml for k in ("reasoning", "reasoner", "nemotron", "deepseek-r1", "qwq", "thinking", ":thinking"))
 
 
 def _select_candidate_models(
@@ -547,12 +580,13 @@ def _select_candidate_models(
     *,
     voice_fast: bool = False,
     is_async: bool = False,
+    respect_selected_first: bool = False,
 ) -> List[str]:
     """Select prioritized candidate models without blocking async loops on live /models fetches."""
     is_openrouter = "openrouter" in (base_url or "").lower()
     clean_model = "" if not model or model == "openrouter/free" else model
 
-    if voice_fast and is_openrouter:
+    if voice_fast and is_openrouter and not respect_selected_first:
         models_to_try: List[str] = []
         if clean_model and not _is_reasoning_model_id(clean_model):
             models_to_try.append(clean_model)
@@ -575,7 +609,8 @@ def _select_candidate_models(
     )
     models_to_try = [initial_model]
     if is_openrouter:
-        for pm in FREE_MODEL_FALLBACK_POOL:
+        pool = VOICE_FAST_MODEL_POOL if voice_fast else FREE_MODEL_FALLBACK_POOL
+        for pm in pool:
             if pm not in models_to_try and pm != "openrouter/free":
                 models_to_try.append(pm)
         if not is_async:
@@ -593,7 +628,7 @@ def _select_candidate_models(
     models_to_try = [m for m in models_to_try if m != "openrouter/free"]
     if not models_to_try:
         models_to_try = ["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"]
-    return models_to_try[:8] if is_async else models_to_try
+    return models_to_try[:5 if voice_fast else 8] if is_async else models_to_try[:8]
 
 CURATED_FREE_MODELS: List[Dict[str, Any]] = [
     {
@@ -729,7 +764,9 @@ def generate_openai_compat_rest(
         headers.update(extra_headers)
 
     voice_fast = bool(kwargs.pop("voice_fast", False))
-    per_model_timeout = float(kwargs.pop("per_model_timeout", 8.0 if voice_fast else 12.0))
+    respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
+    per_model_timeout = float(kwargs.pop("per_model_timeout", 8.0))
+    overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
     raw_tools = kwargs.pop("tools", None)
     payload: Dict[str, Any] = {
         "model": model,
@@ -752,9 +789,15 @@ def generate_openai_compat_rest(
 
     url = f"{base_url.rstrip('/')}/chat/completions"
     t0 = time.monotonic()
+    overall_deadline = t0 + overall_deadline_s
 
     models_to_try = _select_candidate_models(
-        base_url, api_key, model, voice_fast=voice_fast, is_async=False
+        base_url,
+        api_key,
+        model,
+        voice_fast=voice_fast,
+        is_async=False,
+        respect_selected_first=respect_selected_first,
     )
     initial_model = models_to_try[0]
 
@@ -763,22 +806,27 @@ def generate_openai_compat_rest(
     last_exc = None
     saw_quota = False
     is_real_httpx = isinstance(client, httpx.Client)
+    is_openrouter = "openrouter" in (base_url or "").lower()
 
     for candidate in models_to_try:
+        remaining_budget = overall_deadline - time.monotonic()
+        if remaining_budget <= 0.4:
+            logger.warning("Generate hit %.1fs overall deadline before trying %s", overall_deadline_s, candidate)
+            break
+        attempt_timeout = min(per_model_timeout, remaining_budget)
+
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
-        if _should_send_openrouter_reasoning(candidate):
+        if is_openrouter and _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
-                cand_payload["reasoning"] = {"effort": "none" if voice_fast else "low", "exclude": True}
-            if cand_payload.get("max_tokens", 2500) < 2500:
-                cand_payload["max_tokens"] = 2500
+                cand_payload["reasoning"] = {"effort": "low", "exclude": True}
         else:
             cand_payload.pop("reasoning", None)
 
         def _post_with_kwargs(req_payload: Dict[str, Any]) -> Any:
             pk: Dict[str, Any] = {"json": req_payload, "headers": headers}
             if is_real_httpx:
-                pk["timeout"] = per_model_timeout
+                pk["timeout"] = attempt_timeout
             return client.post(url, **pk)
 
         try:
@@ -789,7 +837,7 @@ def generate_openai_compat_rest(
 
             if resp.status_code in (400, 404, 422):
                 _log_upstream_failure("generate", candidate, resp.status_code, resp_text)
-                minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"])
+                minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"], max_tokens=max_tokens)
                 resp = _post_with_kwargs(minimal_payload)
                 resp_text = _safe_resp_text(resp)
                 if is_quota_status_or_text(resp.status_code, resp_text):
@@ -836,7 +884,7 @@ def generate_openai_compat_rest(
                 saw_quota = True
             if code in (400, 404, 422):
                 try:
-                    minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"])
+                    minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"], max_tokens=max_tokens)
                     retry_resp = _post_with_kwargs(minimal_payload)
                     retry_text = _safe_resp_text(retry_resp)
                     if is_quota_status_or_text(retry_resp.status_code, retry_text):
@@ -959,7 +1007,9 @@ async def stream_full_openai_compat_rest(
         headers.update(extra_headers)
 
     voice_fast = bool(kwargs.pop("voice_fast", False))
-    first_token_timeout_s = max(1.0, float(kwargs.pop("first_token_timeout_s", 6.0)))
+    respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
+    first_token_timeout_s = max(1.0, float(kwargs.pop("first_token_timeout_s", 8.0)))
+    overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
     raw_tools = kwargs.pop("tools", None)
     payload: Dict[str, Any] = {
         "model": model,
@@ -969,12 +1019,6 @@ async def stream_full_openai_compat_rest(
         "stream": True,
         **kwargs,
     }
-    # Optimize TTFT (time-to-first-token) only for known reasoning models
-    if _should_send_openrouter_reasoning(model):
-        if "reasoning" not in payload:
-            payload["reasoning"] = {"effort": "none", "exclude": True}
-        if payload.get("max_tokens", 2500) < 2500:
-            payload["max_tokens"] = 2500
     if raw_tools:
         norm_tools = normalize_openai_tools(raw_tools)
         if norm_tools:
@@ -990,13 +1034,22 @@ async def stream_full_openai_compat_rest(
     accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
 
     models_to_try = _select_candidate_models(
-        base_url, api_key, model, voice_fast=voice_fast, is_async=True
+        base_url,
+        api_key,
+        model,
+        voice_fast=voice_fast,
+        is_async=True,
+        respect_selected_first=respect_selected_first,
     )
 
+    t_start = time.monotonic()
+    overall_deadline = t_start + overall_deadline_s
+    is_openrouter = "openrouter" in (base_url or "").lower()
     stream_started = False
     last_exc = None
     saw_quota = False
     inline_stream_error: Optional[str] = None
+    reasoning_delta_buf: List[str] = []
 
     async def _try_non_streaming_fallback(
         cand_model: str,
@@ -1006,7 +1059,7 @@ async def stream_full_openai_compat_rest(
         post_fn = getattr(async_client, "post", None)
         if not callable(post_fn):
             return None
-        minimal_payload = _build_minimal_clean_payload(cand_model, payload["messages"])
+        minimal_payload = _build_minimal_clean_payload(cand_model, payload["messages"], max_tokens=max_tokens)
         try:
             try:
                 ns_resp = await post_fn(
@@ -1099,6 +1152,12 @@ async def stream_full_openai_compat_rest(
         content = delta.get("content")
         if content is not None and str(content):
             chunks_out.append(StreamChunk(content=str(content)))
+        else:
+            r_delta = delta.get("reasoning_content")
+            if r_delta is None:
+                r_delta = delta.get("reasoning")
+            if r_delta is not None and str(r_delta):
+                reasoning_delta_buf.append(str(r_delta))
 
         delta_tc = safe_get_list(delta, "tool_calls")
         if delta_tc:
@@ -1134,23 +1193,28 @@ async def stream_full_openai_compat_rest(
         return (chunks_out, None)  # type: ignore[return-value]
 
     for candidate in models_to_try:
+        remaining_total = overall_deadline - time.monotonic()
+        if remaining_total <= 0.4:
+            logger.warning("Stream hit %.1fs overall deadline before trying %s", overall_deadline_s, candidate)
+            break
+
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
-        if _should_send_openrouter_reasoning(candidate):
+        if is_openrouter and _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
-                cand_payload["reasoning"] = {"effort": "none", "exclude": True}
-            if cand_payload.get("max_tokens", 2500) < 2500:
-                cand_payload["max_tokens"] = 2500
+                cand_payload["reasoning"] = {"effort": "low", "exclude": True}
         else:
             cand_payload.pop("reasoning", None)
 
         inline_stream_error = None
         should_try_nonstream = False
-        ns_fallback_timeout = max(first_token_timeout_s, 10.0)
+        reasoning_delta_buf.clear()
+        attempt_first_tok = min(first_token_timeout_s, remaining_total)
+        ns_fallback_timeout = min(first_token_timeout_s, max(1.0, overall_deadline - time.monotonic()))
 
         try:
             async with async_client.stream(
-                "POST", url, json=cand_payload, headers=headers, timeout=first_token_timeout_s
+                "POST", url, json=cand_payload, headers=headers, timeout=attempt_first_tok
             ) as resp:
                 if is_quota_status_or_text(resp.status_code):
                     saw_quota = True
@@ -1163,9 +1227,10 @@ async def stream_full_openai_compat_rest(
                         saw_quota = True
                     if looks_like_context_length_error(err_text):
                         raise EngineContextLengthError(f"Context length overflow: {err_text}")
-                    # Immediately retry SAME model with clean minimal non-streaming payload on 400/404/422 or stream failure
-                    if resp.status_code in (400, 404, 422) or not saw_quota:
-                        ns_chunks = await _try_non_streaming_fallback(candidate, ns_fallback_timeout)
+                    # Immediately retry SAME model with bare-minimum non-streaming payload on 400/404/422
+                    if resp.status_code in (400, 404, 422):
+                        rem_ns = min(first_token_timeout_s, max(1.0, overall_deadline - time.monotonic()))
+                        ns_chunks = await _try_non_streaming_fallback(candidate, rem_ns)
                         if ns_chunks:
                             for sc in ns_chunks:
                                 if sc.content or sc.tool_calls:
@@ -1178,7 +1243,7 @@ async def stream_full_openai_compat_rest(
                     break
 
                 # Enforce strict pre-first-token deadline across OpenRouter keepalive comments
-                deadline = time.monotonic() + first_token_timeout_s
+                deadline = min(overall_deadline, time.monotonic() + attempt_first_tok)
                 lines_iter = resp.aiter_lines().__aiter__()
                 got_first_payload = False
                 done_eof = False
@@ -1219,6 +1284,13 @@ async def stream_full_openai_compat_rest(
 
             if stream_started:
                 return
+            # Step C fallback: if stream finished cleanly with reasoning tokens only, recover them safely
+            if reasoning_delta_buf:
+                r_fallback = _clean_reasoning_fallback_text("".join(reasoning_delta_buf))
+                if r_fallback:
+                    stream_started = True
+                    yield StreamChunk(content=r_fallback, finish_reason="stop")
+                    return
             _log_upstream_failure(
                 "stream-empty",
                 candidate,
@@ -1229,11 +1301,13 @@ async def stream_full_openai_compat_rest(
         except (asyncio.TimeoutError, httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError) as exc:
             last_exc = exc
             _log_upstream_failure("stream-exc", candidate, None, str(exc))
-            if not stream_started:
+            # Rotate immediately on timeout per Step D instead of waiting again on timed-out candidate
+            is_timeout = isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException))
+            if not stream_started and not is_timeout and not saw_quota:
                 should_try_nonstream = True
-                ns_fallback_timeout = min(first_token_timeout_s, 5.0) if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)) else max(first_token_timeout_s, 10.0)
+                ns_fallback_timeout = min(first_token_timeout_s, max(1.0, overall_deadline - time.monotonic()))
 
-        if not stream_started and should_try_nonstream and not saw_quota:
+        if not stream_started and should_try_nonstream and not saw_quota and (overall_deadline - time.monotonic()) > 0.5:
             ns_chunks = await _try_non_streaming_fallback(candidate, ns_fallback_timeout)
             if ns_chunks:
                 for sc in ns_chunks:

@@ -528,6 +528,45 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         }
     }
 
+    private fun handleStreamingAssistantToken(
+        delta: String,
+        turnId: String
+    ) {
+        if (delta.isEmpty()) return
+        runOnUiThread {
+            if (turnId.isNotBlank()) {
+                val existingIndex = messagesState.indexOfLast { !it.isUser && it.turnId == turnId }
+                if (existingIndex >= 0) {
+                    val existing = messagesState[existingIndex]
+                    messagesState[existingIndex] = existing.copy(text = existing.text + delta)
+                    return@runOnUiThread
+                }
+            }
+            val cleanStart = delta.trimStart()
+            if (cleanStart.isNotEmpty()) {
+                messagesState.add(ChatMessage(turnId = turnId, isUser = false, text = cleanStart))
+            }
+        }
+    }
+
+    private fun handleStreamingAssistantImages(
+        images: List<ChatImage>,
+        turnId: String
+    ) {
+        if (images.isEmpty()) return
+        runOnUiThread {
+            if (turnId.isNotBlank()) {
+                val existingIndex = messagesState.indexOfLast { !it.isUser && it.turnId == turnId }
+                if (existingIndex >= 0) {
+                    val existing = messagesState[existingIndex]
+                    messagesState[existingIndex] = existing.copy(images = images)
+                    return@runOnUiThread
+                }
+            }
+            messagesState.add(ChatMessage(turnId = turnId, isUser = false, text = "", images = images))
+        }
+    }
+
     private fun handleAssistantMessage(
         response: String,
         turnId: String = "",
@@ -814,7 +853,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                     return@launch
                 }
 
-                val server = serverUrlState.value.removeSuffix("/")
+                val server = serverUrlState.value.trim().removeSuffix("/")
                 val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
                 val currentModel = activeModelState.value.trim().ifBlank {
                     prefs.getString("active_model", "")?.trim() ?: ""
@@ -826,6 +865,8 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                 val body = JSONObject().apply {
                     put("message", clean)
                     put("tts", false)
+                    put("mode", "text")
+                    put("is_voice", false)
                     put("device_battery", batteryPct)
                     put("device_charging", isCharging)
                     if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
@@ -836,6 +877,118 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                     }
                 }
 
+                // 1. Live Token-by-Token Streaming via /api/chat/stream (matching voice responsiveness)
+                var streamedContent = false
+                var receivedTokenDeltas = false
+                val spokenSentenceList = mutableListOf<String>()
+                val chatImages = mutableListOf<ChatImage>()
+
+                val streamReqBuilder = Request.Builder()
+                    .url("$server/api/chat/stream")
+                    .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .addHeader("Accept", "application/x-ndjson, text/event-stream, application/json")
+                if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
+                    streamReqBuilder.addHeader("X-OpenJarvis-Model", currentModel)
+                }
+                if (currentKey.isNotBlank()) {
+                    streamReqBuilder.addHeader("X-OpenJarvis-Api-Key", currentKey)
+                    streamReqBuilder.addHeader("Authorization", "Bearer $currentKey")
+                }
+
+                try {
+                    JarvisHttpClient.streamClient.newCall(streamReqBuilder.build()).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val responseStream = resp.body?.byteStream()
+                            if (responseStream != null) {
+                                responseStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                                    for (rawLine in lines) {
+                                        val line = rawLine.trim()
+                                        if (line.isBlank()) continue
+                                        val jsonStr = if (line.startsWith("data:")) line.removePrefix("data:").trim() else line
+                                        val chunkObj = try { JSONObject(jsonStr) } catch (_: Exception) { null } ?: continue
+                                        val type = chunkObj.optString("type", "")
+                                        when (type) {
+                                            "images" -> {
+                                                val imagesArray = chunkObj.optJSONArray("images")
+                                                if (imagesArray != null) {
+                                                    for (i in 0 until imagesArray.length()) {
+                                                        val imgObj = imagesArray.optJSONObject(i)
+                                                        if (imgObj != null) {
+                                                            val u = imgObj.optString("url")
+                                                            val cap = imgObj.optString("caption")
+                                                            if (u.isNotBlank()) {
+                                                                chatImages.add(ChatImage(url = u, caption = cap))
+                                                            }
+                                                        }
+                                                    }
+                                                    if (chatImages.isNotEmpty()) {
+                                                        handleStreamingAssistantImages(chatImages.toList(), turnId)
+                                                    }
+                                                }
+                                            }
+                                            "token" -> {
+                                                val delta = chunkObj.optString("text", "")
+                                                if (delta.isNotEmpty()) {
+                                                    receivedTokenDeltas = true
+                                                    streamedContent = true
+                                                    handleStreamingAssistantToken(delta, turnId)
+                                                }
+                                            }
+                                            "sentence" -> {
+                                                val sentence = chunkObj.optString("text", "").trim()
+                                                if (sentence.isNotBlank()) {
+                                                    streamedContent = true
+                                                    spokenSentenceList.add(sentence)
+                                                    if (!receivedTokenDeltas) {
+                                                        handleAssistantMessage(sentence, turnId, true, chatImages.toList())
+                                                    }
+                                                    if (!isTtsMutedState.value) {
+                                                        JarvisVoiceService.instance?.enqueueSpeech(sentence)
+                                                    }
+                                                }
+                                            }
+                                            "actions" -> {
+                                                val clientActions = chunkObj.optJSONArray("client_actions")
+                                                if (clientActions != null) {
+                                                    withContext(Dispatchers.Main) {
+                                                        ActionDispatcher.dispatchActions(applicationContext, clientActions) { feedback ->
+                                                            handleAssistantMessage(feedback, turnId, true)
+                                                            if (!isTtsMutedState.value) {
+                                                                JarvisVoiceService.instance?.speakBritish(feedback)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Unit
+                    }
+                } catch (streamEx: Exception) {
+                    Log.w("MainActivity", "Typed stream attempt notice: ${streamEx.message}")
+                }
+
+                if (streamedContent) {
+                    val dt = SystemClock.elapsedRealtime() - startMs
+                    val durStr = if (dt >= 1000L) String.format(Locale.US, "%.1fs", dt / 1000.0) else "${dt}ms"
+                    withContext(Dispatchers.Main) {
+                        lastCommandTraceState.value = "Typed: \"$snippet\" -> AI Stream ($durStr)"
+                        if (chatImages.isNotEmpty()) {
+                            handleStreamingAssistantImages(chatImages.toList(), turnId)
+                        }
+                        isProcessingState.value = false
+                        voiceStateText.value = "STANDBY: Say \"Jarvis\""
+                    }
+                    if (!isTtsMutedState.value && JarvisVoiceService.instance == null && spokenSentenceList.isNotEmpty()) {
+                        speakText(spokenSentenceList.joinToString(" "))
+                    }
+                    return@launch
+                }
+
+                // 2. Fallback to POST /api/chat if stream produced no content
                 val reqBuilder = Request.Builder()
                     .url("$server/api/chat")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -857,7 +1010,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                         val reply = json.optString("response", "Done, sir.")
                         val clientActions = json.optJSONArray("client_actions")
                         val imagesArray = json.optJSONArray("images")
-                        val chatImages = mutableListOf<ChatImage>()
+                        val fallbackImages = mutableListOf<ChatImage>()
                         if (imagesArray != null) {
                             for (i in 0 until imagesArray.length()) {
                                 val imgObj = imagesArray.optJSONObject(i)
@@ -865,7 +1018,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                     val u = imgObj.optString("url")
                                     val cap = imgObj.optString("caption")
                                     if (u.isNotBlank()) {
-                                        chatImages.add(ChatImage(url = u, caption = cap))
+                                        fallbackImages.add(ChatImage(url = u, caption = cap))
                                     }
                                 }
                             }
@@ -873,7 +1026,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
                         withContext(Dispatchers.Main) {
                             lastCommandTraceState.value = "Typed: \"$snippet\" -> AI ($durStr)"
-                            handleAssistantMessage(reply, turnId, false, chatImages)
+                            handleAssistantMessage(reply, turnId, false, fallbackImages)
                             isProcessingState.value = false
                             voiceStateText.value = "STANDBY: Say \"Jarvis\""
                         }

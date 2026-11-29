@@ -423,7 +423,7 @@ class CloudEngine(InferenceEngine):
         self._openrouter_key: str | None = None
         self._openai_key: str | None = None
         self._openai_base_url: str | None = None
-        self._rest_client = httpx.Client(timeout=15.0)
+        self._rest_client = httpx.Client(timeout=20.0)
         self._async_rest_client: httpx.AsyncClient | None = None
         # Gemini thought_signatures: tool_call_id -> signature bytes
         self._thought_sigs: Dict[str, bytes] = {}
@@ -431,7 +431,7 @@ class CloudEngine(InferenceEngine):
 
     def _get_async_rest_client(self) -> httpx.AsyncClient:
         if self._async_rest_client is None or self._async_rest_client.is_closed:
-            timeout = httpx.Timeout(15.0, connect=4.0)
+            timeout = httpx.Timeout(20.0, connect=4.0)
             try:
                 self._async_rest_client = httpx.AsyncClient(http2=True, timeout=timeout)
             except Exception:
@@ -687,7 +687,9 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         voice_fast = bool(kwargs.pop("voice_fast", False))
+        respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
         per_model_timeout = kwargs.pop("per_model_timeout", None)
+        overall_deadline_s = kwargs.pop("overall_deadline_s", None)
         kwargs.pop("first_token_timeout_s", None)
         use_rest = self._openai_client is None or (
             _is_real_openai_sdk_client(self._openai_client)
@@ -701,8 +703,12 @@ class CloudEngine(InferenceEngine):
                 rest_kwargs = dict(kwargs)
                 if voice_fast:
                     rest_kwargs["voice_fast"] = True
+                if respect_selected_first:
+                    rest_kwargs["respect_selected_first"] = True
                 if per_model_timeout is not None:
                     rest_kwargs["per_model_timeout"] = per_model_timeout
+                if overall_deadline_s is not None:
+                    rest_kwargs["overall_deadline_s"] = overall_deadline_s
                 return generate_openai_compat_rest(
                     client=self._rest_client,
                     base_url=base_url,
@@ -1088,7 +1094,9 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         voice_fast = bool(kwargs.pop("voice_fast", False))
+        respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
         per_model_timeout = kwargs.pop("per_model_timeout", None)
+        overall_deadline_s = kwargs.pop("overall_deadline_s", None)
         kwargs.pop("first_token_timeout_s", None)
         use_rest = self._openrouter_client is None or (
             _is_real_openai_sdk_client(self._openrouter_client) and bool(self._openrouter_key)
@@ -1101,8 +1109,12 @@ class CloudEngine(InferenceEngine):
                 rest_kwargs = dict(kwargs)
                 if voice_fast:
                     rest_kwargs["voice_fast"] = True
+                if respect_selected_first:
+                    rest_kwargs["respect_selected_first"] = True
                 if per_model_timeout is not None:
                     rest_kwargs["per_model_timeout"] = per_model_timeout
+                if overall_deadline_s is not None:
+                    rest_kwargs["overall_deadline_s"] = overall_deadline_s
                 return generate_openai_compat_rest(
                     client=self._rest_client,
                     base_url="https://openrouter.ai/api/v1",
@@ -1499,8 +1511,12 @@ class CloudEngine(InferenceEngine):
                 rest_kwargs = dict(kwargs)
                 if voice_fast:
                     rest_kwargs["voice_fast"] = True
+                if respect_selected_first:
+                    rest_kwargs["respect_selected_first"] = True
                 if first_token_timeout_s is not None:
                     rest_kwargs["first_token_timeout_s"] = first_token_timeout_s
+                if overall_deadline_s is not None:
+                    rest_kwargs["overall_deadline_s"] = overall_deadline_s
                 async for chunk in stream_full_openai_compat_rest(
                     async_client=self._get_async_rest_client(),
                     base_url=base_url,
@@ -1969,7 +1985,9 @@ class CloudEngine(InferenceEngine):
                 yield chunk
             return
         voice_fast = bool(kwargs.pop("voice_fast", False))
+        respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
         first_token_timeout_s = kwargs.pop("first_token_timeout_s", None)
+        overall_deadline_s = kwargs.pop("overall_deadline_s", None)
         kwargs.pop("per_model_timeout", None)
         if _is_openrouter_model(model):
             use_rest = (
@@ -1983,8 +2001,12 @@ class CloudEngine(InferenceEngine):
                 rest_kwargs = dict(kwargs)
                 if voice_fast:
                     rest_kwargs["voice_fast"] = True
+                if respect_selected_first:
+                    rest_kwargs["respect_selected_first"] = True
                 if first_token_timeout_s is not None:
                     rest_kwargs["first_token_timeout_s"] = first_token_timeout_s
+                if overall_deadline_s is not None:
+                    rest_kwargs["overall_deadline_s"] = overall_deadline_s
                 async for chunk in stream_full_openai_compat_rest(
                     async_client=self._get_async_rest_client(),
                     base_url="https://openrouter.ai/api/v1",
@@ -2063,8 +2085,12 @@ class CloudEngine(InferenceEngine):
                 rest_kwargs = dict(kwargs)
                 if voice_fast:
                     rest_kwargs["voice_fast"] = True
+                if respect_selected_first:
+                    rest_kwargs["respect_selected_first"] = True
                 if first_token_timeout_s is not None:
                     rest_kwargs["first_token_timeout_s"] = first_token_timeout_s
+                if overall_deadline_s is not None:
+                    rest_kwargs["overall_deadline_s"] = overall_deadline_s
                 async for chunk in stream_full_openai_compat_rest(
                     async_client=self._get_async_rest_client(),
                     base_url=base_url,
