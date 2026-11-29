@@ -156,6 +156,23 @@ class JarvisVoiceService : Service() {
         const val ACTION_STEALTH_LISTEN = "com.sajjad.jarvis.ACTION_STEALTH_LISTEN"
         const val ACTION_SPEAK_TEXT = "com.sajjad.jarvis.VOICE_SPEAK_TEXT"
         const val EXTRA_SPEAK_TEXT = "extra_speak_text"
+        const val ACTION_OVERLAY_SETTINGS_CHANGED = "com.sajjad.jarvis.OVERLAY_SETTINGS_CHANGED"
+        const val EXTRA_OVERLAY_ENABLED = "extra_overlay_enabled"
+        const val EXTRA_OVERLAY_PINNED = "extra_overlay_pinned"
+
+        fun notifyOverlaySettingsChanged(context: Context, overlayEnabled: Boolean, overlayPinned: Boolean) {
+            if (!isServiceRunning) return
+            try {
+                val intent = Intent(context, JarvisVoiceService::class.java).apply {
+                    action = ACTION_OVERLAY_SETTINGS_CHANGED
+                    putExtra(EXTRA_OVERLAY_ENABLED, overlayEnabled)
+                    putExtra(EXTRA_OVERLAY_PINNED, overlayPinned)
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyOverlaySettingsChanged error: ${e.message}")
+            }
+        }
 
         private const val SAMPLE_RATE = 16000
         private const val STANDBY_SILENCE_WINDOW_MS = 3500L // Full 3.5s silence tracker to avoid cutting off natural speech
@@ -563,6 +580,19 @@ class JarvisVoiceService : Service() {
                 triggerStealthListen()
                 return START_STICKY
             }
+            ACTION_OVERLAY_SETTINGS_CHANGED -> {
+                val overlayMgr = JarvisOverlayManager.init(applicationContext)
+                if (intent.hasExtra(EXTRA_OVERLAY_ENABLED)) {
+                    overlayMgr.setOverlayEnabled(intent.getBooleanExtra(EXTRA_OVERLAY_ENABLED, true))
+                }
+                if (intent.hasExtra(EXTRA_OVERLAY_PINNED)) {
+                    overlayMgr.setPinned(intent.getBooleanExtra(EXTRA_OVERLAY_PINNED, false))
+                }
+                if (!intent.hasExtra(EXTRA_OVERLAY_ENABLED) && !intent.hasExtra(EXTRA_OVERLAY_PINNED)) {
+                    overlayMgr.syncPreferencesFromStorage()
+                }
+                return START_STICKY
+            }
             JarvisLocalAudioPlayer.ACTION_LOCAL_MEDIA_CONTROL -> {
                 val cmd = intent.getStringExtra(JarvisLocalAudioPlayer.EXTRA_MEDIA_CMD) ?: ""
                 when (cmd) {
@@ -673,6 +703,47 @@ class JarvisVoiceService : Service() {
         return raw.removeSuffix("/")
     }
 
+    fun getActiveModel(): String {
+        val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val raw = prefs.getString("active_model", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")?.trim()
+            ?: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        return if (raw.isBlank() || raw == "openrouter/free") {
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        } else {
+            raw
+        }
+    }
+
+    private fun applyChatCredentials(bodyJson: JSONObject, reqBuilder: Request.Builder) {
+        val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
+        val activeModel = getActiveModel()
+        if (activeModel.isNotBlank()) {
+            bodyJson.put("model", activeModel)
+            reqBuilder.addHeader("X-OpenJarvis-Model", activeModel)
+        }
+        if (apiKey.isNotBlank()) {
+            bodyJson.put("api_key", apiKey)
+            reqBuilder.addHeader("X-OpenJarvis-Api-Key", apiKey)
+            reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+        }
+    }
+
+    private fun applyChatCredentials(bodyJson: JSONObject, conn: HttpURLConnection) {
+        val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
+        val activeModel = getActiveModel()
+        if (activeModel.isNotBlank()) {
+            bodyJson.put("model", activeModel)
+            conn.setRequestProperty("X-OpenJarvis-Model", activeModel)
+        }
+        if (apiKey.isNotBlank()) {
+            bodyJson.put("api_key", apiKey)
+            conn.setRequestProperty("X-OpenJarvis-Api-Key", apiKey)
+            conn.setRequestProperty("Authorization", "Bearer $apiKey")
+        }
+    }
+
     private fun getBatteryTelemetry(): Pair<Int, Boolean> {
         return try {
             val ifilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
@@ -733,7 +804,6 @@ class JarvisVoiceService : Service() {
                     override fun onMicLevel(level: Float) {
                         broadcastUiUpdate(amplitude = level)
                         serviceListener?.onAmplitudeChanged(level)
-                        JarvisOverlayManager.instance?.updateAmplitude(level)
                     }
 
                     override fun onSpeechStarted() {
@@ -872,9 +942,7 @@ class JarvisVoiceService : Service() {
         isCommandInFlight.set(true)
 
         val turnStartMs = SystemClock.elapsedRealtime()
-        JarvisOverlayManager.instance?.showOverlay()
-        JarvisOverlayManager.instance?.updateText("Thinking...")
-        JarvisOverlayManager.instance?.updateState("thinking")
+        JarvisOverlayManager.instance?.updateState("thinking", "Thinking...")
 
         activeTurnJob = scope.launch {
             try {
@@ -1015,11 +1083,9 @@ class JarvisVoiceService : Service() {
             }
             val reqBuilder = Request.Builder()
                 .url("$server/api/chat")
-                .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .addHeader("Accept", "application/json")
-            val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val apiKey = prefs.getString("api_key", "") ?: ""
-            if (apiKey.isNotBlank()) reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            applyChatCredentials(body, reqBuilder)
+            reqBuilder.post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             JarvisHttpClient.chatClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val respStr = resp.body?.string() ?: ""
@@ -1471,12 +1537,12 @@ class JarvisVoiceService : Service() {
             sendBroadcast(intent)
         } catch (_: Throwable) {}
 
-        // Part A: Update Floating Sci-Fi HUD Overlay
+        // Part A: Update Floating Sci-Fi HUD Overlay (state first so standby updates never re-open via text)
         try {
+            wakeStatus?.let { JarvisOverlayManager.instance?.updateState(it) }
             userText?.let { JarvisOverlayManager.instance?.updateText(it) }
             assistantReply?.let { JarvisOverlayManager.instance?.updateText(it) }
-            wakeStatus?.let { JarvisOverlayManager.instance?.updateState(it) }
-            amplitude?.let { JarvisOverlayManager.instance?.updateAmplitude(it) }
+            amplitude?.let { JarvisOverlayManager.instance?.updateMicLevel(it) }
         } catch (_: Throwable) {}
     }
 
@@ -2034,11 +2100,6 @@ class JarvisVoiceService : Service() {
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 conn.setRequestProperty("Accept", "application/json")
-                val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-                val apiKey = prefs.getString("api_key", "") ?: ""
-                if (apiKey.isNotBlank()) {
-                    conn.setRequestProperty("Authorization", "Bearer $apiKey")
-                }
                 conn.connectTimeout = 8000
                 conn.readTimeout = 20000
                 conn.doOutput = true
@@ -2047,6 +2108,7 @@ class JarvisVoiceService : Service() {
                     put("message", "Screen Content Analysis:\n$screenText\nPlease summarize what is currently on the screen or answer based on it.")
                     put("tts", true)
                 }
+                applyChatCredentials(body, conn)
                 java.io.OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(body.toString()) }
 
                 val code = conn.responseCode
@@ -2119,9 +2181,7 @@ class JarvisVoiceService : Service() {
             serviceListener?.onWakeStateChanged("processing")
             broadcastUiUpdate(wakeStatus = "processing", turnId = turnId)
             updateNotification("J.A.R.V.I.S. Thinking...")
-            JarvisOverlayManager.instance?.showOverlay()
-            JarvisOverlayManager.instance?.updateText("Thinking...")
-            JarvisOverlayManager.instance?.updateState("thinking")
+            JarvisOverlayManager.instance?.updateState("thinking", "Thinking...")
 
             // Verbal filler after 2.4s only if stream hasn't emitted first sentence yet
             fillerJob?.cancel()
@@ -2156,18 +2216,13 @@ class JarvisVoiceService : Service() {
                         put("device_battery", batPct)
                         put("device_charging", isCharging)
                     }
-                    val reqBody = bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
 
                     val reqBuilder = Request.Builder()
                         .url(url)
-                        .post(reqBody)
                         .addHeader("Accept", "application/x-ndjson, text/event-stream, application/json")
-
-                    val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-                    val apiKey = prefs.getString("api_key", "") ?: ""
-                    if (apiKey.isNotBlank()) {
-                        reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-                    }
+                    applyChatCredentials(bodyJson, reqBuilder)
+                    val reqBody = bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                    reqBuilder.post(reqBody)
 
                     val request = reqBuilder.build()
                     val streamCall = JarvisHttpClient.streamClient.newCall(request)
@@ -2269,17 +2324,12 @@ class JarvisVoiceService : Service() {
                 put("device_battery", batPct)
                 put("device_charging", isCharging)
             }
-            val reqBody = bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
             val reqBuilder = Request.Builder()
                 .url("$server/api/chat")
-                .post(reqBody)
                 .addHeader("Accept", "application/json")
-
-            val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val apiKey = prefs.getString("api_key", "") ?: ""
-            if (apiKey.isNotBlank()) {
-                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-            }
+            applyChatCredentials(bodyJson, reqBuilder)
+            val reqBody = bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            reqBuilder.post(reqBody)
             JarvisHttpClient.chatClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val respStr = resp.body?.string() ?: ""

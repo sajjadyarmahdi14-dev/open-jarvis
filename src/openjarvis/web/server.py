@@ -34,7 +34,7 @@ from openjarvis.core.env_config import (
     save_persistent_config,
 )
 from openjarvis.core.events import EventBus
-from openjarvis.core.registry import AgentRegistry, ToolRegistry
+from openjarvis.core.registry import AgentRegistry, EngineRegistry, ToolRegistry
 from openjarvis.core.types import Conversation, Message, Role
 from openjarvis.engine import get_engine
 from openjarvis.intelligence import register_builtin_models
@@ -67,6 +67,8 @@ class ChatRequest(BaseModel):
     device_battery: Optional[int] = None
     device_charging: Optional[bool] = None
     screen_context: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = None
 
 
 class TTSRequest(BaseModel):
@@ -194,7 +196,8 @@ async def run_creator_lore_engine(prompt: str, is_persian: bool) -> str:
 
     try:
         agent = _get_or_create_agent()
-        if agent is not None and getattr(agent, "engine", None) is not None:
+        engine, model_id = _resolve_agent_engine_and_model(agent)
+        if agent is not None and engine is not None:
             lang_instruction = (
                 "به زبان فارسی بسیار غنی، چندبندی (۳ الی ۴ پاراگراف جذاب)، در لحن پیشخدمت وفادار بریتانیایی، بسیار شوخ‌طبعانه"
                 if is_persian
@@ -210,9 +213,9 @@ async def run_creator_lore_engine(prompt: str, is_persian: bool) -> str:
                 f"- Execution: Multi-paragraph, theatrical, witty, avoiding boring 1-line answers, {lang_instruction}."
             )
             res = await asyncio.to_thread(
-                agent.engine.generate,
+                engine.generate,
                 [Message(role=Role.SYSTEM, content=system_prompt), Message(role=Role.USER, content=prompt)],
-                model=agent.model,
+                model=model_id,
                 temperature=0.92,
                 max_tokens=850,
             )
@@ -260,17 +263,112 @@ def record_chat_turn(role: str, content: str) -> None:
         logger.debug(f"Failed to persist chat turn: {e}")
 
 
+def _resolve_agent_engine_and_model(agent: Any) -> tuple[Any, str]:
+    """Safely extract (engine, model) from BaseAgent/NativeReActAgent or test mocks."""
+    if agent is None:
+        return None, DEFAULT_OPENROUTER_MODEL
+    engine = getattr(agent, "engine", None)
+    if engine is None:
+        engine = getattr(agent, "_engine", None)
+    model_id = getattr(agent, "model", None)
+    if not isinstance(model_id, str) or not model_id.strip():
+        model_id = getattr(agent, "_model", None)
+    if not isinstance(model_id, str) or not model_id.strip() or model_id == "openrouter/free":
+        model_id = DEFAULT_OPENROUTER_MODEL
+    return engine, model_id
+
+
+def _is_masked_api_key(key: Optional[str]) -> bool:
+    """Return True if key is empty, placeholder, or masked by get_config_status()."""
+    if not key:
+        return True
+    s = key.strip()
+    if not s or s == "your_gemini_api_key_here":
+        return True
+    if s.startswith("sk-or-...") or s.endswith("..."):
+        return True
+    if "..." in s and len(s) < 28:
+        return True
+    return False
+
+
+def _sync_request_ai_overrides(
+    req_model: Optional[str] = None,
+    req_api_key: Optional[str] = None,
+    request: Optional[Request] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Sync model/api_key supplied by Android body or headers with persistent VPS config."""
+    global _cached_agent, _cached_tools
+
+    header_model = request.headers.get("x-openjarvis-model", "").strip() if request is not None else ""
+    header_key = request.headers.get("x-openjarvis-api-key", "").strip() if request is not None else ""
+    bearer_key = ""
+    if request is not None:
+        auth = request.headers.get("authorization", "")
+        if auth.startswith("Bearer "):
+            bearer_key = auth[7:].strip()
+
+    chosen_model = (req_model or header_model or "").strip()
+    if chosen_model == "openrouter/free":
+        chosen_model = ""
+
+    raw_candidates = [req_api_key, header_key, bearer_key]
+    chosen_key = ""
+    for cand in raw_candidates:
+        if cand and not _is_masked_api_key(cand):
+            chosen_key = cand.strip()
+            break
+
+    save_kwargs: Dict[str, Any] = {}
+    if chosen_key:
+        if chosen_key.startswith("AIza"):
+            if chosen_key != os.environ.get("GEMINI_API_KEY", "").strip():
+                save_kwargs["gemini_api_key"] = chosen_key
+        else:
+            if chosen_key != os.environ.get("OPENROUTER_API_KEY", "").strip():
+                save_kwargs["openrouter_api_key"] = chosen_key
+
+    if chosen_model:
+        current_default = os.environ.get("DEFAULT_MODEL", "").strip()
+        if chosen_model != current_default:
+            save_kwargs["active_model"] = chosen_model
+            if "gemini" in chosen_model.lower():
+                save_kwargs["gemini_model"] = chosen_model
+            else:
+                save_kwargs["openrouter_model"] = chosen_model
+
+    if save_kwargs:
+        save_persistent_config(**save_kwargs)
+        _cached_agent = None
+        _cached_tools = None
+
+    return (chosen_model or None), (chosen_key or None)
+
+
 def _get_or_create_agent():
     """Initialize and cache the Android ReAct agent."""
     global _cached_agent, _cached_tools
-    if _cached_agent is not None:
-        return _cached_agent
-
     load_all_env_and_config()
     cfg_status = get_config_status()
+    desired_model = cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
+    if desired_model == "openrouter/free":
+        desired_model = DEFAULT_OPENROUTER_MODEL
+
+    if _cached_agent is not None:
+        _, cached_model = _resolve_agent_engine_and_model(_cached_agent)
+        if cached_model == desired_model:
+            return _cached_agent
+        _cached_agent = None
 
     config = load_config()
     register_builtin_models()
+
+    if not EngineRegistry.contains("cloud"):
+        try:
+            from openjarvis.engine.cloud import CloudEngine
+            EngineRegistry.register_value("cloud", CloudEngine)
+        except ImportError:
+            pass
 
     resolved = get_engine(config, "cloud")
     if resolved is None:
@@ -284,6 +382,15 @@ def _get_or_create_agent():
     # Trigger registrations
     import openjarvis.agents  # noqa: F401
     import openjarvis.tools  # noqa: F401
+
+    if not AgentRegistry.contains("native_react"):
+        try:
+            from openjarvis.agents.native_react import NativeReActAgent
+            AgentRegistry.register_value("native_react", NativeReActAgent)
+            if not AgentRegistry.contains("react"):
+                AgentRegistry.register_value("react", NativeReActAgent)
+        except ImportError:
+            pass
 
     agent_cls = (
         AgentRegistry.get("react")
@@ -309,13 +416,9 @@ def _get_or_create_agent():
     _cached_tools = tools
     bus = EventBus(record_history=False)
 
-    model = cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
-    if model == "openrouter/free":
-        model = DEFAULT_OPENROUTER_MODEL
-
     agent = agent_cls(
         engine=engine,
-        model=model,
+        model=desired_model,
         tools=tools,
         bus=bus,
         max_turns=config.agent.max_turns,
@@ -1791,21 +1894,27 @@ async def test_connection_endpoint(req: TestConnectionRequest, request: Request)
 
     key = (req.api_key or "").strip()
     if not key:
+        key = request.headers.get("x-openjarvis-api-key", "").strip()
+    if not key:
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
             key = auth_header[7:].strip()
+    if _is_masked_api_key(key):
+        key = ""
 
-    model = (req.model or "").strip()
+    model = (req.model or request.headers.get("x-openjarvis-model", "")).strip()
     if not model or model == "openrouter/free":
         model = os.environ.get("DEFAULT_MODEL") or DEFAULT_OPENROUTER_MODEL
 
-    # If save is requested and key is provided, persist it immediately to .env & config
-    if key and req.save:
-        op_key = None if key.startswith("AIza") else key
-        gem_key = key if key.startswith("AIza") else None
+    # If save is requested and key or model is provided, persist it immediately to .env & config
+    if req.save and (key or model):
+        op_key = None if (not key or key.startswith("AIza")) else key
+        gem_key = key if (key and key.startswith("AIza")) else None
         save_persistent_config(
             openrouter_api_key=op_key,
             gemini_api_key=gem_key,
+            openrouter_model=None if "gemini" in model.lower() else model,
+            gemini_model=model if "gemini" in model.lower() else None,
             active_model=model,
         )
         global _cached_agent, _cached_tools
@@ -2022,7 +2131,8 @@ async def agent_step_endpoint(req: AgentStepRequest):
     # Try LLM UI Planner if engine is active
     try:
         agent = _cached_agent
-        if agent is not None and getattr(agent, "engine", None) is not None:
+        ui_engine, ui_model = _resolve_agent_engine_and_model(agent)
+        if agent is not None and ui_engine is not None:
             compact_ui = []
             for n in parsed_nodes[:40]:
                 lbl = n.get("text", "") or n.get("desc", "")
@@ -2047,9 +2157,9 @@ async def agent_step_endpoint(req: AgentStepRequest):
                 f"Goal: {goal}\nPackage: {pkg}\nStep: {step}\nUI Nodes:\n{ui_repr}"
             )
             llm_res = await asyncio.to_thread(
-                agent.engine.generate,
+                ui_engine.generate,
                 [Message(role=Role.USER, content=prompt)],
-                model=agent.model,
+                model=ui_model,
                 temperature=0.1,
                 max_tokens=150,
             )
@@ -2347,12 +2457,7 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
         _last_device_battery = req.device_battery
         _last_device_charging = req.device_charging
 
-    if request is not None:
-        auth = request.headers.get("authorization", "")
-        if auth.startswith("Bearer "):
-            bearer = auth[7:].strip()
-            if bearer and not os.environ.get("OPENROUTER_API_KEY"):
-                save_persistent_config(openrouter_api_key=bearer)
+    _sync_request_ai_overrides(req.model, req.api_key, request)
 
     # Creator Lore Engine: Bypass UI agent and generate rich theatrical lore
     from openjarvis.core.creator_lore import is_creator_query
@@ -2529,12 +2634,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
         _last_device_battery = req.device_battery
         _last_device_charging = req.device_charging
 
-    if request is not None:
-        auth = request.headers.get("authorization", "")
-        if auth.startswith("Bearer "):
-            bearer = auth[7:].strip()
-            if bearer and not os.environ.get("OPENROUTER_API_KEY"):
-                save_persistent_config(openrouter_api_key=bearer)
+    req_model, _ = _sync_request_ai_overrides(req.model, req.api_key, request)
 
     async def event_generator():
         # 1. Creator Lore Engine
@@ -2580,8 +2680,11 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
         # 3. Stream from Cloud Engine
         try:
             agent = _get_or_create_agent()
-            engine = agent.engine
+            engine, agent_model = _resolve_agent_engine_and_model(agent)
+            if engine is None:
+                raise RuntimeError("Initialized agent has no backing inference engine.")
         except Exception as exc:
+            logger.exception("Failed to initialize AI engine in /api/chat/stream: %s", exc)
             exc_str = str(exc)
             is_fa = any("\u0600" <= c <= "\u06FF" for c in req.message)
             from openjarvis.engine.cloud_rest import (
@@ -2603,8 +2706,8 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             return
 
         cfg_status = get_config_status()
-        model = cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
-        if model == "openrouter/free":
+        model = req_model or agent_model or cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
+        if not model or model == "openrouter/free":
             model = DEFAULT_OPENROUTER_MODEL
 
         input_text = req.message
@@ -2667,79 +2770,87 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
         try:
             if found_stream_images:
                 yield json.dumps({"type": "images", "images": found_stream_images}) + "\n"
-            stream_iter = (
-                engine.stream_full(
-                    messages, model=model, voice_fast=True, first_token_timeout_s=6.0
+            stream_exc: Optional[Exception] = None
+            try:
+                stream_iter = (
+                    engine.stream_full(
+                        messages, model=model, voice_fast=True, first_token_timeout_s=6.0
+                    )
+                    if type(engine).__name__ == "CloudEngine"
+                    else engine.stream_full(messages, model=model)
                 )
-                if type(engine).__name__ == "CloudEngine"
-                else engine.stream_full(messages, model=model)
-            )
-            async for chunk in stream_iter:
-                delta = chunk.content or ""
-                if chunk.tool_calls:
-                    for tc in chunk.tool_calls:
-                        tname = tc.get("name", "")
-                        if tname:
-                            accumulated_client_actions.append({"type": tname, "args": tc.get("arguments")})
+                async for chunk in stream_iter:
+                    delta = chunk.content or ""
+                    if chunk.tool_calls:
+                        for tc in chunk.tool_calls:
+                            tname = tc.get("name", "")
+                            if tname:
+                                accumulated_client_actions.append({"type": tname, "args": tc.get("arguments")})
 
-                if not delta:
-                    continue
+                    if not delta:
+                        continue
 
-                raw_token_buffer += delta
+                    raw_token_buffer += delta
 
-                # Stateful <think> tag filter
-                while raw_token_buffer:
-                    if not in_think:
-                        think_match = re.search(r"<think\b[^>]*>", raw_token_buffer, re.IGNORECASE)
-                        if think_match:
-                            pre_tag = raw_token_buffer[:think_match.start()]
-                            if pre_tag:
-                                sentence_buffer += pre_tag
-                            in_think = True
-                            raw_token_buffer = raw_token_buffer[think_match.end():]
-                            continue
-                        elif re.search(r"<t(?:h(?:i(?:n(?:k)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
-                            break
+                    # Stateful <think> tag filter
+                    while raw_token_buffer:
+                        if not in_think:
+                            think_match = re.search(r"<think\b[^>]*>", raw_token_buffer, re.IGNORECASE)
+                            if think_match:
+                                pre_tag = raw_token_buffer[:think_match.start()]
+                                if pre_tag:
+                                    sentence_buffer += pre_tag
+                                in_think = True
+                                raw_token_buffer = raw_token_buffer[think_match.end():]
+                                continue
+                            elif re.search(r"<t(?:h(?:i(?:n(?:k)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
+                                break
+                            else:
+                                sentence_buffer += raw_token_buffer
+                                raw_token_buffer = ""
+                                break
                         else:
-                            sentence_buffer += raw_token_buffer
-                            raw_token_buffer = ""
-                            break
-                    else:
-                        end_match = re.search(r"</think>", raw_token_buffer, re.IGNORECASE)
-                        if end_match:
-                            in_think = False
-                            raw_token_buffer = raw_token_buffer[end_match.end():]
-                            continue
-                        elif re.search(r"</(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
-                            break
-                        else:
-                            raw_token_buffer = ""
-                            break
+                            end_match = re.search(r"</think>", raw_token_buffer, re.IGNORECASE)
+                            if end_match:
+                                in_think = False
+                                raw_token_buffer = raw_token_buffer[end_match.end():]
+                                continue
+                            elif re.search(r"</(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
+                                break
+                            else:
+                                raw_token_buffer = ""
+                                break
 
-                # Sentence boundary chunker: [.!?؛؟\n] or len >= 20
-                while True:
-                    m = re.search(r"([.!?؛؟]|\n+)", sentence_buffer)
-                    if m:
-                        idx = m.end()
-                        sentence_candidate = sentence_buffer[:idx].strip()
-                        sentence_buffer = sentence_buffer[idx:].lstrip()
-                        clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
-                        if clean_s:
-                            emitted_sentences.append(clean_s)
-                            yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
-                    elif len(sentence_buffer) >= 80:
-                        sp_idx = sentence_buffer.rfind(" ")
-                        if sp_idx > 20:
-                            sentence_candidate = sentence_buffer[:sp_idx].strip()
-                            sentence_buffer = sentence_buffer[sp_idx:].lstrip()
+                    # Sentence boundary chunker: [.!?؛؟\n] or len >= 20
+                    while True:
+                        m = re.search(r"([.!?؛؟]|\n+)", sentence_buffer)
+                        if m:
+                            idx = m.end()
+                            sentence_candidate = sentence_buffer[:idx].strip()
+                            sentence_buffer = sentence_buffer[idx:].lstrip()
                             clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
                             if clean_s:
                                 emitted_sentences.append(clean_s)
                                 yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
+                        elif len(sentence_buffer) >= 80:
+                            sp_idx = sentence_buffer.rfind(" ")
+                            if sp_idx > 20:
+                                sentence_candidate = sentence_buffer[:sp_idx].strip()
+                                sentence_buffer = sentence_buffer[sp_idx:].lstrip()
+                                clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
+                                if clean_s:
+                                    emitted_sentences.append(clean_s)
+                                    yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
+                            else:
+                                break
                         else:
                             break
-                    else:
-                        break
+            except Exception as inner_exc:
+                from openjarvis.engine.cloud_rest import is_quota_status_or_text
+                if is_quota_status_or_text(None, str(inner_exc)):
+                    raise
+                stream_exc = inner_exc
+                logger.warning("Streaming failed for model=%s (%s); attempting non-streaming generate fallback", model, inner_exc)
 
             # Flush remaining buffer (handling unclosed think tags at EOF)
             if in_think and not sentence_buffer.strip():
@@ -2752,6 +2863,33 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                 if clean_s:
                     emitted_sentences.append(clean_s)
                     yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
+
+            # If streaming failed or yielded zero sentences, seamlessly fall back to non-streaming generate on selected model
+            if not emitted_sentences and callable(getattr(engine, "generate", None)):
+                try:
+                    logger.info("Running non-streaming fallback for model=%s after %s", model, stream_exc or "empty stream")
+                    gen_kwargs: Dict[str, Any] = {"model": model, "max_tokens": 1024}
+                    ns_res = await asyncio.to_thread(engine.generate, messages, **gen_kwargs)
+                    if isinstance(ns_res, dict):
+                        ns_text = _clean_tts_response(str(ns_res.get("content") or ""))
+                        if ns_text:
+                            ns_sentences = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", ns_text) if s.strip()] or [ns_text]
+                            for s in ns_sentences:
+                                emitted_sentences.append(s)
+                                yield json.dumps({"type": "sentence", "text": s}) + "\n"
+                        for tc in ns_res.get("tool_calls") or []:
+                            tname = tc.get("name", "") if isinstance(tc, dict) else ""
+                            if tname:
+                                accumulated_client_actions.append({"type": tname, "args": tc.get("arguments")})
+                except Exception as ns_exc:
+                    from openjarvis.engine.cloud_rest import is_quota_status_or_text
+                    if is_quota_status_or_text(None, str(ns_exc)):
+                        raise
+                    logger.warning("Non-streaming fallback failed for model=%s: %s", model, ns_exc)
+                    if stream_exc is not None:
+                        raise ns_exc from stream_exc
+            elif stream_exc is not None and not emitted_sentences:
+                raise stream_exc
 
             if not emitted_sentences:
                 is_fa = any("\u0600" <= c <= "\u06FF" for c in req.message)
@@ -3445,11 +3583,12 @@ async def _generate_companion_llm(
 
     try:
         agent = _get_or_create_agent()
-        if agent is not None and getattr(agent, "engine", None) is not None:
+        comp_engine, comp_model = _resolve_agent_engine_and_model(agent)
+        if agent is not None and comp_engine is not None:
             res = await asyncio.to_thread(
-                agent.engine.generate,
+                comp_engine.generate,
                 messages,
-                model=agent.model,
+                model=comp_model,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )

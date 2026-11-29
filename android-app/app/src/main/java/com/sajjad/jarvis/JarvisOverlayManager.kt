@@ -17,22 +17,237 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.Locale
+
+/**
+ * Pure-Kotlin state machine governing Floating HUD visibility, auto-hide, pinning,
+ * master enable switch, and mic-level updates. Unit-tested directly on JVM.
+ */
+class OverlayVisibilityStateMachine(
+    overlayEnabled: Boolean = true,
+    overlayPinned: Boolean = false
+) {
+    enum class OverlayAction {
+        SHOW,
+        SCHEDULE_AUTO_HIDE,
+        HIDE_IMMEDIATE,
+        KEEP_AS_IS
+    }
+
+    companion object {
+        const val STANDBY_AUTO_HIDE_MS = 2500L
+
+        private val STANDBY_STATES = setOf(
+            "standby",
+            "paused",
+            "sleep",
+            "sleeping",
+            "idle",
+            "active",
+            "muted",
+            "listening_wake"
+        )
+
+        fun isStandbyState(state: String): Boolean {
+            return state.trim().lowercase(Locale.ROOT) in STANDBY_STATES
+        }
+    }
+
+    var overlayEnabled: Boolean = overlayEnabled
+        private set
+    var overlayPinned: Boolean = overlayPinned
+        private set
+    var isMainActivityForeground: Boolean = false
+        private set
+    var isVisible: Boolean = false
+        private set
+    var currentState: String = "standby"
+        private set
+    var autoHideScheduled: Boolean = false
+        private set
+    var manuallyDismissedInStandby: Boolean = false
+        private set
+
+    fun onStateUpdate(rawState: String): OverlayAction {
+        val norm = rawState.trim().lowercase(Locale.ROOT).ifBlank { "standby" }
+        currentState = norm
+
+        if (!overlayEnabled || isMainActivityForeground) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+
+        if (isStandbyState(norm)) {
+            if (overlayPinned && !manuallyDismissedInStandby) {
+                isVisible = true
+                autoHideScheduled = false
+                return OverlayAction.SHOW
+            }
+            if (isVisible) {
+                if (!autoHideScheduled) {
+                    autoHideScheduled = true
+                    return OverlayAction.SCHEDULE_AUTO_HIDE
+                }
+                // Never reset or cancel an active standby auto-hide timer on repeated updates
+                return OverlayAction.KEEP_AS_IS
+            }
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+
+        // Active conversation / thinking / speaking / vision / recording state
+        manuallyDismissedInStandby = false
+        autoHideScheduled = false
+        isVisible = true
+        return OverlayAction.SHOW
+    }
+
+    fun onMicLevel(): Boolean {
+        // Never show overlay or alter auto-hide timers on mic amplitude ticks
+        return isVisible && overlayEnabled && !isMainActivityForeground
+    }
+
+    fun onOverlayEnabledChanged(enabled: Boolean): OverlayAction {
+        overlayEnabled = enabled
+        if (!enabled) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        manuallyDismissedInStandby = false
+        if (isMainActivityForeground) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        if (isStandbyState(currentState)) {
+            return if (overlayPinned) {
+                isVisible = true
+                autoHideScheduled = false
+                OverlayAction.SHOW
+            } else {
+                isVisible = false
+                autoHideScheduled = false
+                OverlayAction.HIDE_IMMEDIATE
+            }
+        }
+        isVisible = true
+        autoHideScheduled = false
+        return OverlayAction.SHOW
+    }
+
+    fun onPinnedChanged(pinned: Boolean): OverlayAction {
+        overlayPinned = pinned
+        if (!overlayEnabled || isMainActivityForeground) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        if (pinned) {
+            manuallyDismissedInStandby = false
+            autoHideScheduled = false
+            isVisible = true
+            return OverlayAction.SHOW
+        }
+        if (isStandbyState(currentState)) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        return OverlayAction.KEEP_AS_IS
+    }
+
+    fun onMainActivityForegroundChanged(foreground: Boolean): OverlayAction {
+        isMainActivityForeground = foreground
+        if (foreground || !overlayEnabled) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        if (isStandbyState(currentState)) {
+            return if (overlayPinned && !manuallyDismissedInStandby) {
+                isVisible = true
+                autoHideScheduled = false
+                OverlayAction.SHOW
+            } else {
+                isVisible = false
+                autoHideScheduled = false
+                OverlayAction.HIDE_IMMEDIATE
+            }
+        }
+        isVisible = true
+        autoHideScheduled = false
+        return OverlayAction.SHOW
+    }
+
+    fun onManualDismiss(): OverlayAction {
+        manuallyDismissedInStandby = true
+        isVisible = false
+        autoHideScheduled = false
+        return OverlayAction.HIDE_IMMEDIATE
+    }
+
+    fun onAutoHideFired(): OverlayAction {
+        if (overlayEnabled && !isMainActivityForeground && overlayPinned && !manuallyDismissedInStandby) {
+            autoHideScheduled = false
+            return OverlayAction.KEEP_AS_IS
+        }
+        isVisible = false
+        autoHideScheduled = false
+        return OverlayAction.HIDE_IMMEDIATE
+    }
+
+    fun onTextUpdate(): OverlayAction {
+        if (!overlayEnabled || isMainActivityForeground) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        if (isStandbyState(currentState) && (!overlayPinned || manuallyDismissedInStandby)) {
+            return OverlayAction.KEEP_AS_IS
+        }
+        autoHideScheduled = false
+        isVisible = true
+        return OverlayAction.SHOW
+    }
+
+    fun onExplicitShowRequest(): OverlayAction {
+        if (!overlayEnabled || isMainActivityForeground) {
+            isVisible = false
+            autoHideScheduled = false
+            return OverlayAction.HIDE_IMMEDIATE
+        }
+        if (isStandbyState(currentState) && !overlayPinned) {
+            return OverlayAction.KEEP_AS_IS
+        }
+        manuallyDismissedInStandby = false
+        autoHideScheduled = false
+        isVisible = true
+        return OverlayAction.SHOW
+    }
+}
 
 /**
  * Pillar 3: Rock-Solid Floating Live HUD Overlay
  *
- * Main-thread serialized, persistent WindowManager overlay with zero animation/timer race conditions.
- * Attached ONCE to WindowManager and toggled via View.VISIBLE / View.GONE.
- * Remains visible throughout LISTENING, ACTIVE_CONVERSATION, THINKING, SPEAKING, and AGENT_WORKING.
+ * Main-thread serialized, persistent WindowManager overlay with strict state machine:
+ * - Honors `overlay_enabled` (default true) and `overlay_pinned` (default false)
+ * - NEVER shows on STANDBY when unpinned; schedules a single un-resettable 2500ms auto-hide when transitioning to STANDBY
+ * - `updateMicLevel` only animates when visible and never calls show() or cancels auto-hide
+ * - Supports instant hide on Settings toggle and swipe-up / X dismiss at any time
  */
 class JarvisOverlayManager(private val context: Context) {
 
     companion object {
         private const val TAG = "JarvisOverlayManager"
+        const val PREF_OVERLAY_ENABLED = "overlay_enabled"
+        const val PREF_OVERLAY_PINNED = "overlay_pinned"
         const val PREF_PIN_HUD = "pin_floating_hud"
 
         @Volatile
@@ -49,14 +264,30 @@ class JarvisOverlayManager(private val context: Context) {
             instance = created
             return created
         }
+
+        fun readOverlayEnabled(context: Context): Boolean {
+            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            return prefs.getBoolean(PREF_OVERLAY_ENABLED, true)
+        }
+
+        fun readOverlayPinned(context: Context): Boolean {
+            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            return prefs.getBoolean(PREF_OVERLAY_PINNED, prefs.getBoolean(PREF_PIN_HUD, false))
+        }
     }
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val stateMachine = OverlayVisibilityStateMachine(
+        overlayEnabled = readOverlayEnabled(context),
+        overlayPinned = readOverlayPinned(context)
+    )
 
     private var overlayView: LinearLayout? = null
     private var orbView: MiniVoiceOrbView? = null
     private var subtitleText: TextView? = null
+    private var latestSubtitleText: String = "J.A.R.V.I.S. Online"
+    private var latestOrbColor: Int = Color.parseColor("#00E5FF")
 
     private var isAttached = false
     private var currentLayoutFlags: Int = 0
@@ -69,6 +300,14 @@ class JarvisOverlayManager(private val context: Context) {
         instance = this
     }
 
+    private fun runOnMain(immediateIfMain: Boolean = true, block: () -> Unit) {
+        if (immediateIfMain && Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Mini Voice Orb View
     // -------------------------------------------------------------------------
@@ -76,7 +315,7 @@ class JarvisOverlayManager(private val context: Context) {
     class MiniVoiceOrbView(context: Context) : View(context) {
         private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.parseColor("#00E5FF") // Cyan by default
+            color = Color.parseColor("#00E5FF")
         }
         private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -115,7 +354,6 @@ class JarvisOverlayManager(private val context: Context) {
             val h = height.toFloat()
             val cy = h / 2f
 
-            // 1. Draw glowing orb on the left
             val orbRadius = 6.5f * d
             val orbCx = orbRadius + 2f * d
             val dynamicHalo = orbRadius + (orbRadius * 0.85f * amplitude)
@@ -123,7 +361,6 @@ class JarvisOverlayManager(private val context: Context) {
             val coreRadius = orbRadius * 0.7f + (orbRadius * 0.3f * amplitude)
             canvas.drawCircle(orbCx, cy, coreRadius, centerPaint)
 
-            // 2. Draw 3 mini live audio equalizer bars (Fix 3: 2)
             val barW = 2.5f * d
             val barSpacing = 2.5f * d
             val startX = orbCx + orbRadius + 5f * d
@@ -150,9 +387,20 @@ class JarvisOverlayManager(private val context: Context) {
         }
     }
 
-    private fun isPinned(): Boolean {
-        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        return prefs.getBoolean(PREF_PIN_HUD, false)
+    fun isOverlayEnabled(): Boolean {
+        val enabled = readOverlayEnabled(context)
+        if (enabled != stateMachine.overlayEnabled) {
+            stateMachine.onOverlayEnabledChanged(enabled)
+        }
+        return enabled
+    }
+
+    fun isPinned(): Boolean {
+        val pinned = readOverlayPinned(context)
+        if (pinned != stateMachine.overlayPinned) {
+            stateMachine.onPinnedChanged(pinned)
+        }
+        return pinned
     }
 
     private fun getStatusBarHeight(): Int {
@@ -170,19 +418,17 @@ class JarvisOverlayManager(private val context: Context) {
             setPadding(
                 (14 * density).toInt(),
                 (7 * density).toInt(),
-                (14 * density).toInt(),
+                (10 * density).toInt(),
                 (7 * density).toInt()
             )
 
-            // Dark Translucent Cyan Gunmetal Pill Background
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 24f * density
-                setColor(Color.parseColor("#EB08131F")) // Dark translucent gunmetal
-                setStroke((1.5f * density).toInt(), Color.parseColor("#9900E5FF")) // Neon cyan glow border
+                setColor(Color.parseColor("#EB08131F"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#9900E5FF"))
             }
 
-            // Click handling: Tap HUD pill triggers instant Barge-In, Live Session stop, or dismiss
             setOnClickListener {
                 val service = JarvisVoiceService.instance
                 if (service?.isTtsSpeaking == true || service?.acousticState == JarvisVoiceService.AcousticState.SPEAKING) {
@@ -198,13 +444,56 @@ class JarvisOverlayManager(private val context: Context) {
                     Log.i(TAG, "HUD pill tapped during live screen watching: Stopping screen watch!")
                     com.sajjad.jarvis.live.LiveScreenWatcher.stopWatching(context)
                 } else {
-                    hideOverlay()
+                    dismissManually()
+                }
+            }
+
+            // Swipe-up gesture anywhere on pill to dismiss off-screen immediately
+            var downY = 0f
+            var downX = 0f
+            var swipedAway = false
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downY = event.rawY
+                        downX = event.rawX
+                        swipedAway = false
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = event.rawY - downY
+                        if (dy < 0f) {
+                            v.translationY = dy.coerceAtLeast(-64f * density)
+                        }
+                        if (dy < -24f * density) {
+                            swipedAway = true
+                            dismissManually()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (swipedAway) {
+                            true
+                        } else {
+                            v.animate().translationY(0f).setDuration(100).start()
+                            val dx = Math.abs(event.rawX - downX)
+                            val dy = Math.abs(event.rawY - downY)
+                            if (event.actionMasked == MotionEvent.ACTION_UP && dx < 12f * density && dy < 12f * density) {
+                                v.performClick()
+                            }
+                            true
+                        }
+                    }
+                    else -> false
                 }
             }
         }
 
-        // Mini Voice Orb & Live Visualizer Bars
-        val orb = MiniVoiceOrbView(context)
+        val orb = MiniVoiceOrbView(context).apply {
+            setStateColor(latestOrbColor)
+        }
         val orbWidth = (36 * density).toInt()
         val orbHeight = (22 * density).toInt()
         val orbParams = LinearLayout.LayoutParams(orbWidth, orbHeight).apply {
@@ -214,14 +503,13 @@ class JarvisOverlayManager(private val context: Context) {
         container.addView(orb, orbParams)
         orbView = orb
 
-        // Live Subtitle Text
         val tv = TextView(context).apply {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(Color.parseColor("#E0F7FA"))
             textSize = 12f
             typeface = Typeface.SANS_SERIF
-            text = "J.A.R.V.I.S. Online"
+            text = latestSubtitleText
         }
         val textParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -231,6 +519,25 @@ class JarvisOverlayManager(private val context: Context) {
         }
         container.addView(tv, textParams)
         subtitleText = tv
+
+        val dismissBtn = TextView(context).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#90A4AE"))
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding((10 * density).toInt(), (2 * density).toInt(), (4 * density).toInt(), (2 * density).toInt())
+            contentDescription = "Dismiss HUD"
+            setOnClickListener {
+                dismissManually()
+            }
+        }
+        val dismissParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        container.addView(dismissBtn, dismissParams)
 
         return container
     }
@@ -268,186 +575,312 @@ class JarvisOverlayManager(private val context: Context) {
         }
     }
 
+    private fun applyAction(action: OverlayVisibilityStateMachine.OverlayAction) {
+        when (action) {
+            OverlayVisibilityStateMachine.OverlayAction.SHOW -> showOverlayInternal()
+            OverlayVisibilityStateMachine.OverlayAction.SCHEDULE_AUTO_HIDE -> scheduleAutoHideInternal(OverlayVisibilityStateMachine.STANDBY_AUTO_HIDE_MS)
+            OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE -> hideImmediateInternal()
+            OverlayVisibilityStateMachine.OverlayAction.KEEP_AS_IS -> Unit
+        }
+    }
+
+    private fun showOverlayInternal() {
+        if (!isOverlayEnabled() || isMainActivityForeground || !canDraw() || windowManager == null) {
+            hideImmediateInternal()
+            return
+        }
+        mainHandler.removeCallbacks(hideRunnable)
+
+        val view = overlayView ?: createOverlayView().also { overlayView = it }
+
+        if (!isAttached) {
+            try {
+                view.visibility = View.VISIBLE
+                view.alpha = 0f
+                view.scaleX = 0.85f
+                view.scaleY = 0.85f
+                view.translationY = 0f
+                windowManager.addView(view, getLayoutParams(isTouchable = true))
+                isAttached = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed adding overlay to WindowManager: ${e.message}")
+                return
+            }
+        } else if (view.visibility != View.VISIBLE || (currentLayoutFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0) {
+            view.visibility = View.VISIBLE
+            view.translationY = 0f
+            try {
+                windowManager.updateViewLayout(view, getLayoutParams(isTouchable = true))
+            } catch (_: Exception) {}
+        }
+
+        view.animate().cancel()
+        view.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(180)
+            .setListener(null)
+            .start()
+    }
+
+    private fun hideImmediateInternal() {
+        mainHandler.removeCallbacks(hideRunnable)
+        val view = overlayView ?: return
+        view.animate().cancel()
+        view.alpha = 0f
+        view.translationY = 0f
+        view.visibility = View.GONE
+        if (isAttached) {
+            try {
+                windowManager?.updateViewLayout(view, getLayoutParams(isTouchable = false))
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun fadeOutAndHideInternal() {
+        mainHandler.removeCallbacks(hideRunnable)
+        val view = overlayView ?: return
+        if (!isAttached || view.visibility != View.VISIBLE) {
+            hideImmediateInternal()
+            return
+        }
+
+        view.animate().cancel()
+        view.animate()
+            .alpha(0f)
+            .scaleX(0.85f)
+            .scaleY(0.85f)
+            .setDuration(220)
+            .setListener(object : AnimatorListenerAdapter() {
+                private var canceled = false
+                override fun onAnimationCancel(animation: Animator) {
+                    canceled = true
+                }
+                override fun onAnimationEnd(animation: Animator) {
+                    if (canceled && stateMachine.isVisible && stateMachine.overlayEnabled && !isMainActivityForeground) {
+                        return
+                    }
+                    view.visibility = View.GONE
+                    view.translationY = 0f
+                    try {
+                        if (isAttached) {
+                            windowManager?.updateViewLayout(view, getLayoutParams(isTouchable = false))
+                        }
+                    } catch (_: Exception) {}
+                }
+            })
+            .start()
+    }
+
+    private fun scheduleAutoHideInternal(delayMs: Long) {
+        mainHandler.removeCallbacks(hideRunnable)
+        mainHandler.postDelayed(hideRunnable, delayMs)
+    }
+
     // -------------------------------------------------------------------------
     // Public State Management API (All Main-Thread Serialized)
     // -------------------------------------------------------------------------
 
     fun setMainActivityForeground(foreground: Boolean) {
         isMainActivityForeground = foreground
-        mainHandler.post {
-            if (foreground) {
-                overlayView?.animate()?.cancel()
-                overlayView?.visibility = View.GONE
+        runOnMain {
+            isOverlayEnabled()
+            isPinned()
+            applyAction(stateMachine.onMainActivityForegroundChanged(foreground))
+        }
+    }
+
+    fun setOverlayEnabled(enabled: Boolean) {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(PREF_OVERLAY_ENABLED, enabled).apply()
+        runOnMain {
+            isPinned()
+            applyAction(stateMachine.onOverlayEnabledChanged(enabled))
+        }
+    }
+
+    fun setPinned(pinned: Boolean) {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean(PREF_OVERLAY_PINNED, pinned)
+            .putBoolean(PREF_PIN_HUD, pinned)
+            .apply()
+        runOnMain {
+            isOverlayEnabled()
+            applyAction(stateMachine.onPinnedChanged(pinned))
+        }
+    }
+
+    fun syncPreferencesFromStorage() {
+        runOnMain {
+            val enabled = readOverlayEnabled(context)
+            val pinned = readOverlayPinned(context)
+            applyAction(stateMachine.onOverlayEnabledChanged(enabled))
+            if (enabled) {
+                applyAction(stateMachine.onPinnedChanged(pinned))
             }
         }
     }
 
     fun showOverlay() {
-        if (isMainActivityForeground || !canDraw() || windowManager == null) return
-        mainHandler.post {
-            // Cancel any pending auto-hide or fade-out
-            mainHandler.removeCallbacks(hideRunnable)
+        runOnMain {
+            isOverlayEnabled()
+            isPinned()
+            applyAction(stateMachine.onExplicitShowRequest())
+        }
+    }
 
-            val view = overlayView ?: createOverlayView().also { overlayView = it }
-
-            // Ensure attached to WindowManager once
-            if (!isAttached) {
-                try {
-                    view.visibility = View.VISIBLE
-                    view.alpha = 0f
-                    view.scaleX = 0.85f
-                    view.scaleY = 0.85f
-                    windowManager.addView(view, getLayoutParams(isTouchable = true))
-                    isAttached = true
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed adding overlay to WindowManager: ${e.message}")
-                    return@post
-                }
-            } else {
-                // If view was GONE or animating, update layout flags to touchable
-                if (view.visibility != View.VISIBLE) {
-                    view.visibility = View.VISIBLE
-                    try {
-                        windowManager.updateViewLayout(view, getLayoutParams(isTouchable = true))
-                    } catch (_: Exception) {}
-                }
+    fun showTransientNotice(text: String, durationMs: Long = 4500L) {
+        if (text.isBlank()) return
+        runOnMain {
+            if (!isOverlayEnabled() || isMainActivityForeground) {
+                hideImmediateInternal()
+                return@runOnMain
             }
+            latestSubtitleText = text.trim()
+            latestOrbColor = Color.parseColor("#FFB300")
+            subtitleText?.text = latestSubtitleText
+            orbView?.setStateColor(latestOrbColor)
+            showOverlayInternal()
+            if (!isPinned()) {
+                scheduleAutoHideInternal(durationMs)
+            }
+        }
+    }
 
-            // Cleanly cancel previous animations and animate to full opacity
-            view.animate().cancel()
-            view.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(180)
-                .setListener(null)
-                .start()
+    fun dismissManually() {
+        runOnMain {
+            applyAction(stateMachine.onManualDismiss())
         }
     }
 
     fun hideOverlay() {
-        mainHandler.post {
-            if (isPinned()) return@post
-            mainHandler.removeCallbacks(hideRunnable)
-            val view = overlayView ?: return@post
-            if (!isAttached || view.visibility != View.VISIBLE) return@post
-
-            view.animate().cancel()
-            view.animate()
-                .alpha(0f)
-                .scaleX(0.85f)
-                .scaleY(0.85f)
-                .setDuration(220)
-                .setListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        view.visibility = View.GONE
-                        try {
-                            if (isAttached) {
-                                windowManager?.updateViewLayout(view, getLayoutParams(isTouchable = false))
-                            }
-                        } catch (_: Exception) {}
-                    }
-                })
-                .start()
+        runOnMain {
+            if (isPinned() && isOverlayEnabled() && !isMainActivityForeground &&
+                !OverlayVisibilityStateMachine.isStandbyState(stateMachine.currentState)
+            ) {
+                return@runOnMain
+            }
+            if (stateMachine.onAutoHideFired() == OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE) {
+                fadeOutAndHideInternal()
+            }
         }
     }
 
     private fun performAutoHide() {
-        if (isPinned()) return
-        hideOverlay()
+        if (stateMachine.onAutoHideFired() == OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE) {
+            fadeOutAndHideInternal()
+        }
     }
 
-    fun scheduleAutoHide(delayMs: Long = 4500L) {
-        if (isPinned()) return
-        mainHandler.post {
-            mainHandler.removeCallbacks(hideRunnable)
-            mainHandler.postDelayed(hideRunnable, delayMs)
+    fun scheduleAutoHide(delayMs: Long = OverlayVisibilityStateMachine.STANDBY_AUTO_HIDE_MS) {
+        runOnMain {
+            isOverlayEnabled()
+            isPinned()
+            if (isPinned() || !isOverlayEnabled() || isMainActivityForeground) {
+                if (!isOverlayEnabled() || isMainActivityForeground) {
+                    hideImmediateInternal()
+                }
+                return@runOnMain
+            }
+            if (!stateMachine.autoHideScheduled && overlayView?.visibility == View.VISIBLE) {
+                scheduleAutoHideInternal(delayMs)
+            }
         }
     }
 
     /**
      * Temporarily hide HUD during zero-popup screen capture so the HUD pill itself is not captured.
-     * Alpha set to 0f for 150ms and restored without destroying view.
      */
     fun setTemporarilyHidden(hidden: Boolean) {
-        mainHandler.post {
-            val view = overlayView ?: return@post
+        runOnMain {
+            val view = overlayView ?: return@runOnMain
             if (hidden) {
                 view.alpha = 0f
-            } else {
+            } else if (view.visibility == View.VISIBLE && isOverlayEnabled() && !isMainActivityForeground) {
                 view.alpha = 1f
             }
         }
     }
 
     fun updateVoiceRecorderPill(text: String) {
-        mainHandler.post {
-            subtitleText?.text = text.trim()
-            orbView?.setStateColor(Color.parseColor("#FF1744")) // Red = Voice Memo
-            showOverlay()
+        runOnMain {
+            if (!isOverlayEnabled() || isMainActivityForeground) {
+                hideImmediateInternal()
+                return@runOnMain
+            }
+            latestSubtitleText = text.trim()
+            latestOrbColor = Color.parseColor("#FF1744")
+            subtitleText?.text = latestSubtitleText
+            orbView?.setStateColor(latestOrbColor)
+            applyAction(stateMachine.onStateUpdate("voice_recording"))
         }
     }
 
-    /**
-     * Update state and auto-show / schedule auto-hide accordingly.
-     * Keeps HUD continuously visible throughout LISTENING, ACTIVE_CONVERSATION, THINKING, SPEAKING, and AGENT_WORKING.
-     * Only schedules auto-hide after settling back into STANDBY or SLEEPING.
-     */
     fun updateState(state: String, text: String? = null) {
-        mainHandler.post {
+        runOnMain {
+            isOverlayEnabled()
+            isPinned()
             if (text != null && text.isNotBlank()) {
-                subtitleText?.text = text.trim()
+                latestSubtitleText = text.trim()
+                subtitleText?.text = latestSubtitleText
             }
-            when (state.lowercase()) {
-                "listening", "listening_wake", "listening_cmd", "active_conversation", "live_audio_listening" -> {
-                    orbView?.setStateColor(Color.parseColor("#00E5FF")) // Cyan = Listening
-                    showOverlay()
+            val norm = state.trim().lowercase(Locale.ROOT)
+            val stateColor = when (norm) {
+                "listening", "listening_cmd", "active_conversation", "live_audio_listening" -> {
+                    Color.parseColor("#00E5FF")
                 }
                 "thinking", "processing", "vision", "vision_camera", "vision_screen", "live_screen_watching" -> {
-                    orbView?.setStateColor(Color.parseColor("#FFB300")) // Amber = Thinking/Vision
-                    showOverlay()
+                    Color.parseColor("#FFB300")
                 }
                 "speaking" -> {
-                    orbView?.setStateColor(Color.parseColor("#00E676")) // Neon Green = Speaking
-                    showOverlay()
+                    Color.parseColor("#00E676")
                 }
                 "voice_recording" -> {
-                    orbView?.setStateColor(Color.parseColor("#FF1744")) // Red = Voice Recording
-                    showOverlay()
+                    Color.parseColor("#FF1744")
                 }
                 "agent_working" -> {
-                    orbView?.setStateColor(Color.parseColor("#00B0FF")) // Electric Blue = Agent Working
-                    showOverlay()
+                    Color.parseColor("#00B0FF")
                 }
-                "standby", "paused", "sleep", "sleeping", "idle", "active" -> {
-                    orbView?.setStateColor(Color.parseColor("#78909C")) // Slate Grey = Standby
-                    scheduleAutoHide(4500L)
+                else -> {
+                    Color.parseColor("#78909C")
                 }
             }
+            latestOrbColor = stateColor
+            orbView?.setStateColor(stateColor)
+            applyAction(stateMachine.onStateUpdate(norm))
         }
-    }
-
-    fun updateState(state: String) {
-        updateState(state, null)
     }
 
     fun updateText(text: String) {
-        mainHandler.post {
-            if (text.isNotBlank()) {
-                subtitleText?.text = text.trim()
-                showOverlay()
+        if (text.isBlank()) return
+        runOnMain {
+            isOverlayEnabled()
+            isPinned()
+            latestSubtitleText = text.trim()
+            subtitleText?.text = latestSubtitleText
+            applyAction(stateMachine.onTextUpdate())
+        }
+    }
+
+    fun updateMicLevel(level: Float) {
+        val view = overlayView ?: return
+        if (view.visibility != View.VISIBLE || !stateMachine.onMicLevel()) return
+        runOnMain {
+            if (overlayView?.visibility == View.VISIBLE && stateMachine.onMicLevel()) {
+                orbView?.setAmplitude(level)
             }
         }
     }
 
     fun updateAmplitude(normAmp: Float) {
-        mainHandler.post {
-            orbView?.setAmplitude(normAmp)
-        }
+        updateMicLevel(normAmp)
     }
 
     fun destroy() {
-        mainHandler.post {
+        runOnMain {
             mainHandler.removeCallbacks(hideRunnable)
             try {
                 if (isAttached && overlayView != null) {

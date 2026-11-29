@@ -449,12 +449,65 @@ def safe_extract_tool_calls(data: Any) -> List[Dict[str, Any]]:
     return results
 
 
+def _safe_resp_text(resp: Any) -> str:
+    """Safely read response text without raising on mocks or stream states."""
+    try:
+        txt = getattr(resp, "text", "")
+        return txt if isinstance(txt, str) else ""
+    except Exception:
+        return ""
+
+
 def is_quota_status_or_text(status_code: Optional[int], err_text: str = "") -> bool:
     """Detect if HTTP error or response body represents quota or rate-limit exhaustion."""
     if status_code in (402, 429):
         return True
-    t_lower = (err_text or "").lower()
+    if not isinstance(err_text, str):
+        return False
+    t_lower = err_text.lower()
     return any(k in t_lower for k in ("quota", "insufficient_quota", "rate limit", "credits", "free request limit", "exceeded your current quota"))
+
+
+def _log_upstream_failure(
+    phase: str,
+    model: str,
+    status_code: Optional[int],
+    err_snippet: str = "",
+) -> None:
+    """Log exact HTTP status code, model name, and upstream error snippet."""
+    snippet = (err_snippet or "").replace("\n", " ").strip()[:300]
+    logger.warning(
+        "OpenAI-compat %s failed: model=%s status=%s error=%s",
+        phase,
+        model,
+        status_code if status_code is not None else "N/A",
+        snippet or "<empty>",
+    )
+
+
+def _should_send_openrouter_reasoning(model_id: str) -> bool:
+    """Return True ONLY for known reasoning model IDs/prefixes (never arbitrary free models)."""
+    ml = (model_id or "").strip().lower()
+    if not ml:
+        return False
+    base = ml.split("/", 1)[-1]
+    if "deepseek-r1" in ml or ":thinking" in ml or "nemotron" in ml:
+        return True
+    if base.startswith(("qwq", "o1-", "o3-", "o4-")) or base in ("o1", "o3", "o4"):
+        return True
+    return False
+
+
+def _build_minimal_clean_payload(
+    model_id: str,
+    messages_dicts: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Construct a bare-minimum non-streaming payload stripped of optional parameters."""
+    return {
+        "model": model_id,
+        "messages": messages_dicts,
+        "stream": False,
+    }
 
 
 FREE_MODEL_FALLBACK_POOL: List[str] = [
@@ -714,8 +767,7 @@ def generate_openai_compat_rest(
     for candidate in models_to_try:
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
-        cand_lower = candidate.lower()
-        if "openrouter" in base_url.lower() or any(k in cand_lower for k in ("reasoning", "nemotron", "deepseek", "qwen")):
+        if _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
                 cand_payload["reasoning"] = {"effort": "none" if voice_fast else "low", "exclude": True}
             if cand_payload.get("max_tokens", 2500) < 2500:
@@ -723,24 +775,32 @@ def generate_openai_compat_rest(
         else:
             cand_payload.pop("reasoning", None)
 
-        try:
-            post_kwargs: Dict[str, Any] = {"json": cand_payload, "headers": headers}
+        def _post_with_kwargs(req_payload: Dict[str, Any]) -> Any:
+            pk: Dict[str, Any] = {"json": req_payload, "headers": headers}
             if is_real_httpx:
-                post_kwargs["timeout"] = per_model_timeout
-            resp = client.post(url, **post_kwargs)
-            if is_quota_status_or_text(resp.status_code, resp.text):
+                pk["timeout"] = per_model_timeout
+            return client.post(url, **pk)
+
+        try:
+            resp = _post_with_kwargs(cand_payload)
+            resp_text = _safe_resp_text(resp)
+            if is_quota_status_or_text(resp.status_code, resp_text):
                 saw_quota = True
 
-            if resp.status_code in (401, 402, 403, 404, 408, 429, 500, 502, 503, 504) and candidate != models_to_try[-1]:
-                logger.warning("Model %s returned HTTP %d, rotating to next candidate...", candidate, resp.status_code)
-                continue
-            if resp.status_code == 400 and "tools" in cand_payload:
-                cand_payload.pop("tools", None)
-                cand_payload.pop("tool_choice", None)
-                post_kwargs["json"] = cand_payload
-                resp = client.post(url, **post_kwargs)
-                if not resp.is_success and candidate != models_to_try[-1]:
-                    logger.warning("Model %s failed without tools (HTTP %d), rotating...", candidate, resp.status_code)
+            if resp.status_code in (400, 404, 422):
+                _log_upstream_failure("generate", candidate, resp.status_code, resp_text)
+                minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"])
+                resp = _post_with_kwargs(minimal_payload)
+                resp_text = _safe_resp_text(resp)
+                if is_quota_status_or_text(resp.status_code, resp_text):
+                    saw_quota = True
+                if not (200 <= int(resp.status_code) < 300):
+                    _log_upstream_failure("generate-minimal-retry", candidate, resp.status_code, resp_text)
+                    if candidate != models_to_try[-1]:
+                        continue
+            elif resp.status_code in (401, 402, 403, 408, 429, 500, 502, 503, 504):
+                _log_upstream_failure("generate", candidate, resp.status_code, resp_text)
+                if candidate != models_to_try[-1]:
                     continue
 
             resp.raise_for_status()
@@ -752,10 +812,10 @@ def generate_openai_compat_rest(
 
             if "error" in cand_data:
                 err_text = str(cand_data.get("error") or "")
+                _log_upstream_failure("generate-body", candidate, resp.status_code, err_text)
                 if is_quota_status_or_text(resp.status_code, err_text):
                     saw_quota = True
                 if candidate != models_to_try[-1]:
-                    logger.warning("Model %s returned error body: %s, rotating...", candidate, err_text[:120])
                     continue
 
             cand_content = safe_extract_message_content(cand_data).strip()
@@ -769,20 +829,38 @@ def generate_openai_compat_rest(
             break
         except httpx.HTTPStatusError as exc:
             last_exc = exc
-            err_msg = exc.response.text
-            if is_quota_status_or_text(exc.response.status_code, err_msg):
+            err_msg = _safe_resp_text(exc.response)
+            code = exc.response.status_code
+            _log_upstream_failure("generate-exc", candidate, code, err_msg)
+            if is_quota_status_or_text(code, err_msg):
                 saw_quota = True
-            if exc.response.status_code in (400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504) and candidate != models_to_try[-1]:
-                logger.warning("HTTP %d on model %s, rotating...", exc.response.status_code, candidate)
+            if code in (400, 404, 422):
+                try:
+                    minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"])
+                    retry_resp = _post_with_kwargs(minimal_payload)
+                    retry_text = _safe_resp_text(retry_resp)
+                    if is_quota_status_or_text(retry_resp.status_code, retry_text):
+                        saw_quota = True
+                    retry_resp.raise_for_status()
+                    retry_data = retry_resp.json()
+                    if isinstance(retry_data, dict) and (
+                        safe_extract_message_content(retry_data).strip() or safe_extract_tool_calls(retry_data)
+                    ):
+                        data = retry_data
+                        selected_model = candidate
+                        break
+                except Exception as retry_exc:
+                    _log_upstream_failure("generate-exc-minimal-retry", candidate, getattr(getattr(retry_exc, "response", None), "status_code", None), str(retry_exc))
+            if code in (400, 401, 402, 403, 404, 408, 422, 429, 500, 502, 503, 504) and candidate != models_to_try[-1]:
                 continue
             if looks_like_context_length_error(err_msg):
                 raise EngineContextLengthError(f"Context length overflow: {err_msg}") from exc
             if candidate == models_to_try[-1] and not saw_quota:
-                raise EngineConnectionError(f"All models failed. Last error HTTP {exc.response.status_code}: {err_msg}") from exc
+                raise EngineConnectionError(f"All models failed. Last error HTTP {code}: {err_msg}") from exc
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             last_exc = exc
+            _log_upstream_failure("generate-net", candidate, None, str(exc))
             if candidate != models_to_try[-1]:
-                logger.warning("Timeout/ConnectError on model %s, rotating...", candidate)
                 continue
             if not saw_quota:
                 raise EngineConnectionError(f"Connection failed to {url}") from exc
@@ -891,9 +969,8 @@ async def stream_full_openai_compat_rest(
         "stream": True,
         **kwargs,
     }
-    # Optimize TTFT (time-to-first-token) and ensure sufficient tokens for reasoning models
-    model_lower = model.lower()
-    if "openrouter" in base_url.lower() or any(k in model_lower for k in ("reasoning", "nemotron", "deepseek", "qwen")):
+    # Optimize TTFT (time-to-first-token) only for known reasoning models
+    if _should_send_openrouter_reasoning(model):
         if "reasoning" not in payload:
             payload["reasoning"] = {"effort": "none", "exclude": True}
         if payload.get("max_tokens", 2500) < 2500:
@@ -919,8 +996,78 @@ async def stream_full_openai_compat_rest(
     stream_started = False
     last_exc = None
     saw_quota = False
+    inline_stream_error: Optional[str] = None
+
+    async def _try_non_streaming_fallback(
+        cand_model: str,
+        ns_timeout: float,
+    ) -> Optional[List[StreamChunk]]:
+        nonlocal saw_quota
+        post_fn = getattr(async_client, "post", None)
+        if not callable(post_fn):
+            return None
+        minimal_payload = _build_minimal_clean_payload(cand_model, payload["messages"])
+        try:
+            try:
+                ns_resp = await post_fn(
+                    url,
+                    json=minimal_payload,
+                    headers=headers,
+                    timeout=ns_timeout,
+                )
+            except TypeError:
+                ns_resp = await post_fn(url, json=minimal_payload, headers=headers)
+            ns_text = _safe_resp_text(ns_resp)
+            ns_status = getattr(ns_resp, "status_code", 200)
+            if is_quota_status_or_text(ns_status, ns_text):
+                saw_quota = True
+            if not getattr(ns_resp, "is_success", 200 <= int(ns_status) < 300):
+                _log_upstream_failure("stream-nonstream-fallback", cand_model, ns_status, ns_text)
+                return None
+            ns_data = ns_resp.json()
+            if not isinstance(ns_data, dict):
+                return None
+            if "error" in ns_data:
+                err_body = str(ns_data.get("error") or "")
+                _log_upstream_failure("stream-nonstream-body", cand_model, ns_status, err_body)
+                if is_quota_status_or_text(ns_status, err_body):
+                    saw_quota = True
+                return None
+            ns_content = safe_extract_message_content(ns_data).strip()
+            ns_tools = safe_extract_tool_calls(ns_data)
+            if not ns_content and not ns_tools:
+                _log_upstream_failure("stream-nonstream-empty", cand_model, ns_status, ns_text)
+                return None
+            out_chunks: List[StreamChunk] = []
+            if ns_content:
+                out_chunks.append(StreamChunk(content=ns_content))
+            if ns_tools:
+                out_chunks.append(
+                    StreamChunk(
+                        tool_calls=[
+                            {
+                                "index": idx,
+                                "id": tc.get("id", ""),
+                                "type": "function",
+                                "function": {
+                                    "name": tc.get("name", ""),
+                                    "arguments": tc.get("arguments", "{}"),
+                                },
+                            }
+                            for idx, tc in enumerate(ns_tools)
+                        ]
+                    )
+                )
+            choices = safe_get_list(ns_data, "choices")
+            first_ch = choices[0] if choices and isinstance(choices[0], dict) else {}
+            out_chunks.append(StreamChunk(finish_reason=str(first_ch.get("finish_reason") or "stop")))
+            return out_chunks
+        except Exception as ns_exc:
+            _log_upstream_failure("stream-nonstream-exc", cand_model, None, str(ns_exc))
+            return None
 
     def _parse_stream_line(line: str) -> Optional[Tuple[List[StreamChunk], Optional[str]]]:
+        nonlocal inline_stream_error, saw_quota
         if not line.startswith("data:"):
             return None
         data_str = line[len("data:") :].strip()
@@ -934,6 +1081,13 @@ async def stream_full_openai_compat_rest(
             return None
         if not isinstance(chunk, dict):
             return None
+        if "error" in chunk and chunk["error"]:
+            err_val = chunk["error"]
+            err_msg = err_val.get("message") if isinstance(err_val, dict) else str(err_val)
+            inline_stream_error = str(err_msg or err_val)
+            if is_quota_status_or_text(None, inline_stream_error):
+                saw_quota = True
+            return ([], "DONE")
         choices = safe_get_list(chunk, "choices")
         if not choices:
             return None
@@ -982,14 +1136,17 @@ async def stream_full_openai_compat_rest(
     for candidate in models_to_try:
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
-        cand_lower = candidate.lower()
-        if "openrouter" in base_url.lower() or any(k in cand_lower for k in ("reasoning", "nemotron", "deepseek", "qwen")):
+        if _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
                 cand_payload["reasoning"] = {"effort": "none", "exclude": True}
             if cand_payload.get("max_tokens", 2500) < 2500:
                 cand_payload["max_tokens"] = 2500
         else:
             cand_payload.pop("reasoning", None)
+
+        inline_stream_error = None
+        should_try_nonstream = False
+        ns_fallback_timeout = max(first_token_timeout_s, 10.0)
 
         try:
             async with async_client.stream(
@@ -1000,14 +1157,22 @@ async def stream_full_openai_compat_rest(
 
                 if not resp.is_success:
                     await resp.aread()
-                    err_text = resp.text
+                    err_text = _safe_resp_text(resp)
+                    _log_upstream_failure("stream", candidate, resp.status_code, err_text)
                     if is_quota_status_or_text(resp.status_code, err_text):
                         saw_quota = True
-                    if resp.status_code in (400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504) and candidate != models_to_try[-1]:
-                        logger.warning("Stream model %s failed HTTP %d, rotating...", candidate, resp.status_code)
-                        continue
                     if looks_like_context_length_error(err_text):
                         raise EngineContextLengthError(f"Context length overflow: {err_text}")
+                    # Immediately retry SAME model with clean minimal non-streaming payload on 400/404/422 or stream failure
+                    if resp.status_code in (400, 404, 422) or not saw_quota:
+                        ns_chunks = await _try_non_streaming_fallback(candidate, ns_fallback_timeout)
+                        if ns_chunks:
+                            for sc in ns_chunks:
+                                if sc.content or sc.tool_calls:
+                                    stream_started = True
+                                yield sc
+                            if stream_started:
+                                return
                     if candidate != models_to_try[-1]:
                         continue
                     break
@@ -1054,13 +1219,32 @@ async def stream_full_openai_compat_rest(
 
             if stream_started:
                 return
-            if candidate != models_to_try[-1]:
-                logger.warning("Stream model %s ended without tokens, rotating...", candidate)
+            _log_upstream_failure(
+                "stream-empty",
+                candidate,
+                200,
+                inline_stream_error or "SSE stream ended without tokens",
+            )
+            should_try_nonstream = True
         except (asyncio.TimeoutError, httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError) as exc:
             last_exc = exc
-            if not stream_started and candidate != models_to_try[-1]:
-                logger.warning("Stream error/timeout on model %s (%s), rotating...", candidate, exc)
-                continue
+            _log_upstream_failure("stream-exc", candidate, None, str(exc))
+            if not stream_started:
+                should_try_nonstream = True
+                ns_fallback_timeout = min(first_token_timeout_s, 5.0) if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)) else max(first_token_timeout_s, 10.0)
+
+        if not stream_started and should_try_nonstream and not saw_quota:
+            ns_chunks = await _try_non_streaming_fallback(candidate, ns_fallback_timeout)
+            if ns_chunks:
+                for sc in ns_chunks:
+                    if sc.content or sc.tool_calls:
+                        stream_started = True
+                    yield sc
+                if stream_started:
+                    return
+
+        if candidate != models_to_try[-1]:
+            logger.warning("Stream rotating away from model=%s to next candidate...", candidate)
 
     if not stream_started:
         is_fa = any("\u0600" <= c <= "\u06FF" for m in messages for c in (getattr(m, "content", "") or ""))

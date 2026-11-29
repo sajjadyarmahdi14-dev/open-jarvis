@@ -180,6 +180,14 @@ def get_config_status() -> Dict[str, Any]:
     }
 
 
+def _get_env_write_targets() -> List[Path]:
+    """Return writable .env target paths for save_persistent_config()."""
+    return [
+        OPENJARVIS_DIR / ".env",
+        Path(__file__).resolve().parents[3] / ".env",
+    ]
+
+
 def save_persistent_config(
     *,
     openrouter_api_key: Optional[str] = None,
@@ -229,10 +237,7 @@ def save_persistent_config(
     CONFIG_JSON_PATH.write_text(json.dumps(current_data, indent=2), encoding="utf-8")
 
     # Update primary .env files if possible
-    env_targets = [
-        OPENJARVIS_DIR / ".env",
-        Path(__file__).resolve().parents[3] / ".env",
-    ]
+    env_targets = _get_env_write_targets()
     for env_path in env_targets:
         try:
             env_vars = parse_env_file(env_path) if env_path.is_file() else {}

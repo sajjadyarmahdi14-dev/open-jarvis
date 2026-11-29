@@ -328,6 +328,14 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                 currentModel = activeModelState.value,
                                 currentApiKey = apiKeyState.value,
                                 onDismiss = { showSettings = false },
+                                onCredentialsVerified = { verifiedUrl, verifiedModel, verifiedKey ->
+                                    val cleanUrl = verifiedUrl.trim().removeSuffix("/")
+                                    val cleanModel = verifiedModel.trim()
+                                    val cleanKey = verifiedKey.trim()
+                                    if (cleanUrl.isNotBlank()) serverUrlState.value = cleanUrl
+                                    if (cleanModel.isNotBlank()) activeModelState.value = cleanModel
+                                    if (cleanKey.isNotBlank()) apiKeyState.value = cleanKey
+                                },
                                 onSave = { newUrl, newModel, newApiKey ->
                                     savePreferences(newUrl, newModel, newApiKey)
                                     showSettings = false
@@ -361,7 +369,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
     override fun onResume() {
         super.onResume()
-        JarvisOverlayManager.instance?.setMainActivityForeground(true)
+        JarvisOverlayManager.init(applicationContext).setMainActivityForeground(true)
         JarvisVoiceService.serviceListener = this
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         val bgListening = prefs.getBoolean("bg_listening_enabled", true)
@@ -376,7 +384,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
     override fun onPause() {
         super.onPause()
-        JarvisOverlayManager.instance?.setMainActivityForeground(false)
+        JarvisOverlayManager.init(applicationContext).setMainActivityForeground(false)
     }
 
     override fun onDestroy() {
@@ -430,6 +438,45 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         activeModelState.value = cleanModel
         apiKeyState.value = cleanApiKey
         Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+
+        if (cleanUrl.isNotBlank()) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    val u = URL("$cleanUrl/api/config")
+                    val conn = (u.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("Accept", "application/json")
+                        if (cleanApiKey.isNotBlank()) {
+                            setRequestProperty("Authorization", "Bearer $cleanApiKey")
+                            setRequestProperty("X-OpenJarvis-Api-Key", cleanApiKey)
+                        }
+                        if (cleanModel.isNotBlank()) {
+                            setRequestProperty("X-OpenJarvis-Model", cleanModel)
+                        }
+                        connectTimeout = 5000
+                        readTimeout = 8000
+                        doOutput = true
+                    }
+                    val payload = JSONObject().apply {
+                        if (cleanApiKey.isNotBlank()) put("api_key", cleanApiKey)
+                        if (cleanModel.isNotBlank()) {
+                            put("active_model", cleanModel)
+                            if (cleanModel.lowercase(Locale.ROOT).contains("gemini")) {
+                                put("gemini_model", cleanModel)
+                            } else {
+                                put("openrouter_model", cleanModel)
+                            }
+                        }
+                    }
+                    OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
+                    conn.responseCode
+                    conn.disconnect()
+                } catch (e: Exception) {
+                    Log.w("MainActivity", "Sync /api/config on save failed: ${e.message}")
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -768,20 +815,36 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                 }
 
                 val server = serverUrlState.value.removeSuffix("/")
+                val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+                val currentModel = activeModelState.value.trim().ifBlank {
+                    prefs.getString("active_model", "")?.trim() ?: ""
+                }
+                val currentKey = apiKeyState.value.trim().ifBlank {
+                    prefs.getString("api_key", "")?.trim() ?: ""
+                }
                 val (batteryPct, isCharging) = getBatteryTelemetry()
                 val body = JSONObject().apply {
                     put("message", clean)
                     put("tts", false)
                     put("device_battery", batteryPct)
                     put("device_charging", isCharging)
+                    if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
+                        put("model", currentModel)
+                    }
+                    if (currentKey.isNotBlank()) {
+                        put("api_key", currentKey)
+                    }
                 }
 
                 val reqBuilder = Request.Builder()
                     .url("$server/api/chat")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .addHeader("Accept", "application/json")
-                val currentKey = apiKeyState.value.trim()
+                if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
+                    reqBuilder.addHeader("X-OpenJarvis-Model", currentModel)
+                }
                 if (currentKey.isNotBlank()) {
+                    reqBuilder.addHeader("X-OpenJarvis-Api-Key", currentKey)
                     reqBuilder.addHeader("Authorization", "Bearer $currentKey")
                 }
 
@@ -1663,6 +1726,7 @@ private fun JarvisSettingsDialog(
     currentModel: String,
     currentApiKey: String,
     onDismiss: () -> Unit,
+    onCredentialsVerified: (String, String, String) -> Unit = { _, _, _ -> },
     onSave: (String, String, String) -> Unit,
     onAssistantSetup: () -> Unit,
     onOverlaySetup: () -> Unit,
@@ -1681,8 +1745,16 @@ private fun JarvisSettingsDialog(
     var proactiveAlertsEnabled by remember {
         mutableStateOf(prefs.getBoolean("proactive_alerts_enabled", true))
     }
+    var showFloatingHud by remember {
+        mutableStateOf(prefs.getBoolean(JarvisOverlayManager.PREF_OVERLAY_ENABLED, true))
+    }
     var pinFloatingHud by remember {
-        mutableStateOf(prefs.getBoolean(JarvisOverlayManager.PREF_PIN_HUD, false))
+        mutableStateOf(
+            prefs.getBoolean(
+                JarvisOverlayManager.PREF_OVERLAY_PINNED,
+                prefs.getBoolean(JarvisOverlayManager.PREF_PIN_HUD, false)
+            )
+        )
     }
 
     val coroutineScope = rememberCoroutineScope()
@@ -1940,8 +2012,13 @@ private fun JarvisSettingsDialog(
                                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                                     conn.setRequestProperty("Accept", "application/json")
                                     val k = apiKeyText.trim()
+                                    val m = modelText.trim()
                                     if (k.isNotBlank()) {
                                         conn.setRequestProperty("Authorization", "Bearer $k")
+                                        conn.setRequestProperty("X-OpenJarvis-Api-Key", k)
+                                    }
+                                    if (m.isNotBlank()) {
+                                        conn.setRequestProperty("X-OpenJarvis-Model", m)
                                     }
                                     conn.connectTimeout = 8000
                                     conn.readTimeout = 18000
@@ -1949,7 +2026,7 @@ private fun JarvisSettingsDialog(
 
                                     val body = JSONObject().apply {
                                         put("server_url", urlText.trim())
-                                        put("model", modelText.trim())
+                                        put("model", m)
                                         put("api_key", k)
                                         put("save", true)
                                     }
@@ -1966,6 +2043,13 @@ private fun JarvisSettingsDialog(
                                     withContext(Dispatchers.Main) {
                                         isTestingConnection = false
                                         if (status == "success") {
+                                            // Keep Android SharedPreferences and MainActivity state in sync with tested VPS credentials
+                                            prefs.edit().apply {
+                                                if (server.isNotBlank()) putString("server_url", server)
+                                                if (m.isNotBlank()) putString("active_model", m)
+                                                if (k.isNotBlank()) putString("api_key", k)
+                                            }.apply()
+                                            onCredentialsVerified(server, m, k)
                                             testDialogIsError = false
                                             testDialogTitle = "Connection Successful!"
                                             testDialogMessage = if (latency > 0) "$msg\nLatency: ${latency}ms" else msg
@@ -2289,7 +2373,7 @@ private fun JarvisSettingsDialog(
                     )
                 }
 
-                // Pin Floating HUD Toggle
+                // Show Floating HUD Overlay Master Toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -2297,25 +2381,72 @@ private fun JarvisSettingsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Pin Floating HUD",
+                            text = "Show Floating HUD Overlay",
                             color = TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Keep Iron Man HUD overlay permanently visible on top of screen",
+                            text = "Show dynamic Iron Man floating pill while listening/speaking outside the app",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = showFloatingHud,
+                        onCheckedChange = { checked ->
+                            showFloatingHud = checked
+                            prefs.edit().putBoolean(JarvisOverlayManager.PREF_OVERLAY_ENABLED, checked).apply()
+                            JarvisOverlayManager.init(context.applicationContext).setOverlayEnabled(checked)
+                            JarvisVoiceService.notifyOverlaySettingsChanged(
+                                context,
+                                overlayEnabled = checked,
+                                overlayPinned = pinFloatingHud
+                            )
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = CyanNeon,
+                            checkedTrackColor = CyanDim,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = DarkSurface
+                        )
+                    )
+                }
+
+                // Pin Floating HUD Permanently Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Pin Floating HUD Permanently",
+                            color = if (showFloatingHud) TextPrimary else TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Keep Iron Man Standby HUD pill pinned on top of screen (off = auto-hide after 2.5s)",
                             color = TextSecondary,
                             fontSize = 11.sp
                         )
                     }
                     Switch(
                         checked = pinFloatingHud,
+                        enabled = showFloatingHud,
                         onCheckedChange = { checked ->
                             pinFloatingHud = checked
-                            prefs.edit().putBoolean(JarvisOverlayManager.PREF_PIN_HUD, checked).apply()
-                            if (checked) {
-                                JarvisOverlayManager.instance?.showOverlay()
-                            }
+                            prefs.edit()
+                                .putBoolean(JarvisOverlayManager.PREF_OVERLAY_PINNED, checked)
+                                .putBoolean(JarvisOverlayManager.PREF_PIN_HUD, checked)
+                                .apply()
+                            JarvisOverlayManager.init(context.applicationContext).setPinned(checked)
+                            JarvisVoiceService.notifyOverlaySettingsChanged(
+                                context,
+                                overlayEnabled = showFloatingHud,
+                                overlayPinned = checked
+                            )
                         },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = CyanNeon,

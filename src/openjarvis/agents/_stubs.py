@@ -118,6 +118,16 @@ class BaseAgent(ABC):
                     else getattr(self, "_default_max_tokens", 1024)
                 )
 
+    @property
+    def engine(self) -> InferenceEngine:
+        """Return the backing inference engine."""
+        return self._engine
+
+    @property
+    def model(self) -> str:
+        """Return the configured model identifier."""
+        return self._model
+
     # ------------------------------------------------------------------
     # Concrete helpers
     # ------------------------------------------------------------------

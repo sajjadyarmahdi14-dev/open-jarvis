@@ -286,8 +286,7 @@ object ProactiveWatchdog {
 
         // 2. Floating HUD & Chat notice (+ subtle voice if headset / unmuted)
         scope.launch(Dispatchers.Main) {
-            JarvisOverlayManager.instance?.showOverlay()
-            JarvisOverlayManager.instance?.updateText("$title: $message")
+            JarvisOverlayManager.instance?.showTransientNotice("$title: $message", 4500L)
             JarvisVoiceService.instance?.let { svc ->
                 svc.broadcastUiUpdate(assistantReply = "⚠️ $title: $message")
                 if (!JarvisVoiceService.isServiceMuted) {
