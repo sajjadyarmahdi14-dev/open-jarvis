@@ -651,46 +651,77 @@ def test_call_contact_name_fast_path():
 
 
 def test_openrouter_fallback_pool_and_404_resilience():
-    """Verify openrouter/free is never used, and fallback activates on HTTP 404, 400, 429."""
+    """Verify hardcoded dead 2024/2025 models are purged, openrouter/free is backup, and 404 blacklists without redundant retry."""
     import httpx
     from openjarvis.core.types import Message, Role
-    from openjarvis.engine.cloud_rest import FREE_MODEL_FALLBACK_POOL, generate_openai_compat_rest
-
-    assert "openrouter/free" not in FREE_MODEL_FALLBACK_POOL
-    assert FREE_MODEL_FALLBACK_POOL[0] == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-
-    # Mock client where openrouter/free or first candidate fails with 404, but second candidate succeeds
-    call_counts = []
-
-    def mock_post(url, json=None, headers=None):
-        model = json.get("model", "")
-        call_counts.append(model)
-        if "openrouter/free" in model or len(call_counts) == 1:
-            req = httpx.Request("POST", url)
-            resp = httpx.Response(404, request=req, json={"error": {"message": "No endpoints available", "code": 404}})
-            return resp
-        # Second candidate succeeds
-        req = httpx.Request("POST", url)
-        resp = httpx.Response(200, request=req, json={
-            "choices": [{"message": {"role": "assistant", "content": "I am online and operational, sir."}}]
-        })
-        return resp
-
-    mock_client = MagicMock()
-    mock_client.post.side_effect = mock_post
-
-    res = generate_openai_compat_rest(
-        client=mock_client,
-        base_url="https://openrouter.ai/api/v1",
-        api_key="test-key",
-        model="openrouter/free",
-        messages=[Message(role=Role.USER, content="hello")],
+    from openjarvis.engine import cloud_rest
+    from openjarvis.engine.cloud_rest import (
+        FREE_MODEL_FALLBACK_POOL,
+        clear_model_penalties,
+        dead_models_cache,
+        generate_openai_compat_rest,
     )
 
-    assert "I am online" in res["content"]
-    assert len(call_counts) >= 2
-    # The first candidate was attempted, got 404, then auto-rotated to the next candidate
-    assert call_counts[0] != "openrouter/free"  # openrouter/free was purged and replaced
+    assert "openrouter/free" in FREE_MODEL_FALLBACK_POOL
+    for dead_legacy in (
+        "qwen/qwen-2.5-72b-instruct:free",
+        "google/gemma-3-27b-it:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "mistralai/mistral-small-3.1-24b-instruct:free",
+        "deepseek/deepseek-r1:free",
+    ):
+        assert dead_legacy not in FREE_MODEL_FALLBACK_POOL
+
+    clear_model_penalties()
+    old_detailed = list(cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED)
+    old_free = list(cloud_rest._OPENROUTER_LIVE_FREE_MODELS)
+    old_ts = cloud_rest._OPENROUTER_LIVE_MODELS_TS
+    old_fetched = cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED
+    cloud_rest._OPENROUTER_LIVE_FREE_MODELS = ["google/gemma-4-26b-a4b-it:free", "openrouter/free"]
+    cloud_rest._OPENROUTER_LIVE_MODELS_TS = 10**12
+    cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = True
+
+    call_counts = []
+    try:
+        def mock_post(url, json=None, headers=None):
+            model = json.get("model", "")
+            call_counts.append(model)
+            if model == "dead/old-model-2024:free":
+                req = httpx.Request("POST", url)
+                return httpx.Response(
+                    404,
+                    request=req,
+                    json={"error": {"message": "This model is unavailable for free", "code": 404}},
+                )
+            req = httpx.Request("POST", url)
+            return httpx.Response(
+                200,
+                request=req,
+                json={"choices": [{"message": {"role": "assistant", "content": "I am online and operational, sir."}}]},
+            )
+
+        mock_client = MagicMock()
+        mock_client.post.side_effect = mock_post
+
+        res = generate_openai_compat_rest(
+            client=mock_client,
+            base_url="https://openrouter.ai/api/v1",
+            api_key="test-key",
+            model="dead/old-model-2024:free",
+            messages=[Message(role=Role.USER, content="hello")],
+        )
+
+        assert "I am online" in res["content"]
+        # Must NOT waste a second retry on the dead 404 model
+        assert call_counts.count("dead/old-model-2024:free") == 1
+        assert "dead/old-model-2024:free" in dead_models_cache
+        assert len(call_counts) == 2
+    finally:
+        clear_model_penalties()
+        cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED = old_detailed
+        cloud_rest._OPENROUTER_LIVE_FREE_MODELS = old_free
+        cloud_rest._OPENROUTER_LIVE_MODELS_TS = old_ts
+        cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = old_fetched
 
 
 def test_test_connection_endpoint():
@@ -732,29 +763,47 @@ def test_test_connection_endpoint():
 
 
 def test_get_free_models_endpoint():
-    """Verify GET /api/models/free returns free models list with fallbacks and metadata."""
+    """Verify GET /api/models/free returns live free models, active_model, and blacklisted_models."""
+    from openjarvis.engine import cloud_rest
+
+    old_detailed = list(cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED)
+    old_free = list(cloud_rest._OPENROUTER_LIVE_FREE_MODELS)
+    old_ts = cloud_rest._OPENROUTER_LIVE_MODELS_TS
+    old_fetched = cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED
+    cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED = [
+        {"id": "google/gemma-4-26b-a4b-it:free", "name": "Gemma 4 26B", "context_length": 262144, "pricing": "free", "description": ""},
+        {"id": "openrouter/free", "name": "Free Router", "context_length": 200000, "pricing": "free", "description": ""},
+        {"id": "recursive/flint-v1.0:free", "name": "Flint", "context_length": 262144, "pricing": "free", "description": ""},
+    ]
+    cloud_rest._OPENROUTER_LIVE_FREE_MODELS = [m["id"] for m in cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED]
+    cloud_rest._OPENROUTER_LIVE_MODELS_TS = 10**12
+    cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = True
+
     client = TestClient(app)
+    try:
+        resp = client.get("/api/models/free")
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["status"] == "success"
+        assert d["count"] >= 3
+        assert "active_model" in d
+        assert "blacklisted_models" in d
+        models = d["models"]
+        assert any(m["id"] == "openrouter/free" for m in models)
+        assert any(m["id"] == "google/gemma-4-26b-a4b-it:free" for m in models)
+        for m in models:
+            assert "id" in m
+            assert "name" in m
+            assert m["pricing"] == "free"
 
-    # 1. Normal call with fallback/live models
-    resp = client.get("/api/models/free")
-    assert resp.status_code == 200
-    d = resp.json()
-    assert d["status"] == "success"
-    assert d["count"] >= 5
-    models = d["models"]
-    assert any(m["id"] == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" for m in models)
-    assert any(m["id"] == "meta-llama/llama-3.3-70b-instruct:free" for m in models)
-    assert any(m["id"] == "google/gemma-3-27b-it:free" for m in models)
-    # Check shape of model objects
-    for m in models:
-        assert "id" in m
-        assert "name" in m
-        assert m["id"].endswith(":free")
-
-    # 2. Call with Authorization header
-    resp2 = client.get("/api/models/free", headers={"Authorization": "Bearer test-key"})
-    assert resp2.status_code == 200
-    assert resp2.json()["status"] == "success"
+        resp2 = client.get("/api/models/free", headers={"Authorization": "Bearer test-key"})
+        assert resp2.status_code == 200
+        assert resp2.json()["status"] == "success"
+    finally:
+        cloud_rest._OPENROUTER_LIVE_MODELS_DETAILED = old_detailed
+        cloud_rest._OPENROUTER_LIVE_FREE_MODELS = old_free
+        cloud_rest._OPENROUTER_LIVE_MODELS_TS = old_ts
+        cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = old_fetched
 
 
 def test_media_controls_and_music_playback_fast_path():
@@ -937,9 +986,13 @@ def test_creator_lore_engine_stories():
     assert any(term in resp_fa for term in ("آماتور", "کصخل", "شانسی", "معمولی", "دکمه‌ها"))
 
 
-def test_agent_step_endpoint_and_strict_sanitizer():
+def test_agent_step_endpoint_and_strict_sanitizer(monkeypatch):
     """Verify /api/agent/step autonomous closed-loop planning and literal text sanitizer."""
+    from openjarvis.web import server as _srv
     from openjarvis.web.server import sanitize_literal_text
+
+    # Isolate deterministic UI step planner from any live OpenRouter engine cached by earlier tests
+    monkeypatch.setattr(_srv, "_cached_agent", None)
 
     # 1. Test Strict Literal Text Sanitizer
     assert sanitize_literal_text("and type hello and send it") == "hello"

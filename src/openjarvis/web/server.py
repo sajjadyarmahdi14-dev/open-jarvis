@@ -104,6 +104,7 @@ class ConfigUpdateRequest(BaseModel):
     openrouter_model: Optional[str] = None
     gemini_model: Optional[str] = None
     active_model: Optional[str] = None
+    model: Optional[str] = None
 
 
 class AgentStepRequest(BaseModel):
@@ -275,7 +276,7 @@ def _resolve_agent_engine_and_model(agent: Any) -> tuple[Any, str]:
     model_id = getattr(agent, "model", None)
     if not isinstance(model_id, str) or not model_id.strip():
         model_id = getattr(agent, "_model", None)
-    if not isinstance(model_id, str) or not model_id.strip() or model_id == "openrouter/free":
+    if not isinstance(model_id, str) or not model_id.strip():
         model_id = DEFAULT_OPENROUTER_MODEL
     return engine, model_id
 
@@ -311,8 +312,6 @@ def _sync_request_ai_overrides(
             bearer_key = auth[7:].strip()
 
     chosen_model = (req_model or header_model or "").strip()
-    if chosen_model == "openrouter/free":
-        chosen_model = ""
 
     raw_candidates = [req_api_key, header_key, bearer_key]
     chosen_key = ""
@@ -332,7 +331,8 @@ def _sync_request_ai_overrides(
 
     if chosen_model:
         current_default = os.environ.get("DEFAULT_MODEL", "").strip()
-        if chosen_model != current_default:
+        current_active = (get_config_status().get("active_model") or "").strip()
+        if chosen_model != current_default or chosen_model != current_active:
             save_kwargs["active_model"] = chosen_model
             if "gemini" in chosen_model.lower():
                 save_kwargs["gemini_model"] = chosen_model
@@ -364,8 +364,13 @@ def _get_or_create_agent():
     load_all_env_and_config()
     cfg_status = get_config_status()
     desired_model = cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
-    if desired_model == "openrouter/free":
-        desired_model = DEFAULT_OPENROUTER_MODEL
+
+    try:
+        from openjarvis.engine.cloud_rest import is_model_dead
+        if desired_model and is_model_dead(desired_model):
+            desired_model = "openrouter/free"
+    except Exception:
+        pass
 
     if _cached_agent is not None:
         _, cached_model = _resolve_agent_engine_and_model(_cached_agent)
@@ -1848,12 +1853,38 @@ async def update_config(req: ConfigUpdateRequest):
         else:
             op_key = clean_k
 
+    resolved_active = (req.active_model or req.model or "").strip() or None
+    resolved_or_model = (req.openrouter_model or "").strip() or None
+    resolved_gem_model = (req.gemini_model or "").strip() or None
+
+    if not resolved_active:
+        if resolved_or_model:
+            resolved_active = resolved_or_model
+        elif resolved_gem_model and gem_key:
+            resolved_active = resolved_gem_model
+
+    if resolved_active:
+        if "gemini" in resolved_active.lower():
+            if not resolved_gem_model:
+                resolved_gem_model = resolved_active
+        elif not resolved_or_model:
+            resolved_or_model = resolved_active
+
+    try:
+        from openjarvis.engine.cloud_rest import clear_model_penalties
+        if resolved_active:
+            clear_model_penalties(resolved_active)
+        if resolved_or_model:
+            clear_model_penalties(resolved_or_model)
+    except Exception:
+        pass
+
     updated_status = save_persistent_config(
         openrouter_api_key=op_key,
         gemini_api_key=gem_key,
-        openrouter_model=req.openrouter_model,
-        gemini_model=req.gemini_model,
-        active_model=req.active_model,
+        openrouter_model=resolved_or_model,
+        gemini_model=resolved_gem_model,
+        active_model=resolved_active,
     )
 
     # Invalidate cached agent and tools so the next request uses the fresh engine
@@ -1879,9 +1910,12 @@ async def update_config(req: ConfigUpdateRequest):
 async def get_free_models_endpoint(
     request: Request,
     api_key: Optional[str] = None,
+    refresh: bool = False,
 ):
-    """Return live free models available on OpenRouter, sorted with curated fallbacks."""
+    """Return live free models discovered from OpenRouter, active model, and blacklisted 404 models."""
     key = (api_key or "").strip()
+    if not key:
+        key = request.headers.get("x-openjarvis-api-key", "").strip()
     if not key:
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
@@ -1889,12 +1923,23 @@ async def get_free_models_endpoint(
     if not key:
         key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
 
-    from openjarvis.engine.cloud_rest import fetch_detailed_free_models
-    models = fetch_detailed_free_models(api_key=key)
+    from openjarvis.engine.cloud_rest import (
+        fetch_detailed_free_models,
+        get_blacklisted_dead_models,
+        get_rate_limited_models,
+    )
+    models = await asyncio.to_thread(fetch_detailed_free_models, api_key=key, force_refresh=refresh)
+    cfg_status = get_config_status()
+    blacklisted = get_blacklisted_dead_models()
+    rate_limited = get_rate_limited_models()
     return {
         "status": "success",
         "count": len(models),
+        "active_model": cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL,
         "models": models,
+        "blacklisted_models": blacklisted,
+        "dead_models": blacklisted,
+        "rate_limited_models": rate_limited,
     }
 
 
@@ -1916,8 +1961,14 @@ async def test_connection_endpoint(req: TestConnectionRequest, request: Request)
         key = ""
 
     model = (req.model or request.headers.get("x-openjarvis-model", "")).strip()
-    if not model or model == "openrouter/free":
+    if not model:
         model = os.environ.get("DEFAULT_MODEL") or DEFAULT_OPENROUTER_MODEL
+
+    try:
+        from openjarvis.engine.cloud_rest import clear_model_penalties
+        clear_model_penalties(model)
+    except Exception:
+        pass
 
     # If save is requested and key or model is provided, persist it immediately to .env & config
     if req.save and (key or model):
@@ -2772,8 +2823,8 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
         engine, agent_model = _resolve_agent_engine_and_model(agent)
         cfg_status = get_config_status()
         target_model = req_model or agent_model or cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
-        if not target_model or target_model == "openrouter/free":
-            target_model = DEFAULT_OPENROUTER_MODEL
+        if not target_model:
+            target_model = "openrouter/free"
 
         max_toks = _compute_chat_max_tokens(req.message, is_voice=is_voice)
         use_universal_clean_call = (
@@ -2804,9 +2855,10 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
             if type(engine).__name__ == "CloudEngine":
                 gen_kwargs.update({
                     "voice_fast": is_voice,
-                    "respect_selected_first": bool(req_model or not is_voice),
+                    "respect_selected_first": True,
                     "per_model_timeout": 8.0,
                     "overall_deadline_s": 18.0,
+                    "user_prompt": req.message,
                 })
 
             result_dict = await asyncio.to_thread(engine.generate, llm_messages, **gen_kwargs)
@@ -2993,8 +3045,8 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
 
         cfg_status = get_config_status()
         model = req_model or agent_model or cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL
-        if not model or model == "openrouter/free":
-            model = DEFAULT_OPENROUTER_MODEL
+        if not model:
+            model = "openrouter/free"
 
         max_toks = _compute_chat_max_tokens(req.message, is_voice=is_voice)
         input_text = req.message
@@ -3069,9 +3121,10 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                         temperature=0.7,
                         max_tokens=max_toks,
                         voice_fast=is_voice,
-                        respect_selected_first=bool(req_model or not is_voice),
+                        respect_selected_first=True,
                         first_token_timeout_s=8.0,
                         overall_deadline_s=18.0,
+                        user_prompt=req.message,
                     )
                     if is_cloud_eng
                     else engine.stream_full(messages, model=model)
@@ -3221,9 +3274,10 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                     if type(engine).__name__ == "CloudEngine":
                         gen_kwargs.update({
                             "voice_fast": is_voice,
-                            "respect_selected_first": bool(req_model or not is_voice),
+                            "respect_selected_first": True,
                             "per_model_timeout": min(8.0, remaining_budget),
                             "overall_deadline_s": remaining_budget,
+                            "user_prompt": req.message,
                         })
                     ns_res = await asyncio.to_thread(engine.generate, messages, **gen_kwargs)
                     if isinstance(ns_res, dict):

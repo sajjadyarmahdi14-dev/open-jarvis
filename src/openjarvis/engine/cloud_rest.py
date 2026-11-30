@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
@@ -543,34 +544,602 @@ def _build_minimal_clean_payload(
     return payload
 
 
-FREE_MODEL_FALLBACK_POOL: List[str] = [
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "google/gemma-3-27b-it:free",
-    "google/gemma-3-12b-it:free",
-    "google/gemma-3-4b-it:free",
-    "qwen/qwen-2.5-72b-instruct:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
-    "deepseek/deepseek-r1:free",
-    "deepseek/deepseek-chat:free",
-]
+DEAD_MODEL_TTL_S: float = 3600.0       # 60 minutes for confirmed HTTP 404 dead models
+RATE_LIMIT_COOLDOWN_S: float = 120.0   # 2 minutes for HTTP 429 rate-limited models
+OPENROUTER_CATALOG_TTL_S: float = 1800.0  # 30 minutes live catalog cache
+OPENROUTER_CATALOG_FAILURE_COOLDOWN_S: float = 30.0
 
-# Fast, non-reasoning instruct models prioritized FIRST for low-latency voice turns
-VOICE_FAST_MODEL_POOL: List[str] = [
-    "google/gemma-3-27b-it:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
-    "google/gemma-3-12b-it:free",
-    "google/gemma-3-4b-it:free",
-    "qwen/qwen-2.5-72b-instruct:free",
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-    "deepseek/deepseek-chat:free",
-]
+LOCAL_FREE_FALLBACK_POOL: List[str] = ["openrouter/free"]
+FREE_MODEL_FALLBACK_POOL: List[str] = list(LOCAL_FREE_FALLBACK_POOL)
+VOICE_FAST_MODEL_POOL: List[str] = list(LOCAL_FREE_FALLBACK_POOL)
+CURATED_FREE_MODELS: List[Dict[str, Any]] = []
+
+# In-memory health & discovery caches
+dead_models_cache: Dict[str, float] = {}
+rate_limit_cooldown_cache: Dict[str, float] = {}
+
+_OPENROUTER_LIVE_FREE_MODELS: List[str] = []
+_OPENROUTER_LIVE_MODELS_DETAILED: List[Dict[str, Any]] = []
+_OPENROUTER_FULL_CATALOG_IDS: List[str] = []
+_OPENROUTER_LIVE_MODELS_TS: float = 0.0
+_OPENROUTER_LIVE_MODELS_FAIL_TS: float = 0.0
+_OPENROUTER_LIVE_MODELS_FETCHED: bool = False
+
+_EXCLUDED_CATALOG_SUBSTRINGS = (
+    "embed",
+    "embedding",
+    "moderation",
+    "llama-guard",
+    "safeguard",
+    "rerank",
+    "lyria",
+    "whisper",
+    "tts",
+    "dall-e",
+    "imagen",
+    "flux",
+    "stable-diffusion",
+    "midjourney",
+    "sora",
+    "veo",
+)
+
+_DEAD_MODEL_ERROR_PHRASES = (
+    "unavailable for free",
+    "no longer available",
+    "no endpoints found",
+    "is not a valid model",
+    "model not found",
+    "does not exist",
+)
+
+_CONTEXT_BLOCK_PREFIX_RE = re.compile(
+    r"^(?:\[(?:CURRENT DATE|LONG-TERM MEMORY|LANGUAGE OVERRIDE|RELEVANT APPS|"
+    r"Screen Context|REAL WEB SEARCH RESULTS|LIVE WEB SEARCH RESULTS|"
+    r"CRITICAL IMAGE RULE|ACTIVE[^\]]*)\]:?[\s\S]*?(?:\n\n|\Z))+",
+    re.IGNORECASE,
+)
+
+
+def _prune_expired_caches(now: Optional[float] = None) -> None:
+    """Drop expired TTL entries from dead_models_cache and rate_limit_cooldown_cache."""
+    ts = time.monotonic() if now is None else now
+    for cache in (dead_models_cache, rate_limit_cooldown_cache):
+        expired = [k for k, exp in cache.items() if ts >= exp]
+        for k in expired:
+            cache.pop(k, None)
+
+
+def mark_model_dead(model_id: str, reason: str = "", ttl: float = DEAD_MODEL_TTL_S) -> None:
+    """Blacklist a confirmed 404/unavailable model slug for 60 minutes."""
+    clean = (model_id or "").strip()
+    if not clean:
+        return
+    dead_models_cache[clean] = time.monotonic() + max(1.0, float(ttl))
+    logger.warning(
+        "Blacklisted dead OpenRouter model=%s for %.0fm (reason=%s)",
+        clean,
+        ttl / 60.0,
+        (reason or "").replace("\n", " ").strip()[:160] or "HTTP 404",
+    )
+
+
+def is_model_dead(model_id: str) -> bool:
+    """Return True if model_id is currently blacklisted due to HTTP 404 / unavailability."""
+    clean = (model_id or "").strip()
+    if not clean:
+        return False
+    _prune_expired_caches()
+    return clean in dead_models_cache
+
+
+def get_blacklisted_dead_models() -> List[str]:
+    """Return currently active blacklisted dead model IDs."""
+    _prune_expired_caches()
+    return sorted(dead_models_cache.keys())
+
+
+def cooldown_rate_limited_model(model_id: str, ttl: float = RATE_LIMIT_COOLDOWN_S) -> None:
+    """Temporarily cool down a HTTP 429 rate-limited model for 2 minutes."""
+    clean = (model_id or "").strip()
+    if not clean:
+        return
+    rate_limit_cooldown_cache[clean] = time.monotonic() + max(1.0, float(ttl))
+    logger.warning("Cooling down rate-limited model=%s for %.0fs", clean, ttl)
+
+
+def is_model_cooled_down(model_id: str) -> bool:
+    """Return True if model_id is in temporary HTTP 429 cooldown."""
+    clean = (model_id or "").strip()
+    if not clean:
+        return False
+    _prune_expired_caches()
+    return clean in rate_limit_cooldown_cache
+
+
+def get_rate_limited_models() -> List[str]:
+    """Return currently cooled-down HTTP 429 model IDs."""
+    _prune_expired_caches()
+    return sorted(rate_limit_cooldown_cache.keys())
+
+
+def clear_model_penalties(model_id: Optional[str] = None) -> None:
+    """Clear blacklisted 404 / cooldown state for a specific model (e.g. saved in Settings) or all."""
+    if model_id is None:
+        dead_models_cache.clear()
+        rate_limit_cooldown_cache.clear()
+        return
+    clean = model_id.strip()
+    if clean:
+        dead_models_cache.pop(clean, None)
+        rate_limit_cooldown_cache.pop(clean, None)
+
+
+def _is_dead_model_error(status_code: Optional[int], err_text: str = "") -> bool:
+    """Detect HTTP 404 or explicit unavailable-model error responses that must NEVER be retried non-streaming."""
+    if status_code == 404:
+        return True
+    t = (err_text or "").lower()
+    if not t:
+        return False
+    return any(p in t for p in _DEAD_MODEL_ERROR_PHRASES)
+
+
+def _extract_error_code_and_message(obj: Any) -> Tuple[Optional[int], str]:
+    """Safely extract numeric error code and error text from a JSON error response/chunk."""
+    if not isinstance(obj, dict):
+        return None, ""
+    err = obj.get("error")
+    if not err:
+        return None, ""
+    if isinstance(err, dict):
+        raw_code = err.get("code")
+        try:
+            code = int(raw_code) if raw_code is not None and str(raw_code).isdigit() else None
+        except (TypeError, ValueError):
+            code = None
+        msg = str(err.get("message") or err)
+        return code, msg
+    return None, str(err)
+
+
+def _extract_user_prompt_for_language(
+    messages: Sequence[Message],
+    user_prompt: Optional[str] = None,
+) -> str:
+    """Return the clean user prompt text (excluding system/history/injected memory/app headers)."""
+    if isinstance(user_prompt, str) and user_prompt.strip():
+        return user_prompt.strip()
+    for m in reversed(list(messages)):
+        role = getattr(m, "role", None)
+        role_val = getattr(role, "value", role)
+        if str(role_val).lower() == "user":
+            raw = str(getattr(m, "content", "") or "").strip()
+            if not raw:
+                continue
+            stripped = _CONTEXT_BLOCK_PREFIX_RE.sub("", raw).strip()
+            return stripped or raw
+    return ""
+
+
+def detect_user_prompt_is_persian(
+    messages: Sequence[Message],
+    user_prompt: Optional[str] = None,
+) -> bool:
+    """Detect Persian/Arabic script strictly from the user's own prompt (never history/memory/apps)."""
+    clean_prompt = _extract_user_prompt_for_language(messages, user_prompt=user_prompt)
+    return bool(clean_prompt and re.search(r"[\u0600-\u06FF]", clean_prompt))
 
 
 def _is_reasoning_model_id(model_id: str) -> bool:
     ml = (model_id or "").lower()
     return any(k in ml for k in ("reasoning", "reasoner", "nemotron", "deepseek-r1", "qwq", "thinking", ":thinking"))
+
+
+def _is_heavy_reasoning_model(model_id: str) -> bool:
+    """Identify heavy reasoning or giant (>150B) models sorted behind fast general instruct models."""
+    ml = (model_id or "").lower()
+    if any(k in ml for k in ("reasoning", "reasoner", "deepseek-r1", "qwq", "thinking", ":thinking", "ultra")):
+        return True
+    m_sz = re.search(r"(?:^|[-_/:])(\d+(?:\.\d+)?)b(?:[-_/:]|$)", ml)
+    if m_sz:
+        try:
+            if float(m_sz.group(1)) >= 150.0:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _extract_param_billions(model_id: str) -> float:
+    m_sz = re.search(r"(?:^|[-_/:])(\d+(?:\.\d+)?)b(?:[-_/:]|$)", (model_id or "").lower())
+    if m_sz:
+        try:
+            return float(m_sz.group(1))
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _is_zero_price(val: Any) -> bool:
+    if val is None or val == "":
+        return False
+    try:
+        return float(str(val).strip()) == 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_non_chat_catalog_item(model_id: str, item: Dict[str, Any]) -> bool:
+    """Exclude embedding, image-only, moderation, and audio/music generation models."""
+    if model_id == "openrouter/free":
+        return False
+    name_str = str(item.get("name") or "")
+    combined = f"{model_id} {name_str}".lower()
+    if any(tok in combined for tok in _EXCLUDED_CATALOG_SUBSTRINGS):
+        return True
+
+    arch = item.get("architecture")
+    if isinstance(arch, dict):
+        out_mods = [str(m).strip().lower() for m in (arch.get("output_modalities") or []) if m]
+        if out_mods:
+            if "text" not in out_mods:
+                return True
+            if any(m in out_mods for m in ("image", "embedding", "embeddings", "video")):
+                return True
+            if "audio" in out_mods and "omni" not in model_id.lower():
+                return True
+        modality = str(arch.get("modality") or "").strip().lower()
+        if "embedding" in modality:
+            return True
+        if "->" in modality:
+            out_side = modality.split("->", 1)[1].strip()
+            if out_side in ("image", "audio", "embedding", "embeddings", "video"):
+                return True
+    return False
+
+
+def _rank_free_model_key(meta: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
+    """Rank discovered free models: fast general instruct (non-tiny, non-heavy, good ctx) first."""
+    mid = meta["id"]
+    ml = mid.lower()
+    ctx = int(meta.get("context_length") or 32768)
+    params_b = _extract_param_billions(mid)
+    is_heavy = _is_heavy_reasoning_model(mid)
+    is_tiny = 0.0 < params_b < 4.0
+
+    if is_heavy:
+        tier = 2
+    elif is_tiny:
+        tier = 3
+    else:
+        tier = 0
+
+    instruct_hints = ("flash", "lightning", "instruct", "-it:", "-it", "gemma", "llama", "qwen", "mistral", "ernie", "flint", "chat")
+    has_fast_hint = 0 if any(k in ml for k in instruct_hints) else 1
+    if ctx >= 128000:
+        ctx_bucket = 0
+    elif ctx >= 32768:
+        ctx_bucket = 1
+    elif ctx >= 8192:
+        ctx_bucket = 2
+    else:
+        ctx_bucket = 3
+    size_bucket = 0 if (7.0 <= params_b <= 75.0 or "flash" in ml or "lightning" in ml) else 1
+    return (tier, has_fast_hint, ctx_bucket, size_bucket, ml)
+
+
+def _parse_and_rank_openrouter_catalog(catalog_json: Any) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Filter live OpenRouter catalog for chat-capable free models and rank for fast chat/voice."""
+    raw_items = catalog_json.get("data", []) if isinstance(catalog_json, dict) else []
+    if not isinstance(raw_items, list):
+        return [], list(LOCAL_FREE_FALLBACK_POOL), []
+
+    all_ids: List[str] = []
+    seen_all = set()
+    free_items: List[Dict[str, Any]] = []
+    seen_free = set()
+    router_meta: Optional[Dict[str, Any]] = None
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        m_id = str(item.get("id") or "").strip()
+        if not m_id:
+            continue
+        if m_id not in seen_all:
+            seen_all.add(m_id)
+            all_ids.append(m_id)
+
+        pricing = item.get("pricing") or {}
+        if not isinstance(pricing, dict):
+            pricing = {}
+        has_pricing = "prompt" in pricing or "completion" in pricing
+        is_zero_priced = _is_zero_price(pricing.get("prompt")) and _is_zero_price(pricing.get("completion"))
+        is_free = (m_id == "openrouter/free") or m_id.endswith(":free") or (has_pricing and is_zero_priced)
+        if not is_free:
+            continue
+        if _is_non_chat_catalog_item(m_id, item):
+            continue
+        if m_id in seen_free:
+            continue
+        seen_free.add(m_id)
+
+        arch = item.get("architecture") if isinstance(item.get("architecture"), dict) else {}
+        in_mods = [str(m).strip().lower() for m in (arch.get("input_modalities") or []) if m]
+        meta = {
+            "id": m_id,
+            "name": str(item.get("name") or m_id),
+            "context_length": int(item.get("context_length") or 32768),
+            "pricing": "free",
+            "description": str(item.get("description") or "")[:160],
+            "input_modalities": in_mods,
+            "is_reasoning": _is_heavy_reasoning_model(m_id),
+            "is_vision": ("image" in in_mods) or any(k in m_id.lower() for k in ("vision", "-vl", "gemma-4", "omni")),
+        }
+        if m_id == "openrouter/free":
+            router_meta = meta
+        else:
+            free_items.append(meta)
+
+    free_items.sort(key=_rank_free_model_key)
+
+    if router_meta is None:
+        router_meta = {
+            "id": "openrouter/free",
+            "name": "OpenRouter: Free Models Router",
+            "context_length": 200000,
+            "pricing": "free",
+            "description": "OpenRouter automatic router across currently active free models.",
+            "input_modalities": ["text", "image"],
+            "is_reasoning": False,
+            "is_vision": True,
+        }
+
+    # Place openrouter/free right near the top (#2 after fastest general instruct model, or #1 if solo)
+    if free_items:
+        ranked_detailed = [free_items[0], router_meta] + free_items[1:]
+    else:
+        ranked_detailed = [router_meta]
+
+    ranked_ids = [m["id"] for m in ranked_detailed]
+    return ranked_detailed, ranked_ids, all_ids
+
+
+def _catalog_headers(api_key: Optional[str] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    effective_key = (
+        (api_key or "").strip()
+        or os.environ.get("OPENROUTER_API_KEY", "").strip()
+        or os.environ.get("OPENAI_API_KEY", "").strip()
+    )
+    if effective_key:
+        headers["Authorization"] = f"Bearer {effective_key}"
+    return headers
+
+
+def _update_catalog_cache(
+    detailed: List[Dict[str, Any]],
+    ids: List[str],
+    all_ids: List[str],
+    *,
+    succeeded: bool,
+) -> None:
+    global _OPENROUTER_LIVE_FREE_MODELS, _OPENROUTER_LIVE_MODELS_DETAILED
+    global _OPENROUTER_FULL_CATALOG_IDS, _OPENROUTER_LIVE_MODELS_TS
+    global _OPENROUTER_LIVE_MODELS_FAIL_TS, _OPENROUTER_LIVE_MODELS_FETCHED
+    now = time.monotonic()
+    _OPENROUTER_LIVE_MODELS_DETAILED = detailed
+    _OPENROUTER_LIVE_FREE_MODELS = ids
+    if all_ids:
+        _OPENROUTER_FULL_CATALOG_IDS = all_ids
+    _OPENROUTER_LIVE_MODELS_FETCHED = True
+    if succeeded:
+        _OPENROUTER_LIVE_MODELS_TS = now
+        _OPENROUTER_LIVE_MODELS_FAIL_TS = 0.0
+    else:
+        _OPENROUTER_LIVE_MODELS_TS = 0.0
+        _OPENROUTER_LIVE_MODELS_FAIL_TS = now
+
+
+def _is_catalog_cache_valid(force_refresh: bool = False) -> bool:
+    if force_refresh:
+        return False
+    now = time.monotonic()
+    if _OPENROUTER_LIVE_MODELS_TS > 0.0 and _OPENROUTER_LIVE_FREE_MODELS:
+        if (now - _OPENROUTER_LIVE_MODELS_TS) < OPENROUTER_CATALOG_TTL_S:
+            return True
+    if _OPENROUTER_LIVE_MODELS_FAIL_TS > 0.0 and _OPENROUTER_LIVE_FREE_MODELS:
+        if (now - _OPENROUTER_LIVE_MODELS_FAIL_TS) < OPENROUTER_CATALOG_FAILURE_COOLDOWN_S:
+            return True
+    return False
+
+
+def fetch_live_free_models(
+    force_refresh: bool = False,
+    api_key: Optional[str] = None,
+) -> List[str]:
+    """Query OpenRouter live catalog (5s timeout, 30-min cache) and return ranked free model IDs."""
+    if _is_catalog_cache_valid(force_refresh=force_refresh):
+        return list(_OPENROUTER_LIVE_FREE_MODELS)
+
+    headers = _catalog_headers(api_key)
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(f"{OPENROUTER_API_BASE}/models", headers=headers)
+        if resp.is_success:
+            detailed, ids, all_ids = _parse_and_rank_openrouter_catalog(resp.json())
+            if ids:
+                _update_catalog_cache(detailed, ids, all_ids, succeeded=True)
+                return list(ids)
+        else:
+            logger.warning("OpenRouter /models returned HTTP %s during free-model discovery", resp.status_code)
+    except Exception as exc:
+        logger.warning("Error fetching live free models from OpenRouter: %s", exc)
+
+    fallback_detailed = [
+        {
+            "id": "openrouter/free",
+            "name": "OpenRouter: Free Models Router",
+            "context_length": 200000,
+            "pricing": "free",
+            "description": "Local fallback to OpenRouter Free Models Router when catalog fetch fails.",
+            "input_modalities": ["text", "image"],
+            "is_reasoning": False,
+            "is_vision": True,
+        }
+    ]
+    _update_catalog_cache(fallback_detailed, list(LOCAL_FREE_FALLBACK_POOL), [], succeeded=False)
+    return list(LOCAL_FREE_FALLBACK_POOL)
+
+
+async def afetch_live_free_models(
+    force_refresh: bool = False,
+    api_key: Optional[str] = None,
+) -> List[str]:
+    """Async version of fetch_live_free_models using 5s httpx timeout and 30-min cache."""
+    if _is_catalog_cache_valid(force_refresh=force_refresh):
+        return list(_OPENROUTER_LIVE_FREE_MODELS)
+
+    headers = _catalog_headers(api_key)
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{OPENROUTER_API_BASE}/models", headers=headers)
+        if resp.is_success:
+            detailed, ids, all_ids = _parse_and_rank_openrouter_catalog(resp.json())
+            if ids:
+                _update_catalog_cache(detailed, ids, all_ids, succeeded=True)
+                return list(ids)
+        else:
+            logger.warning("OpenRouter /models returned HTTP %s during async free-model discovery", resp.status_code)
+    except Exception as exc:
+        logger.warning("Error fetching live free models (async) from OpenRouter: %s", exc)
+
+    fallback_detailed = [
+        {
+            "id": "openrouter/free",
+            "name": "OpenRouter: Free Models Router",
+            "context_length": 200000,
+            "pricing": "free",
+            "description": "Local fallback to OpenRouter Free Models Router when catalog fetch fails.",
+            "input_modalities": ["text", "image"],
+            "is_reasoning": False,
+            "is_vision": True,
+        }
+    ]
+    _update_catalog_cache(fallback_detailed, list(LOCAL_FREE_FALLBACK_POOL), [], succeeded=False)
+    return list(LOCAL_FREE_FALLBACK_POOL)
+
+
+def fetch_detailed_free_models(
+    api_key: Optional[str] = None,
+    force_refresh: bool = False,
+) -> List[Dict[str, Any]]:
+    """Fetch live free models with metadata from OpenRouter, cached for 30 minutes."""
+    fetch_live_free_models(force_refresh=force_refresh, api_key=api_key)
+    return [dict(item) for item in _OPENROUTER_LIVE_MODELS_DETAILED]
+
+
+def get_openrouter_free_models(
+    api_key: Optional[str] = None,
+    force_refresh: bool = False,
+) -> List[str]:
+    """Compatibility wrapper returning live discovered free OpenRouter model IDs."""
+    return fetch_live_free_models(force_refresh=force_refresh, api_key=api_key)
+
+
+def _normalize_openrouter_slug(model: Optional[str]) -> str:
+    """Normalize user model strings without breaking 'openrouter/free' or full slugs."""
+    m = (model or "").strip()
+    if not m:
+        return ""
+    if m.lower() == "free" or m.lower() == "openrouter/free":
+        return "openrouter/free"
+    if m.startswith("openrouter/") and m.count("/") >= 2:
+        return m.removeprefix("openrouter/")
+    return m
+
+
+def resolve_openrouter_model_name(
+    requested_model: str,
+    catalog_ids: Optional[Sequence[str]] = None,
+    all_catalog_ids: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Resolve exact, missing-:free, or short partial model names against live OpenRouter catalog."""
+    clean = _normalize_openrouter_slug(requested_model)
+    if not clean:
+        return []
+    if clean in ("openrouter/free", "openrouter/auto"):
+        return [clean]
+
+    free_pool = [c for c in (catalog_ids if catalog_ids is not None else _OPENROUTER_LIVE_FREE_MODELS) if c]
+    full_pool = [c for c in (all_catalog_ids if all_catalog_ids is not None else _OPENROUTER_FULL_CATALOG_IDS) if c]
+    combined = list(dict.fromkeys(free_pool + full_pool))
+
+    resolved: List[str] = []
+    q_low = clean.lower()
+
+    def _add(cand: str) -> None:
+        if cand and cand not in resolved:
+            resolved.append(cand)
+
+    # Full slug (vendor/model...)
+    if "/" in clean:
+        exact_free = next((c for c in free_pool if c.lower() == f"{q_low}:free"), None)
+        exact_in_free = next((c for c in free_pool if c.lower() == q_low), None)
+        exact_in_full = next((c for c in full_pool if c.lower() == q_low), None)
+
+        if exact_in_free:
+            _add(exact_in_free)
+        elif exact_in_full:
+            _add(exact_in_full)
+            if exact_free:
+                _add(exact_free)
+        else:
+            # Prefer exact slug first if not in catalog, or matched :free variant immediately next
+            _add(clean)
+            if exact_free:
+                _add(exact_free)
+            else:
+                # Partial vendor/model prefix or substring match in live catalog (preferring :free)
+                partial_matches = [
+                    c for c in combined
+                    if c != "openrouter/free"
+                    and (
+                        c.lower().startswith(q_low)
+                        or q_low in c.lower().removesuffix(":free")
+                    )
+                ]
+                partial_matches.sort(key=lambda c: (0 if c.endswith(":free") else 1, len(c), c.lower()))
+                for pm in partial_matches[:3]:
+                    _add(pm)
+        return resolved
+
+    # Short / partial name without vendor slash (e.g. "flint", "gemma-4", "ernie")
+    short_matches: List[Tuple[int, int, str]] = []
+    for c in combined:
+        if c in ("openrouter/free", "openrouter/auto"):
+            continue
+        cl = c.lower()
+        tail = cl.split("/", 1)[-1]
+        tail_base = tail.removesuffix(":free")
+        is_free_tier = 0 if c.endswith(":free") or c in free_pool else 1
+        if tail_base == q_low or tail == q_low:
+            short_matches.append((is_free_tier, 0, c))
+        elif tail_base.startswith(q_low):
+            short_matches.append((is_free_tier, 1, c))
+        elif q_low in tail_base:
+            short_matches.append((is_free_tier, 2, c))
+        elif q_low in cl:
+            short_matches.append((is_free_tier, 3, c))
+
+    short_matches.sort(key=lambda t: (t[0], t[1], len(t[2]), t[2].lower()))
+    for _, _, matched_id in short_matches[:3]:
+        _add(matched_id)
+
+    if not resolved:
+        _add(clean)
+    return resolved
 
 
 def _select_candidate_models(
@@ -580,169 +1149,67 @@ def _select_candidate_models(
     *,
     voice_fast: bool = False,
     is_async: bool = False,
-    respect_selected_first: bool = False,
+    respect_selected_first: bool = True,
 ) -> List[str]:
-    """Select prioritized candidate models without blocking async loops on live /models fetches."""
+    """Select healthy live candidate models, honoring user's selection first and skipping dead 404 slugs."""
+    _prune_expired_caches()
     is_openrouter = "openrouter" in (base_url or "").lower()
-    clean_model = "" if not model or model == "openrouter/free" else model
+    norm_model = _normalize_openrouter_slug(model) if is_openrouter else (model or "").strip()
 
-    if voice_fast and is_openrouter and not respect_selected_first:
-        models_to_try: List[str] = []
-        if clean_model and not _is_reasoning_model_id(clean_model):
-            models_to_try.append(clean_model)
-        for pm in VOICE_FAST_MODEL_POOL:
-            if pm not in models_to_try and pm != "openrouter/free":
-                models_to_try.append(pm)
-        if clean_model and clean_model not in models_to_try:
-            models_to_try.append(clean_model)
-        if _OPENROUTER_LIVE_MODELS_FETCHED and _OPENROUTER_LIVE_FREE_MODELS:
-            for lm in _OPENROUTER_LIVE_FREE_MODELS:
-                if lm not in models_to_try and lm != "openrouter/free":
-                    models_to_try.append(lm)
-        models_to_try = [m for m in models_to_try if m != "openrouter/free"][:5]
-        return models_to_try or [VOICE_FAST_MODEL_POOL[0]]
+    if not is_openrouter:
+        return [norm_model] if norm_model else list(LOCAL_FREE_FALLBACK_POOL)
 
-    initial_model = (
-        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-        if model == "openrouter/free"
-        else model
-    )
-    models_to_try = [initial_model]
-    if is_openrouter:
-        pool = VOICE_FAST_MODEL_POOL if voice_fast else FREE_MODEL_FALLBACK_POOL
-        for pm in pool:
-            if pm not in models_to_try and pm != "openrouter/free":
-                models_to_try.append(pm)
-        if not is_async:
-            try:
-                live_free = get_openrouter_free_models(api_key)
-                for lm in live_free:
-                    if lm not in models_to_try and lm != "openrouter/free":
-                        models_to_try.append(lm)
-            except Exception:
-                pass
-        elif _OPENROUTER_LIVE_MODELS_FETCHED and _OPENROUTER_LIVE_FREE_MODELS:
-            for lm in _OPENROUTER_LIVE_FREE_MODELS:
-                if lm not in models_to_try and lm != "openrouter/free":
-                    models_to_try.append(lm)
-    models_to_try = [m for m in models_to_try if m != "openrouter/free"]
-    if not models_to_try:
-        models_to_try = ["nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"]
-    return models_to_try[:5 if voice_fast else 8] if is_async else models_to_try[:8]
+    if not is_async:
+        live_free = fetch_live_free_models(api_key=api_key)
+    elif _OPENROUTER_LIVE_MODELS_FETCHED and _OPENROUTER_LIVE_FREE_MODELS:
+        live_free = list(_OPENROUTER_LIVE_FREE_MODELS)
+    else:
+        live_free = list(LOCAL_FREE_FALLBACK_POOL)
 
-CURATED_FREE_MODELS: List[Dict[str, Any]] = [
-    {
-        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-        "name": "NVIDIA: Nemotron-3 Nano Omni Reasoning (Free)",
-        "context_length": 32768,
-        "pricing": "free",
-        "description": "Fast multi-modal reasoning engine with low latency.",
-    },
-    {
-        "id": "google/gemma-3-27b-it:free",
-        "name": "Google: Gemma 3 27B Instruct (Free)",
-        "context_length": 32768,
-        "pricing": "free",
-        "description": "Google lightweight instruction-tuned model.",
-    },
-    {
-        "id": "meta-llama/llama-3.3-70b-instruct:free",
-        "name": "Meta: Llama 3.3 70B Instruct (Free)",
-        "context_length": 131072,
-        "pricing": "free",
-        "description": "State-of-the-art open weights flagship by Meta.",
-    },
-    {
-        "id": "qwen/qwen-2.5-72b-instruct:free",
-        "name": "Qwen: Qwen 2.5 72B Instruct (Free)",
-        "context_length": 32768,
-        "pricing": "free",
-        "description": "High intelligence multilingual model by Alibaba.",
-    },
-    {
-        "id": "mistralai/mistral-small-3.1-24b-instruct:free",
-        "name": "Mistral: Mistral Small 3.1 24B (Free)",
-        "context_length": 32768,
-        "pricing": "free",
-        "description": "Efficient and powerful instruction model by Mistral AI.",
-    },
-]
+    user_candidates = resolve_openrouter_model_name(
+        norm_model,
+        catalog_ids=live_free,
+        all_catalog_ids=_OPENROUTER_FULL_CATALOG_IDS,
+    ) if norm_model else []
 
-_OPENROUTER_LIVE_FREE_MODELS: List[str] = []
-_OPENROUTER_LIVE_MODELS_FETCHED: bool = False
+    ordered: List[str] = []
 
+    def _push(cand: str) -> None:
+        if cand and cand not in ordered:
+            ordered.append(cand)
 
-def fetch_detailed_free_models(api_key: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Fetch live free models list from OpenRouter with metadata, sorted with curated fallbacks."""
-    headers = {}
-    effective_key = api_key or os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if effective_key:
-        headers["Authorization"] = f"Bearer {effective_key}"
+    # Always honor user's explicitly selected/resolved model FIRST (unless caller explicitly prefers fast-first)
+    if respect_selected_first or not voice_fast:
+        for uc in user_candidates:
+            _push(uc)
+    else:
+        for uc in user_candidates:
+            if not _is_heavy_reasoning_model(uc):
+                _push(uc)
 
-    results: List[Dict[str, Any]] = []
-    seen_ids = set()
+    # Append live discovered free models (already ranked: fast general instruct + openrouter/free near top)
+    for lm in live_free:
+        _push(lm)
 
-    try:
-        with httpx.Client(timeout=6.0) as client:
-            resp = client.get("https://openrouter.ai/api/v1/models", headers=headers)
-            if resp.is_success:
-                data = resp.json().get("data", [])
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    m_id = str(item.get("id", "")).strip()
-                    pricing = item.get("pricing") or {}
-                    prompt_price = str(pricing.get("prompt", "")).strip()
-                    is_free = m_id.endswith(":free") or (prompt_price in ("0", "0.0") and m_id.endswith(":free"))
-                    if is_free and m_id != "openrouter/free" and m_id not in seen_ids:
-                        seen_ids.add(m_id)
-                        results.append({
-                            "id": m_id,
-                            "name": item.get("name") or m_id,
-                            "context_length": item.get("context_length") or 32768,
-                            "pricing": "free",
-                            "description": item.get("description", "")[:160],
-                        })
-    except Exception as exc:
-        logger.warning("Error fetching live models from OpenRouter: %s", exc)
+    if voice_fast and not respect_selected_first:
+        for uc in user_candidates:
+            _push(uc)
 
-    # Curated fallbacks/priority items
-    curated_map = {c["id"]: c for c in CURATED_FREE_MODELS}
-    final_list: List[Dict[str, Any]] = []
+    # Skip confirmed HTTP 404 dead models immediately; also skip 429-cooled-down models when healthy ones exist
+    non_dead = [m for m in ordered if not is_model_dead(m)]
+    if not non_dead:
+        non_dead = ["openrouter/free"]
 
-    # 1. Add curated models first (updating with live metadata if available)
-    for c_id, c_item in curated_map.items():
-        matched = next((r for r in results if r["id"] == c_id), None)
-        if matched:
-            final_list.append(matched)
-        else:
-            final_list.append(dict(c_item))
-        seen_ids.add(c_id)
+    healthy = [m for m in non_dead if not is_model_cooled_down(m)]
+    if healthy:
+        final_pool = healthy
+    else:
+        # When every live candidate is in 2-min 429 cooldown, keep non_dead sorted by earliest expiry
+        # so multi-candidate failover/recovery remains intact.
+        final_pool = sorted(non_dead, key=lambda m: rate_limit_cooldown_cache.get(m, 0.0))
 
-    # 2. Add remaining live free models discovered from OpenRouter
-    for r in results:
-        if r["id"] not in curated_map:
-            final_list.append(r)
-
-    # Ensure default reasoning model is strictly at the very top
-    top_model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-    final_list.sort(key=lambda x: 0 if x["id"] == top_model else 1)
-    return final_list
-
-
-def get_openrouter_free_models(api_key: Optional[str] = None) -> List[str]:
-    """Fetch live free models list from OpenRouter API, cached in memory."""
-    global _OPENROUTER_LIVE_FREE_MODELS, _OPENROUTER_LIVE_MODELS_FETCHED
-    if _OPENROUTER_LIVE_MODELS_FETCHED and _OPENROUTER_LIVE_FREE_MODELS:
-        return list(_OPENROUTER_LIVE_FREE_MODELS)
-    detailed = fetch_detailed_free_models(api_key)
-    free_ids = [m["id"] for m in detailed if m.get("id")]
-    if free_ids:
-        _OPENROUTER_LIVE_FREE_MODELS = free_ids
-        _OPENROUTER_LIVE_MODELS_FETCHED = True
-        return list(_OPENROUTER_LIVE_FREE_MODELS)
-    _OPENROUTER_LIVE_MODELS_FETCHED = True
-    return list(FREE_MODEL_FALLBACK_POOL)
+    limit = 6 if voice_fast else 8
+    return final_pool[:limit]
 
 
 def generate_openai_compat_rest(
@@ -756,7 +1223,7 @@ def generate_openai_compat_rest(
     extra_headers: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Synchronous OpenAI-compatible completion with multi-model fallback and tool_calls support."""
+    """Synchronous OpenAI-compatible completion with live free-model failover and 404 blacklisting."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -764,7 +1231,8 @@ def generate_openai_compat_rest(
         headers.update(extra_headers)
 
     voice_fast = bool(kwargs.pop("voice_fast", False))
-    respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
+    respect_selected_first = bool(kwargs.pop("respect_selected_first", True))
+    user_prompt = kwargs.pop("user_prompt", None)
     per_model_timeout = float(kwargs.pop("per_model_timeout", 8.0))
     overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
     raw_tools = kwargs.pop("tools", None)
@@ -803,17 +1271,17 @@ def generate_openai_compat_rest(
 
     data = None
     selected_model = initial_model
-    last_exc = None
     saw_quota = False
     is_real_httpx = isinstance(client, httpx.Client)
     is_openrouter = "openrouter" in (base_url or "").lower()
 
-    for candidate in models_to_try:
+    for idx, candidate in enumerate(models_to_try):
         remaining_budget = overall_deadline - time.monotonic()
         if remaining_budget <= 0.4:
             logger.warning("Generate hit %.1fs overall deadline before trying %s", overall_deadline_s, candidate)
             break
         attempt_timeout = min(per_model_timeout, remaining_budget)
+        has_next = idx < (len(models_to_try) - 1)
 
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
@@ -832,43 +1300,83 @@ def generate_openai_compat_rest(
         try:
             resp = _post_with_kwargs(cand_payload)
             resp_text = _safe_resp_text(resp)
-            if is_quota_status_or_text(resp.status_code, resp_text):
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            if is_quota_status_or_text(status_code, resp_text):
                 saw_quota = True
 
-            if resp.status_code in (400, 404, 422):
-                _log_upstream_failure("generate", candidate, resp.status_code, resp_text)
+            # HTTP 404 or dead-model message: blacklist 60m & rotate immediately (NEVER retry same dead slug!)
+            if _is_dead_model_error(status_code, resp_text):
+                _log_upstream_failure("generate-dead-404", candidate, status_code, resp_text)
+                mark_model_dead(candidate, resp_text)
+                if has_next:
+                    continue
+                break
+
+            # HTTP 429 rate-limited: cool down 2m & immediately rotate
+            if status_code == 429:
+                _log_upstream_failure("generate-rate-limit-429", candidate, status_code, resp_text)
+                cooldown_rate_limited_model(candidate)
+                if has_next:
+                    continue
+                break
+
+            # Auth / payment / server / timeout errors: rotate cleanly without redundant same-model retry
+            if status_code in (401, 402, 403, 408, 500, 502, 503, 504):
+                _log_upstream_failure("generate", candidate, status_code, resp_text)
+                if has_next:
+                    continue
+                break
+
+            # Parameter compatibility issue (HTTP 400/422, not dead slug): retry same model once with minimal clean payload
+            if status_code in (400, 422):
+                _log_upstream_failure("generate", candidate, status_code, resp_text)
                 minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"], max_tokens=max_tokens)
                 resp = _post_with_kwargs(minimal_payload)
                 resp_text = _safe_resp_text(resp)
-                if is_quota_status_or_text(resp.status_code, resp_text):
+                status_code = int(getattr(resp, "status_code", 200) or 200)
+                if is_quota_status_or_text(status_code, resp_text):
                     saw_quota = True
-                if not (200 <= int(resp.status_code) < 300):
-                    _log_upstream_failure("generate-minimal-retry", candidate, resp.status_code, resp_text)
-                    if candidate != models_to_try[-1]:
+                if _is_dead_model_error(status_code, resp_text):
+                    _log_upstream_failure("generate-minimal-dead", candidate, status_code, resp_text)
+                    mark_model_dead(candidate, resp_text)
+                    if has_next:
                         continue
-            elif resp.status_code in (401, 402, 403, 408, 429, 500, 502, 503, 504):
-                _log_upstream_failure("generate", candidate, resp.status_code, resp_text)
-                if candidate != models_to_try[-1]:
-                    continue
+                    break
+                if status_code == 429:
+                    _log_upstream_failure("generate-minimal-429", candidate, status_code, resp_text)
+                    cooldown_rate_limited_model(candidate)
+                    if has_next:
+                        continue
+                    break
+                if not (200 <= status_code < 300):
+                    _log_upstream_failure("generate-minimal-retry", candidate, status_code, resp_text)
+                    if has_next:
+                        continue
+                    break
 
             resp.raise_for_status()
             cand_data = resp.json()
             if not isinstance(cand_data, dict):
-                if candidate != models_to_try[-1]:
+                if has_next:
                     continue
                 cand_data = {}
 
-            if "error" in cand_data:
-                err_text = str(cand_data.get("error") or "")
-                _log_upstream_failure("generate-body", candidate, resp.status_code, err_text)
-                if is_quota_status_or_text(resp.status_code, err_text):
+            if "error" in cand_data and cand_data["error"]:
+                body_code, err_text = _extract_error_code_and_message(cand_data)
+                _log_upstream_failure("generate-body", candidate, body_code or status_code, err_text)
+                if is_quota_status_or_text(body_code or status_code, err_text):
                     saw_quota = True
-                if candidate != models_to_try[-1]:
+                if _is_dead_model_error(body_code, err_text):
+                    mark_model_dead(candidate, err_text)
+                elif body_code == 429:
+                    cooldown_rate_limited_model(candidate)
+                if has_next:
                     continue
+                break
 
             cand_content = safe_extract_message_content(cand_data).strip()
             cand_tool_calls = safe_extract_tool_calls(cand_data)
-            if not cand_content and not cand_tool_calls and candidate != models_to_try[-1]:
+            if not cand_content and not cand_tool_calls and has_next:
                 logger.warning("Model %s returned blank content and no tool calls, rotating...", candidate)
                 continue
 
@@ -876,19 +1384,34 @@ def generate_openai_compat_rest(
             selected_model = candidate
             break
         except httpx.HTTPStatusError as exc:
-            last_exc = exc
             err_msg = _safe_resp_text(exc.response)
             code = exc.response.status_code
             _log_upstream_failure("generate-exc", candidate, code, err_msg)
             if is_quota_status_or_text(code, err_msg):
                 saw_quota = True
-            if code in (400, 404, 422):
+            if _is_dead_model_error(code, err_msg):
+                mark_model_dead(candidate, err_msg)
+                if has_next:
+                    continue
+                break
+            if code == 429:
+                cooldown_rate_limited_model(candidate)
+                if has_next:
+                    continue
+                break
+            if code in (400, 422):
                 try:
                     minimal_payload = _build_minimal_clean_payload(candidate, payload["messages"], max_tokens=max_tokens)
                     retry_resp = _post_with_kwargs(minimal_payload)
                     retry_text = _safe_resp_text(retry_resp)
-                    if is_quota_status_or_text(retry_resp.status_code, retry_text):
+                    retry_code = int(getattr(retry_resp, "status_code", 200) or 200)
+                    if is_quota_status_or_text(retry_code, retry_text):
                         saw_quota = True
+                    if _is_dead_model_error(retry_code, retry_text):
+                        mark_model_dead(candidate, retry_text)
+                        if has_next:
+                            continue
+                        break
                     retry_resp.raise_for_status()
                     retry_data = retry_resp.json()
                     if isinstance(retry_data, dict) and (
@@ -899,21 +1422,20 @@ def generate_openai_compat_rest(
                         break
                 except Exception as retry_exc:
                     _log_upstream_failure("generate-exc-minimal-retry", candidate, getattr(getattr(retry_exc, "response", None), "status_code", None), str(retry_exc))
-            if code in (400, 401, 402, 403, 404, 408, 422, 429, 500, 502, 503, 504) and candidate != models_to_try[-1]:
+            if code in (400, 401, 402, 403, 408, 422, 500, 502, 503, 504) and has_next:
                 continue
             if looks_like_context_length_error(err_msg):
                 raise EngineContextLengthError(f"Context length overflow: {err_msg}") from exc
-            if candidate == models_to_try[-1] and not saw_quota:
+            if not has_next and not saw_quota:
                 raise EngineConnectionError(f"All models failed. Last error HTTP {code}: {err_msg}") from exc
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            last_exc = exc
             _log_upstream_failure("generate-net", candidate, None, str(exc))
-            if candidate != models_to_try[-1]:
+            if has_next:
                 continue
             if not saw_quota:
                 raise EngineConnectionError(f"Connection failed to {url}") from exc
 
-    is_fa = any("\u0600" <= c <= "\u06FF" for m in messages for c in (getattr(m, "content", "") or ""))
+    is_fa = detect_user_prompt_is_persian(messages, user_prompt=user_prompt)
 
     if data is None:
         if saw_quota:
@@ -999,7 +1521,7 @@ async def stream_full_openai_compat_rest(
     extra_headers: Optional[Dict[str, str]] = None,
     **kwargs: Any,
 ) -> AsyncIterator[StreamChunk]:
-    """Async SSE streaming for OpenAI-compatible endpoint with rich tool_calls."""
+    """Async SSE streaming for OpenAI-compatible endpoint with live free-model failover and 404 blacklisting."""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -1007,7 +1529,8 @@ async def stream_full_openai_compat_rest(
         headers.update(extra_headers)
 
     voice_fast = bool(kwargs.pop("voice_fast", False))
-    respect_selected_first = bool(kwargs.pop("respect_selected_first", False))
+    respect_selected_first = bool(kwargs.pop("respect_selected_first", True))
+    user_prompt = kwargs.pop("user_prompt", None)
     first_token_timeout_s = max(1.0, float(kwargs.pop("first_token_timeout_s", 8.0)))
     overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
     raw_tools = kwargs.pop("tools", None)
@@ -1033,6 +1556,13 @@ async def stream_full_openai_compat_rest(
     url = f"{base_url.rstrip('/')}/chat/completions"
     accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
 
+    is_openrouter = "openrouter" in (base_url or "").lower()
+    if is_openrouter:
+        try:
+            await afetch_live_free_models(api_key=api_key)
+        except Exception:
+            pass
+
     models_to_try = _select_candidate_models(
         base_url,
         api_key,
@@ -1044,11 +1574,10 @@ async def stream_full_openai_compat_rest(
 
     t_start = time.monotonic()
     overall_deadline = t_start + overall_deadline_s
-    is_openrouter = "openrouter" in (base_url or "").lower()
     stream_started = False
-    last_exc = None
     saw_quota = False
     inline_stream_error: Optional[str] = None
+    inline_stream_error_code: Optional[int] = None
     reasoning_delta_buf: List[str] = []
 
     async def _try_non_streaming_fallback(
@@ -1071,20 +1600,32 @@ async def stream_full_openai_compat_rest(
             except TypeError:
                 ns_resp = await post_fn(url, json=minimal_payload, headers=headers)
             ns_text = _safe_resp_text(ns_resp)
-            ns_status = getattr(ns_resp, "status_code", 200)
+            ns_status = int(getattr(ns_resp, "status_code", 200) or 200)
             if is_quota_status_or_text(ns_status, ns_text):
                 saw_quota = True
-            if not getattr(ns_resp, "is_success", 200 <= int(ns_status) < 300):
+            if _is_dead_model_error(ns_status, ns_text):
+                _log_upstream_failure("stream-nonstream-dead-404", cand_model, ns_status, ns_text)
+                mark_model_dead(cand_model, ns_text)
+                return None
+            if ns_status == 429:
+                _log_upstream_failure("stream-nonstream-429", cand_model, ns_status, ns_text)
+                cooldown_rate_limited_model(cand_model)
+                return None
+            if not getattr(ns_resp, "is_success", 200 <= ns_status < 300):
                 _log_upstream_failure("stream-nonstream-fallback", cand_model, ns_status, ns_text)
                 return None
             ns_data = ns_resp.json()
             if not isinstance(ns_data, dict):
                 return None
-            if "error" in ns_data:
-                err_body = str(ns_data.get("error") or "")
-                _log_upstream_failure("stream-nonstream-body", cand_model, ns_status, err_body)
-                if is_quota_status_or_text(ns_status, err_body):
+            if "error" in ns_data and ns_data["error"]:
+                body_code, err_body = _extract_error_code_and_message(ns_data)
+                _log_upstream_failure("stream-nonstream-body", cand_model, body_code or ns_status, err_body)
+                if is_quota_status_or_text(body_code or ns_status, err_body):
                     saw_quota = True
+                if _is_dead_model_error(body_code, err_body):
+                    mark_model_dead(cand_model, err_body)
+                elif body_code == 429:
+                    cooldown_rate_limited_model(cand_model)
                 return None
             ns_content = safe_extract_message_content(ns_data).strip()
             ns_tools = safe_extract_tool_calls(ns_data)
@@ -1120,7 +1661,7 @@ async def stream_full_openai_compat_rest(
             return None
 
     def _parse_stream_line(line: str) -> Optional[Tuple[List[StreamChunk], Optional[str]]]:
-        nonlocal inline_stream_error, saw_quota
+        nonlocal inline_stream_error, inline_stream_error_code, saw_quota
         if not line.startswith("data:"):
             return None
         data_str = line[len("data:") :].strip()
@@ -1135,10 +1676,10 @@ async def stream_full_openai_compat_rest(
         if not isinstance(chunk, dict):
             return None
         if "error" in chunk and chunk["error"]:
-            err_val = chunk["error"]
-            err_msg = err_val.get("message") if isinstance(err_val, dict) else str(err_val)
-            inline_stream_error = str(err_msg or err_val)
-            if is_quota_status_or_text(None, inline_stream_error):
+            err_code, err_msg = _extract_error_code_and_message(chunk)
+            inline_stream_error = err_msg or str(chunk["error"])
+            inline_stream_error_code = err_code
+            if is_quota_status_or_text(err_code, inline_stream_error):
                 saw_quota = True
             return ([], "DONE")
         choices = safe_get_list(chunk, "choices")
@@ -1192,11 +1733,12 @@ async def stream_full_openai_compat_rest(
             chunks_out.append(StreamChunk(finish_reason=str(finish)))
         return (chunks_out, None)  # type: ignore[return-value]
 
-    for candidate in models_to_try:
+    for idx, candidate in enumerate(models_to_try):
         remaining_total = overall_deadline - time.monotonic()
         if remaining_total <= 0.4:
             logger.warning("Stream hit %.1fs overall deadline before trying %s", overall_deadline_s, candidate)
             break
+        has_next = idx < (len(models_to_try) - 1)
 
         cand_payload = dict(payload)
         cand_payload["model"] = candidate
@@ -1207,6 +1749,7 @@ async def stream_full_openai_compat_rest(
             cand_payload.pop("reasoning", None)
 
         inline_stream_error = None
+        inline_stream_error_code = None
         should_try_nonstream = False
         reasoning_delta_buf.clear()
         attempt_first_tok = min(first_token_timeout_s, remaining_total)
@@ -1222,13 +1765,32 @@ async def stream_full_openai_compat_rest(
                 if not resp.is_success:
                     await resp.aread()
                     err_text = _safe_resp_text(resp)
-                    _log_upstream_failure("stream", candidate, resp.status_code, err_text)
-                    if is_quota_status_or_text(resp.status_code, err_text):
+                    status_code = int(getattr(resp, "status_code", 500) or 500)
+                    if is_quota_status_or_text(status_code, err_text):
                         saw_quota = True
                     if looks_like_context_length_error(err_text):
+                        _log_upstream_failure("stream", candidate, status_code, err_text)
                         raise EngineContextLengthError(f"Context length overflow: {err_text}")
-                    # Immediately retry SAME model with bare-minimum non-streaming payload on 400/404/422
-                    if resp.status_code in (400, 404, 422):
+
+                    # HTTP 404 or unavailable-model message: NEVER retry non-stream on same dead slug!
+                    if _is_dead_model_error(status_code, err_text):
+                        _log_upstream_failure("stream-dead-404", candidate, status_code, err_text)
+                        mark_model_dead(candidate, err_text)
+                        if has_next:
+                            continue
+                        break
+
+                    # HTTP 429 rate-limited: cool down 2m and rotate immediately
+                    if status_code == 429:
+                        _log_upstream_failure("stream-rate-limit-429", candidate, status_code, err_text)
+                        cooldown_rate_limited_model(candidate)
+                        if has_next:
+                            continue
+                        break
+
+                    # Only retry same candidate non-streaming for 400/422 compatibility rejections
+                    if status_code in (400, 422):
+                        _log_upstream_failure("stream", candidate, status_code, err_text)
                         rem_ns = min(first_token_timeout_s, max(1.0, overall_deadline - time.monotonic()))
                         ns_chunks = await _try_non_streaming_fallback(candidate, rem_ns)
                         if ns_chunks:
@@ -1238,7 +1800,11 @@ async def stream_full_openai_compat_rest(
                                 yield sc
                             if stream_started:
                                 return
-                    if candidate != models_to_try[-1]:
+                    else:
+                        # 401/402/403/5xx: log cleanly and rotate without wasted non-stream retry
+                        _log_upstream_failure("stream", candidate, status_code, err_text)
+
+                    if has_next:
                         continue
                     break
 
@@ -1284,24 +1850,31 @@ async def stream_full_openai_compat_rest(
 
             if stream_started:
                 return
-            # Step C fallback: if stream finished cleanly with reasoning tokens only, recover them safely
             if reasoning_delta_buf:
                 r_fallback = _clean_reasoning_fallback_text("".join(reasoning_delta_buf))
                 if r_fallback:
                     stream_started = True
                     yield StreamChunk(content=r_fallback, finish_reason="stop")
                     return
-            _log_upstream_failure(
-                "stream-empty",
-                candidate,
-                200,
-                inline_stream_error or "SSE stream ended without tokens",
-            )
-            should_try_nonstream = True
+            if _is_dead_model_error(inline_stream_error_code, inline_stream_error or ""):
+                _log_upstream_failure("stream-inline-dead-404", candidate, inline_stream_error_code or 404, inline_stream_error or "")
+                mark_model_dead(candidate, inline_stream_error or "")
+            elif inline_stream_error_code == 429 or is_quota_status_or_text(inline_stream_error_code, inline_stream_error or ""):
+                _log_upstream_failure("stream-inline-429", candidate, inline_stream_error_code or 429, inline_stream_error or "")
+                if inline_stream_error_code == 429:
+                    cooldown_rate_limited_model(candidate)
+            elif inline_stream_error_code in (401, 402):
+                _log_upstream_failure("stream-inline-auth", candidate, inline_stream_error_code, inline_stream_error or "")
+            else:
+                _log_upstream_failure(
+                    "stream-empty",
+                    candidate,
+                    inline_stream_error_code or 200,
+                    inline_stream_error or "SSE stream ended without tokens",
+                )
+                should_try_nonstream = True
         except (asyncio.TimeoutError, httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError) as exc:
-            last_exc = exc
             _log_upstream_failure("stream-exc", candidate, None, str(exc))
-            # Rotate immediately on timeout per Step D instead of waiting again on timed-out candidate
             is_timeout = isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException))
             if not stream_started and not is_timeout and not saw_quota:
                 should_try_nonstream = True
@@ -1317,11 +1890,11 @@ async def stream_full_openai_compat_rest(
                 if stream_started:
                     return
 
-        if candidate != models_to_try[-1]:
+        if has_next:
             logger.warning("Stream rotating away from model=%s to next candidate...", candidate)
 
     if not stream_started:
-        is_fa = any("\u0600" <= c <= "\u06FF" for m in messages for c in (getattr(m, "content", "") or ""))
+        is_fa = detect_user_prompt_is_persian(messages, user_prompt=user_prompt)
         if saw_quota:
             quota_reply = QUOTA_EXHAUSTED_REPLY_FA if is_fa else QUOTA_EXHAUSTED_REPLY_EN
             yield StreamChunk(content=quota_reply, finish_reason="quota_exhausted")
@@ -1335,12 +1908,38 @@ async def stream_full_openai_compat_rest(
         return
 
 
-VISION_MODEL_FALLBACK_POOL = [
-    "google/gemma-3-27b-it:free",
-    "qwen/qwen2.5-vl-72b-instruct:free",
-    "meta-llama/llama-3.2-11b-vision-instruct:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
-]
+VISION_MODEL_FALLBACK_POOL: List[str] = ["openrouter/free"]
+
+
+async def _select_live_vision_candidates(
+    active_model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> List[str]:
+    """Select live free multimodal vision models dynamically + openrouter/free fallback."""
+    _prune_expired_caches()
+    try:
+        await afetch_live_free_models(api_key=api_key)
+    except Exception:
+        pass
+
+    models_to_try: List[str] = []
+    if active_model:
+        norm = _normalize_openrouter_slug(active_model)
+        m_lower = norm.lower()
+        if any(k in m_lower for k in ("vision", "-vl", "gemma-3", "gemma-4", "gemini", "gpt-4o", "omni")):
+            if not is_model_dead(norm):
+                models_to_try.append(norm)
+
+    for item in _OPENROUTER_LIVE_MODELS_DETAILED:
+        mid = str(item.get("id") or "")
+        if not mid or mid == "openrouter/free":
+            continue
+        if item.get("is_vision") and mid not in models_to_try and not is_model_dead(mid):
+            models_to_try.append(mid)
+
+    if "openrouter/free" not in models_to_try:
+        models_to_try.append("openrouter/free")
+    return models_to_try
 
 
 async def analyze_vision_multimodal(
@@ -1350,22 +1949,12 @@ async def analyze_vision_multimodal(
     active_model: Optional[str] = None,
     gemini_key: Optional[str] = None,
 ) -> str:
-    """Analyze an image using the dedicated multimodal vision pool with auto-fallback."""
+    """Analyze an image using live discovered multimodal models with auto-fallback."""
     clean_b64 = image_base64.strip()
     if clean_b64.startswith("data:image"):
         clean_b64 = clean_b64.split(",", 1)[-1].strip()
 
-    models_to_try: List[str] = []
-    # 1. Current model ONLY if known multimodal
-    if active_model:
-        m_lower = active_model.lower()
-        if any(k in m_lower for k in ("vision", "vl", "gemma-3", "gemini", "gpt-4o", "omni")):
-            models_to_try.append(active_model)
-
-    # 2-5. Dedicated multimodal vision fallback pool
-    for m in VISION_MODEL_FALLBACK_POOL:
-        if m not in models_to_try:
-            models_to_try.append(m)
+    models_to_try = await _select_live_vision_candidates(active_model=active_model, api_key=api_key)
 
     headers = {
         "Content-Type": "application/json",
@@ -1375,11 +1964,9 @@ async def analyze_vision_multimodal(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    # Auto-fallback across vision candidates on 400, 404, 429, 5xx, or network timeout
     async with httpx.AsyncClient(timeout=45.0) as client:
         for candidate in models_to_try:
-            actual_model = candidate.removeprefix("openrouter/")
-            # Direct Gemini handling if gemini key is provided and candidate is gemini
+            actual_model = _normalize_openrouter_slug(candidate)
             if "gemini" in candidate.lower() and gemini_key:
                 try:
                     url = f"{GEMINI_API_BASE}/{actual_model}:generateContent?key={gemini_key}"
@@ -1410,7 +1997,6 @@ async def analyze_vision_multimodal(
                 except Exception as ex:
                     logger.warning("Gemini vision candidate %s failed: %s", candidate, ex)
 
-            # OpenRouter multimodal endpoint
             payload = {
                 "model": actual_model,
                 "messages": [
@@ -1442,6 +2028,10 @@ async def analyze_vision_multimodal(
                     if content:
                         return content
                 else:
+                    if _is_dead_model_error(resp.status_code, resp.text):
+                        mark_model_dead(actual_model, resp.text)
+                    elif resp.status_code == 429:
+                        cooldown_rate_limited_model(actual_model)
                     logger.warning("Vision model %s failed with HTTP %d: %s", actual_model, resp.status_code, resp.text[:200])
             except Exception as ex:
                 logger.warning("Vision request exception for %s: %s", actual_model, ex)
@@ -1465,15 +2055,7 @@ async def analyze_vision_live_multimodal(
     if clean_current_b64.startswith("data:image"):
         clean_current_b64 = clean_current_b64.split(",", 1)[-1].strip()
 
-    models_to_try: List[str] = []
-    if active_model:
-        m_lower = active_model.lower()
-        if any(k in m_lower for k in ("vision", "vl", "gemma-3", "gemini", "gpt-4o", "omni")):
-            models_to_try.append(active_model)
-
-    for m in VISION_MODEL_FALLBACK_POOL:
-        if m not in models_to_try:
-            models_to_try.append(m)
+    models_to_try = await _select_live_vision_candidates(active_model=active_model, api_key=api_key)
 
     headers = {
         "Content-Type": "application/json",
@@ -1498,7 +2080,6 @@ async def analyze_vision_live_multimodal(
         "6. Keep the reply conversational and concise for Male Edge-TTS voice playback (avoid huge tables, ascii art, or robotic formatting)."
     )
 
-    # Build multi-turn messages
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": system_instruction}
     ]
@@ -1510,12 +2091,10 @@ async def analyze_vision_live_multimodal(
             if content:
                 messages.append({"role": role, "content": content})
 
-    # Latest user message with image(s) and prompt
     user_content: List[Dict[str, Any]] = [
         {"type": "text", "text": prompt}
     ]
 
-    # Include up to 1 previous keyframe if distinct
     if recent_frames_base64:
         for prev_b64 in recent_frames_base64[-1:]:
             c_prev = prev_b64.strip()
@@ -1536,9 +2115,8 @@ async def analyze_vision_live_multimodal(
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         for candidate in models_to_try:
-            actual_model = candidate.removeprefix("openrouter/")
+            actual_model = _normalize_openrouter_slug(candidate)
 
-            # Gemini direct support
             if "gemini" in candidate.lower() and gemini_key:
                 try:
                     url = f"{GEMINI_API_BASE}/{actual_model}:generateContent?key={gemini_key}"
@@ -1563,7 +2141,6 @@ async def analyze_vision_live_multimodal(
                 except Exception as ex:
                     logger.debug("Gemini live vision candidate %s failed: %s", candidate, ex)
 
-            # OpenRouter support
             payload = {
                 "model": actual_model,
                 "messages": messages,
@@ -1582,6 +2159,10 @@ async def analyze_vision_live_multimodal(
                     if content:
                         return content
                 else:
+                    if _is_dead_model_error(resp.status_code, resp.text):
+                        mark_model_dead(actual_model, resp.text)
+                    elif resp.status_code == 429:
+                        cooldown_rate_limited_model(actual_model)
                     logger.warning("Live vision model %s returned HTTP %d: %s", actual_model, resp.status_code, resp.text[:200])
             except Exception as ex:
                 logger.warning("Live vision candidate %s exception: %s", actual_model, ex)
@@ -1593,18 +2174,34 @@ async def analyze_vision_live_multimodal(
 
 __all__ = [
     "FREE_MODEL_FALLBACK_POOL",
+    "LOCAL_FREE_FALLBACK_POOL",
     "QUOTA_EXHAUSTED_REPLY_EN",
     "QUOTA_EXHAUSTED_REPLY_FA",
     "VISION_MODEL_FALLBACK_POOL",
+    "afetch_live_free_models",
     "analyze_vision_live_multimodal",
     "analyze_vision_multimodal",
     "build_gemini_contents",
     "build_gemini_payload",
+    "clear_model_penalties",
     "convert_tools_to_gemini",
+    "cooldown_rate_limited_model",
+    "dead_models_cache",
+    "detect_user_prompt_is_persian",
+    "fetch_detailed_free_models",
+    "fetch_live_free_models",
     "generate_gemini_rest",
     "generate_openai_compat_rest",
+    "get_blacklisted_dead_models",
+    "get_openrouter_free_models",
+    "get_rate_limited_models",
+    "is_model_cooled_down",
+    "is_model_dead",
     "is_quota_status_or_text",
+    "mark_model_dead",
     "normalize_openai_tools",
+    "rate_limit_cooldown_cache",
+    "resolve_openrouter_model_name",
     "safe_extract_message_content",
     "safe_extract_tool_calls",
     "safe_get_dict",

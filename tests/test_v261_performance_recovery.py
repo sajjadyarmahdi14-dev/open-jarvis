@@ -30,20 +30,32 @@ def client():
     return TestClient(server.app)
 
 
-def test_voice_fast_model_selection_prioritizes_non_reasoning_models():
-    assert FREE_MODEL_FALLBACK_POOL[0] == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
-    assert not _is_reasoning_model_id(VOICE_FAST_MODEL_POOL[0])
+def test_voice_fast_model_selection_prioritizes_non_reasoning_models(monkeypatch):
+    from openjarvis.engine import cloud_rest
 
+    assert FREE_MODEL_FALLBACK_POOL == ["openrouter/free"]
+    assert VOICE_FAST_MODEL_POOL == ["openrouter/free"]
+
+    monkeypatch.setattr(
+        cloud_rest,
+        "fetch_live_free_models",
+        lambda api_key=None, force_refresh=False: [
+            "google/gemma-4-26b-a4b-it:free",
+            "openrouter/free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        ],
+    )
     selected = _select_candidate_models(
         base_url="https://openrouter.ai/api/v1",
         api_key="test-key",
         model="nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
         voice_fast=True,
-        is_async=True,
+        is_async=False,
+        respect_selected_first=False,
     )
-    assert len(selected) <= 5
+    assert len(selected) <= 6
     assert not _is_reasoning_model_id(selected[0])
-    assert "openrouter/free" not in selected
+    assert "openrouter/free" in selected[:2]
 
 
 def test_chat_skips_web_search_and_app_bloat_on_normal_queries(monkeypatch, client):
@@ -82,12 +94,23 @@ def test_chat_skips_web_search_and_app_bloat_on_normal_queries(monkeypatch, clie
     assert server._should_inject_device_apps("برنامه تلگرام رو باز کن") is True
 
 
-def test_stream_full_openai_compat_rest_fails_over_on_keepalive_timeout():
+def test_stream_full_openai_compat_rest_fails_over_on_keepalive_timeout(monkeypatch):
+    from openjarvis.engine import cloud_rest
+
     tried_models = []
 
+    async def fake_afetch(force_refresh=False, api_key=None):
+        cloud_rest._OPENROUTER_LIVE_FREE_MODELS = ["google/gemma-4-26b-a4b-it:free", "openrouter/free"]
+        cloud_rest._OPENROUTER_LIVE_MODELS_TS = time.monotonic() + 9999
+        cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = True
+        return list(cloud_rest._OPENROUTER_LIVE_FREE_MODELS)
+
+    monkeypatch.setattr(cloud_rest, "afetch_live_free_models", fake_afetch)
+
     class FakeResp:
-        def __init__(self, model_name: str):
+        def __init__(self, model_name: str, attempt_idx: int):
             self.model_name = model_name
+            self.attempt_idx = attempt_idx
             self.status_code = 200
             self.is_success = True
             self.text = ""
@@ -96,7 +119,7 @@ def test_stream_full_openai_compat_rest_fails_over_on_keepalive_timeout():
             return b""
 
         async def aiter_lines(self):
-            if "gemma-3-27b" in self.model_name:
+            if self.attempt_idx == 1:
                 # Simulate OpenRouter keepalive comments forever (would hang without pre-token deadline!)
                 for _ in range(20):
                     yield ": OPENROUTER PROCESSING"
@@ -106,11 +129,12 @@ def test_stream_full_openai_compat_rest_fails_over_on_keepalive_timeout():
                 yield "data: [DONE]"
 
     class FakeStreamCtx:
-        def __init__(self, model_name: str):
+        def __init__(self, model_name: str, attempt_idx: int):
             self.model_name = model_name
+            self.attempt_idx = attempt_idx
 
         async def __aenter__(self):
-            return FakeResp(self.model_name)
+            return FakeResp(self.model_name, self.attempt_idx)
 
         async def __aexit__(self, exc_type, exc, tb):
             return False
@@ -119,7 +143,7 @@ def test_stream_full_openai_compat_rest_fails_over_on_keepalive_timeout():
         def stream(self, method, url, json=None, headers=None, timeout=None):
             model_name = (json or {}).get("model", "")
             tried_models.append(model_name)
-            return FakeStreamCtx(model_name)
+            return FakeStreamCtx(model_name, len(tried_models))
 
     async def _run():
         t0 = time.monotonic()
