@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.util.Log
+import com.sajjad.jarvis.ActionDispatcher
 import com.sajjad.jarvis.AppLauncher
 import com.sajjad.jarvis.JarvisAccessibilityService
 import com.sajjad.jarvis.JarvisOverlayManager
@@ -167,6 +168,7 @@ object LiveScreenWatcher {
 
             // 3. Make POST call to VPS /api/vision/live
             var answerText: String? = null
+            var clientActions: JSONArray? = null
             try {
                 val server = getServerUrl(context)
                 val u = URL("${server.removeSuffix("/")}/api/vision/live")
@@ -194,6 +196,7 @@ object LiveScreenWatcher {
                     val respStr = conn.inputStream.bufferedReader().use { it.readText() }
                     val respJson = JSONObject(respStr)
                     answerText = respJson.optString("response", "")
+                    clientActions = respJson.optJSONArray("client_actions")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Live vision request failed: ${e.message}", e)
@@ -204,6 +207,11 @@ object LiveScreenWatcher {
                              else (if (isFa) "قربان، در حال حاضر امکان تحلیل صفحه وجود نداشت." else "Could not analyze the screen content, sir.")
 
             withContext(Dispatchers.Main) {
+                if (clientActions != null && clientActions.length() > 0) {
+                    ActionDispatcher.dispatchActions(context, clientActions) { feedback ->
+                        JarvisVoiceService.instance?.speakBritish(feedback)
+                    }
+                }
                 JarvisVoiceService.instance?.let { svc ->
                     svc.speakBritish(cleanReply)
                     JarvisOverlayManager.instance?.updateText(cleanReply)

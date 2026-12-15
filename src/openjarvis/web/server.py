@@ -487,6 +487,135 @@ def _clean_tts_response(text: str) -> str:
     return cleaned.strip()
 
 
+_TTS_STANDALONE_NUMBER_RE = re.compile(
+    r"^(?:\d+[.):-]?|one|two|three|four|five|first|second|third|step\s*\d+|مرحله\s*[\d۰-۹]+|اول|دوم|سوم)[\s.:)\-،؛]*$",
+    re.IGNORECASE,
+)
+_TTS_LEADING_LIST_RE = re.compile(
+    r"^(?:\(?\d+[.):-]\s+|step\s+\d+[:.-]\s+|(?:one|two|three|four|five)\.\s+|[-•*]\s+)",
+    re.IGNORECASE,
+)
+
+
+def _strip_tts_list_scaffolding(text: str) -> str:
+    """Remove standalone numbered markers ('1.', 'One.', 'Step 1:') so TTS flows conversationally."""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if _TTS_STANDALONE_NUMBER_RE.match(t):
+        return ""
+    return _TTS_LEADING_LIST_RE.sub("", t).strip()
+
+
+def _coalesce_tts_chunks(
+    chunks: List[str],
+    *,
+    min_fragment_chars: int = 35,
+    target_min_chars: int = 60,
+    max_chunk_chars: int = 180,
+) -> List[str]:
+    """Merge short fragments (<35 chars) into natural 60–180 char spoken chunks (or full short reply <=240 chars)."""
+    cleaned = [_strip_tts_list_scaffolding(c) for c in chunks]
+    cleaned = [c for c in cleaned if c]
+    if not cleaned:
+        return []
+
+    full_joined = " ".join(cleaned)
+    if len(full_joined) <= 240 and len(cleaned) <= 3 and any(len(c) < min_fragment_chars for c in cleaned):
+        return [full_joined]
+
+    out: List[str] = []
+    buf = ""
+    for piece in cleaned:
+        if not buf:
+            buf = piece
+            continue
+        candidate_len = len(buf) + 1 + len(piece)
+        if (len(buf) < min_fragment_chars or len(buf) < target_min_chars or len(piece) < min_fragment_chars) and candidate_len <= max_chunk_chars:
+            buf = f"{buf} {piece}"
+        else:
+            out.append(buf.strip())
+            buf = piece
+
+    if buf:
+        if len(buf) < min_fragment_chars and out and len(out[-1]) + 1 + len(buf) <= 240:
+            out[-1] = f"{out[-1]} {buf}".strip()
+        else:
+            out.append(buf.strip())
+    return out
+
+
+def _split_and_coalesce_tts_sentences(text: str) -> List[str]:
+    """Clean and split full text into coalesced spoken sentences without tiny standalone fragments."""
+    cleaned = _clean_tts_response(text)
+    if not cleaned:
+        return []
+    raw_parts = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", cleaned) if s.strip()]
+    coalesced = _coalesce_tts_chunks(raw_parts)
+    return coalesced if coalesced else [_strip_tts_list_scaffolding(cleaned) or cleaned]
+
+
+def _pop_ready_stream_sentence(
+    sentence_buffer: str,
+    *,
+    flush: bool = False,
+) -> tuple[Optional[str], List[Dict[str, Any]], str]:
+    """Pop one ready coalesced TTS chunk from streaming buffer without emitting <35-char fragments."""
+    buf = sentence_buffer
+    actions: List[Dict[str, Any]] = []
+
+    if not flush:
+        m = re.search(r"([.!?؛؟]|\n+)", buf)
+        if m:
+            idx = m.end()
+            candidate_raw = buf[:idx].strip()
+            remainder = buf[idx:].lstrip()
+            candidate_no_act, acts = _extract_inline_actions(candidate_raw)
+            if acts:
+                actions.extend(acts)
+            clean_s = re.sub(r"[*_#`]", "", candidate_no_act).strip()
+            clean_s = _strip_tts_list_scaffolding(clean_s)
+
+            # Discard empty scaffolding ("1.", "One.", "Step 1:") and continue buffering remainder cleanly
+            if not clean_s:
+                return None, actions, remainder
+
+            # Hold short fragments (<35 chars, or <60 chars when more text may arrive) so we coalesce naturally
+            if len(clean_s) < 60:
+                if len(clean_s) >= 35 and len(remainder) >= 35:
+                    pass
+                else:
+                    return None, actions, (f"{clean_s} {remainder}".strip() if remainder else f"{clean_s} ")
+
+            return clean_s, actions, remainder
+
+        if len(buf) >= 180:
+            sp_idx = buf.rfind(" ", 60, 180)
+            if sp_idx > 40:
+                candidate_raw = buf[:sp_idx].strip()
+                remainder = buf[sp_idx:].lstrip()
+                candidate_no_act, acts = _extract_inline_actions(candidate_raw)
+                if acts:
+                    actions.extend(acts)
+                clean_s = re.sub(r"[*_#`]", "", candidate_no_act).strip()
+                clean_s = _strip_tts_list_scaffolding(clean_s)
+                if clean_s:
+                    return clean_s, actions, remainder
+                return None, actions, remainder
+
+        return None, actions, buf
+
+    # Flush tail at end of stream
+    if not buf.strip():
+        return None, actions, ""
+    candidate_no_act, acts = _extract_inline_actions(buf)
+    if acts:
+        actions.extend(acts)
+    clean_s = re.sub(r"[*_#`]", "", candidate_no_act).strip()
+    clean_s = _strip_tts_list_scaffolding(clean_s)
+    return (clean_s or None), actions, ""
+
+
 def _speak_async(text: str) -> None:
     """Invoke Android TTS in a background thread so web response is immediate."""
     clean_text = _clean_tts_response(text)
@@ -2584,18 +2713,20 @@ def _build_bounded_history(
 
 
 def _build_slim_system_prompt(*, is_voice: bool = False, include_action_hint: bool = True) -> str:
-    """Compact ~150-token universal system prompt compatible with all models (incl. small free models)."""
+    """Compact universal system prompt compatible with all models and Android Accessibility automation."""
     parts = [
-        "You are J.A.R.V.I.S., a witty, razor-sharp AI assistant inspired by Iron Man on Android.",
-        "STYLE: Reply clearly and naturally in 2 to 5 sentences by default unless the user explicitly asks for a detailed guide, code, or table.",
-        "LANGUAGE: Detect the user's input language and reply in the exact same language (Persian->Persian, English->English, German->German).",
+        "You are J.A.R.V.I.S., running natively inside the user's Android smartphone with full Accessibility & UI automation tools (send_messenger, telegram_send, send_sms, operate_device_ui, type_text, tap, launch_app).",
+        "STYLE: Reply conversationally in 1 to 3 concise sentences by default unless asked for detailed tutorials or code. Avoid numbered lists ('1.', 'One.', 'Step 1:').",
+        "LANGUAGE: Reply in the user's exact language (Persian->Persian, English->English, German->German).",
     ]
     if is_voice:
-        parts.append("VOICE: Avoid markdown formatting, raw URLs, or bullet symbols so TTS reads naturally.")
+        parts.append("VOICE: Avoid markdown formatting, raw URLs, or bullet symbols so TTS reads smoothly.")
     if include_action_hint:
         parts.append(
-            "ACTIONS: Only if a device action wasn't handled automatically and is clearly requested, you may include one marker like "
-            "[ACTION:launch_app|target=AppName] or [ACTION:torch|state=on] or [ACTION:set_timer|seconds=300] or [ACTION:open_url|url=https://...]."
+            "DEVICE CONTROL: NEVER say 'I cannot type', 'I cannot send messages on your phone', or read manual step-by-step instructions when the user asks you to act on their phone. "
+            "Emit structured action markers (or client_actions) so Android executes directly: "
+            "[ACTION:launch_app|target=App], [ACTION:send_messenger|app=telegram|contact=Name|message=Text], "
+            "[ACTION:operate_device_ui|goal=Task], [ACTION:type_text|text=Text|auto_send=true], [ACTION:tap|target=Label], [ACTION:torch|state=on]."
         )
     return "\n".join(parts)
 
@@ -2981,7 +3112,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             is_fa = any("\u0600" <= c <= "\u06FF" for c in req.message)
             lore_reply = await run_creator_lore_engine(req.message, is_persian=is_fa)
             clean_reply = _clean_tts_response(lore_reply)
-            sentences = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", clean_reply) if s.strip()]
+            sentences = _split_and_coalesce_tts_sentences(clean_reply)
             if not sentences and clean_reply:
                 sentences = [clean_reply]
             for s in sentences:
@@ -3002,7 +3133,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             resp = fast_res.get("response", "")
             if resp:
                 clean_resp = _clean_tts_response(resp)
-                sentences = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", clean_resp) if s.strip()]
+                sentences = _split_and_coalesce_tts_sentences(clean_resp)
                 if not sentences and clean_resp:
                     sentences = [clean_resp]
                 for s in sentences:
@@ -3201,34 +3332,17 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                             if emit_chunk:
                                 yield json.dumps({"type": "token", "text": emit_chunk}) + "\n"
 
-                    # Sentence boundary chunker: [.!?؛؟\n] or >= 80 chars (for TTS playback)
+                    # Coalesced sentence boundary chunker (never emits standalone tiny stubs like '1.' or 'One.')
                     while True:
-                        m = re.search(r"([.!?؛؟]|\n+)", sentence_buffer)
-                        if m:
-                            idx = m.end()
-                            sentence_candidate = sentence_buffer[:idx].strip()
-                            sentence_buffer = sentence_buffer[idx:].lstrip()
-                            sentence_candidate, s_acts = _extract_inline_actions(sentence_candidate)
-                            if s_acts:
-                                accumulated_client_actions.extend(s_acts)
-                            clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
-                            if clean_s:
-                                emitted_sentences.append(clean_s)
-                                yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
-                        elif len(sentence_buffer) >= 80:
-                            sp_idx = sentence_buffer.rfind(" ")
-                            if sp_idx > 20:
-                                sentence_candidate = sentence_buffer[:sp_idx].strip()
-                                sentence_buffer = sentence_buffer[sp_idx:].lstrip()
-                                sentence_candidate, s_acts = _extract_inline_actions(sentence_candidate)
-                                if s_acts:
-                                    accumulated_client_actions.extend(s_acts)
-                                clean_s = re.sub(r"[*_#`]", "", sentence_candidate).strip()
-                                if clean_s:
-                                    emitted_sentences.append(clean_s)
-                                    yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
-                            else:
-                                break
+                        ready_s, pop_acts, sentence_buffer = _pop_ready_stream_sentence(
+                            sentence_buffer,
+                            flush=False,
+                        )
+                        if pop_acts:
+                            accumulated_client_actions.extend(pop_acts)
+                        if ready_s:
+                            emitted_sentences.append(ready_s)
+                            yield json.dumps({"type": "sentence", "text": ready_s}) + "\n"
                         else:
                             break
             except Exception as inner_exc:
@@ -3253,13 +3367,13 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                 token_action_buf = ""
 
             if sentence_buffer.strip():
-                sentence_rem, rem_acts = _extract_inline_actions(sentence_buffer)
+                tail_s, rem_acts, _ = _pop_ready_stream_sentence(sentence_buffer, flush=True)
                 if rem_acts:
                     accumulated_client_actions.extend(rem_acts)
-                clean_s = re.sub(r"[*_#`]", "", sentence_rem).strip()
-                if clean_s:
-                    emitted_sentences.append(clean_s)
-                    yield json.dumps({"type": "sentence", "text": clean_s}) + "\n"
+                if tail_s:
+                    emitted_sentences.append(tail_s)
+                    yield json.dumps({"type": "sentence", "text": tail_s}) + "\n"
+                sentence_buffer = ""
 
             # If streaming failed or yielded zero sentences, seamlessly fall back to non-streaming generate on selected model
             if not emitted_sentences and callable(getattr(engine, "generate", None)):
@@ -3286,7 +3400,7 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                             accumulated_client_actions.extend(ns_acts)
                         ns_text = _clean_tts_response(raw_ns_text)
                         if ns_text:
-                            ns_sentences = [s.strip() for s in re.split(r"(?<=[.!?؛؟\n])\s+", ns_text) if s.strip()] or [ns_text]
+                            ns_sentences = _split_and_coalesce_tts_sentences(ns_text) or [ns_text]
                             for s in ns_sentences:
                                 emitted_sentences.append(s)
                                 yield json.dumps({"type": "sentence", "text": s}) + "\n"
@@ -3725,7 +3839,14 @@ async def vision_live_endpoint(req: LiveVisionRequest, request: Request = None):
         logger.warning("Live vision analysis exception: %s", ex)
         raw_result = "قربان، در حال حاضر امکان تحلیل زنده صفحه مقدور نبود." if is_persian else "Live screen analysis could not complete, sir."
 
-    clean_result = _clean_tts_response(str(raw_result or ""))
+    raw_text_without_actions, vision_client_actions = _extract_inline_actions(str(raw_result or ""))
+    clean_result = _clean_tts_response(raw_text_without_actions)
+    for act in vision_client_actions:
+        if act.get("type") in ("type_text", "send_sms", "send_messenger", "type"):
+            if "text" in act:
+                act["text"] = sanitize_literal_text(act["text"])
+            if "message" in act:
+                act["message"] = sanitize_literal_text(act["message"])
 
     # Update visual session history
     v_sess.history.append({"role": "user", "content": user_prompt})
@@ -3737,6 +3858,7 @@ async def vision_live_endpoint(req: LiveVisionRequest, request: Request = None):
         "response": clean_result,
         "prompt": user_prompt,
         "foreground_app": req.foreground_app,
+        "client_actions": vision_client_actions,
         "status": "success",
     }
 

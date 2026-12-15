@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.security.MessageDigest
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -81,6 +82,8 @@ import java.util.UUID
 
 object JarvisHttpClient {
     private val pool = ConnectionPool(6, 5, TimeUnit.MINUTES)
+    private val sttPool = ConnectionPool(4, 5, TimeUnit.MINUTES)
+    private val ttsPool = ConnectionPool(6, 5, TimeUnit.MINUTES)
 
     private val sharedClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -91,10 +94,20 @@ object JarvisHttpClient {
             .build()
     }
 
+    // Dedicated warm HTTP/2 client/dispatcher for /api/stt (never queues behind slow chat/health calls)
     val sttClient: OkHttpClient by lazy {
-        sharedClient.newBuilder()
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+        val sttDispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        }
+        OkHttpClient.Builder()
+            .dispatcher(sttDispatcher)
+            .connectionPool(sttPool)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 
@@ -114,10 +127,20 @@ object JarvisHttpClient {
             .build()
     }
 
+    // Dedicated warm HTTP/2 client/dispatcher for concurrent /api/tts prefetching
     val ttsClient: OkHttpClient by lazy {
-        sharedClient.newBuilder()
-            .readTimeout(12, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+        val ttsDispatcher = Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 8
+        }
+        OkHttpClient.Builder()
+            .dispatcher(ttsDispatcher)
+            .connectionPool(ttsPool)
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .build()
     }
 }
@@ -161,6 +184,21 @@ class JarvisVoiceService : Service() {
         const val ACTION_OVERLAY_SETTINGS_CHANGED = "com.sajjad.jarvis.OVERLAY_SETTINGS_CHANGED"
         const val EXTRA_OVERLAY_ENABLED = "extra_overlay_enabled"
         const val EXTRA_OVERLAY_PINNED = "extra_overlay_pinned"
+        const val ACTION_BARGE_IN_SETTING_CHANGED = "com.sajjad.jarvis.BARGE_IN_SETTING_CHANGED"
+        const val EXTRA_ALLOW_BARGE_IN = "extra_allow_barge_in"
+
+        fun notifyBargeInSettingChanged(context: Context, allowBargeIn: Boolean) {
+            if (!isServiceRunning) return
+            try {
+                val intent = Intent(context, JarvisVoiceService::class.java).apply {
+                    action = ACTION_BARGE_IN_SETTING_CHANGED
+                    putExtra(EXTRA_ALLOW_BARGE_IN, allowBargeIn)
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyBargeInSettingChanged error: ${e.message}")
+            }
+        }
 
         fun notifyOverlaySettingsChanged(context: Context, overlayEnabled: Boolean, overlayPinned: Boolean) {
             if (!isServiceRunning) return
@@ -211,20 +249,37 @@ class JarvisVoiceService : Service() {
         private var wakeLock: PowerManager.WakeLock? = null
         private var wifiLock: WifiManager.WifiLock? = null
 
+        private val lockCoordinator = VoiceLockCoordinator(
+            onAcquireCpu = { wakeLock?.isHeld == true },
+            onAcquireWifi = { wifiLock?.isHeld == true },
+            onReleaseCpu = {
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock?.release()
+                } catch (_: Exception) {}
+            },
+            onReleaseWifi = {
+                try {
+                    if (wifiLock?.isHeld == true) wifiLock?.release()
+                } catch (_: Exception) {}
+            }
+        )
+
+        fun areLocksHeld(): Boolean = lockCoordinator.cpuLockActive && lockCoordinator.wifiLockActive
+
         fun acquireLocks(context: Context) {
             try {
                 if (wakeLock == null) {
-                    val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
                     wakeLock = pm.newWakeLock(
                         PowerManager.PARTIAL_WAKE_LOCK,
-                        "Jarvis::BackgroundVoiceWakeLock"
+                        "OpenJarvis::VoiceEngineWakeLock"
                     ).apply {
                         setReferenceCounted(false)
                     }
                 }
                 if (wakeLock?.isHeld != true) {
                     wakeLock?.acquire()
-                    Log.i(TAG, "BackgroundVoiceWakeLock acquired")
+                    Log.i(TAG, "PARTIAL_WAKE_LOCK OpenJarvis::VoiceEngineWakeLock acquired")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "WakeLock acquire error: ${e.message}")
@@ -239,26 +294,29 @@ class JarvisVoiceService : Service() {
                         @Suppress("DEPRECATION")
                         WifiManager.WIFI_MODE_FULL_HIGH_PERF
                     }
-                    wifiLock = wm.createWifiLock(mode, "Jarvis::BackgroundWifiLock").apply {
+                    wifiLock = wm.createWifiLock(mode, "OpenJarvis::VoiceEngineWifiLock").apply {
                         setReferenceCounted(false)
                     }
                 }
                 if (wifiLock?.isHeld != true) {
                     wifiLock?.acquire()
-                    Log.i(TAG, "BackgroundWifiLock acquired")
+                    Log.i(TAG, "WifiLock OpenJarvis::VoiceEngineWifiLock acquired")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "WifiLock acquire error: ${e.message}")
             }
+            lockCoordinator.acquireAll()
         }
 
         fun releaseLocks() {
+            lockCoordinator.releaseAll()
             try {
                 if (wakeLock?.isHeld == true) wakeLock?.release()
             } catch (_: Exception) {}
             try {
                 if (wifiLock?.isHeld == true) wifiLock?.release()
             } catch (_: Exception) {}
+            Log.i(TAG, "CPU & Wi-Fi voice locks released cleanly")
         }
 
         fun acquireWakeLock(context: Context) {
@@ -365,14 +423,10 @@ class JarvisVoiceService : Service() {
     @Volatile private var currentVadMode = VadMode.STANDBY_WAKE_WORD
     @Volatile private var awakeUntilTimestamp = 0L
     @Volatile private var accumulatedTranscript = ""
-    data class SpeechItem(
-        val text: String,
-        val generationId: Long = 0L,
-        val onFinished: (() -> Unit)? = null,
-        val languageHint: String? = null
-    )
+    @Volatile var currentlySpokenText: String = ""
     val speechGenerationId = java.util.concurrent.atomic.AtomicLong(1L)
-    private val speechQueue = Channel<SpeechItem>(Channel.UNLIMITED)
+    private var speechPipeline: SpeechPrefetchPipeline? = null
+    private val activeTtsPrefetchCalls = java.util.concurrent.CopyOnWriteArraySet<Call>()
     private var transientDuckFocusRequest: AudioFocusRequest? = null
 
     fun duckExternalAndLocalAudio(duck: Boolean) {
@@ -414,7 +468,21 @@ class JarvisVoiceService : Service() {
         }
     }
     private val pendingSpeechCount = java.util.concurrent.atomic.AtomicInteger(0)
-    private var speechQueueJob: Job? = null
+    private fun activePendingSpeechCount(): Int = speechPipeline?.pendingCount() ?: pendingSpeechCount.get()
+
+    private val screenStateReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    acquireLocks(applicationContext)
+                    proVoiceEngine?.onScreenStateChanged(true)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    proVoiceEngine?.onScreenStateChanged(false)
+                }
+            }
+        }
+    }
 
     private var activeStreamCall: Call? = null
     private var fillerJob: Job? = null
@@ -479,21 +547,8 @@ class JarvisVoiceService : Service() {
         preCacheCommonAudio()
         JarvisOverlayManager.init(applicationContext)
 
-        // Acquire persistent non-reference-counted PARTIAL_WAKE_LOCK so CPU and AudioRecord stay alive indefinitely
-        try {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (wakeLock == null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Jarvis::AlwaysOnVoiceLock").apply {
-                    setReferenceCounted(false)
-                }
-            }
-            if (wakeLock?.isHeld != true) {
-                wakeLock?.acquire()
-                Log.i(TAG, "Persistent AlwaysOnVoiceLock acquired")
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "WakeLock acquire error: ${e.message}")
-        }
+        // Ensure PARTIAL_WAKE_LOCK & WifiLock are active for screen-off listening
+        acquireLocks(this)
 
         // Show verification toast on main thread
         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -533,6 +588,20 @@ class JarvisVoiceService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "headphoneDeviceCallback registration error: ${e.message}")
         }
+        try {
+            val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                screenStateReceiver,
+                screenFilter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "screenStateReceiver registration error: ${e.message}")
+        }
         ProactiveWatchdog.startVpsWatchdogLoop(applicationContext)
 
         // Sanitize active model preference
@@ -545,9 +614,7 @@ class JarvisVoiceService : Service() {
         } catch (_: Exception) {}
 
         startAsForeground()
-        initSpeechQueue()
         startProVoiceEngine()
-        preCacheCommonAudio()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -560,8 +627,10 @@ class JarvisVoiceService : Service() {
                 return START_STICKY
             }
             ACTION_STOP -> {
-                Log.i(TAG, "Service stop requested")
+                Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
                 proVoiceEngine?.stop()
+                stopCurrentPlayback()
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -593,6 +662,11 @@ class JarvisVoiceService : Service() {
                 if (!intent.hasExtra(EXTRA_OVERLAY_ENABLED) && !intent.hasExtra(EXTRA_OVERLAY_PINNED)) {
                     overlayMgr.syncPreferencesFromStorage()
                 }
+                return START_STICKY
+            }
+            ACTION_BARGE_IN_SETTING_CHANGED -> {
+                val allow = intent.getBooleanExtra(EXTRA_ALLOW_BARGE_IN, true)
+                proVoiceEngine?.setAllowVoiceBargeIn(allow)
                 return START_STICKY
             }
             JarvisLocalAudioPlayer.ACTION_LOCAL_MEDIA_CONTROL -> {
@@ -795,12 +869,13 @@ class JarvisVoiceService : Service() {
             Log.w(TAG, "RECORD_AUDIO permission not granted yet, cannot start ProVoiceEngine")
             return
         }
+        acquireLocks(this)
         if (proVoiceEngine == null) {
             proVoiceEngine = ProVoiceEngine(
                 context = applicationContext,
                 scope = scope,
                 isUserTurnInFlight = {
-                    isProcessingUserTurn.get() || isTtsSpeaking || pendingSpeechCount.get() > 0
+                    isProcessingUserTurn.get() || isTtsSpeaking || activePendingSpeechCount() > 0
                 },
                 listener = object : ProVoiceEngine.EngineListener {
                     override fun onMicLevel(level: Float) {
@@ -908,6 +983,21 @@ class JarvisVoiceService : Service() {
                     override fun onMicBlocked() {
                         JarvisOverlayManager.instance?.updateText("Mic blocked by OS — open Jarvis once")
                         updateNotification("Mic blocked by OS — tap to reopen Jarvis")
+                    }
+
+                    override fun onZeroPcmRecovery(recoveryCount: Int) {
+                        Log.w(TAG, "Screen-off / OS zero-PCM AudioRecord recovery triggered (#$recoveryCount)")
+                        acquireLocks(applicationContext)
+                    }
+
+                    override fun onWakeBargeInDetected(
+                        commandText: String,
+                        wavBytes: ByteArray,
+                        isFa: Boolean,
+                        turnId: String,
+                        createdAtMs: Long
+                    ) {
+                        handleLiveWakeBargeIn(commandText, wavBytes, isFa, turnId, createdAtMs)
                     }
                 }
             )
@@ -1066,7 +1156,7 @@ class JarvisVoiceService : Service() {
                 isCommandInFlight.set(false)
                 isProcessing = false
                 proVoiceEngine?.notifyProcessing(false)
-                if (!isTtsSpeaking && pendingSpeechCount.get() <= 0) {
+                if (!isTtsSpeaking && activePendingSpeechCount() <= 0) {
                     duckExternalAndLocalAudio(false)
                 }
             }
@@ -1394,19 +1484,28 @@ class JarvisVoiceService : Service() {
     }
 
     /**
-     * Instant Hard Stop — Flush Entire TTS Queue & Cancel In-Flight Streams (Fix 3)
+     * Instant Hard Stop — Flush Entire TTS Queue, Prefetches & Cancel In-Flight Streams
      */
-    fun triggerHardStop(speakAck: Boolean = false, isFa: Boolean = false) {
+    private fun abortAudioAndQueueState(): Long {
         val newGen = speechGenerationId.incrementAndGet()
-        Log.i(TAG, "HARD STOP triggered! New speechGenerationId=$newGen")
+        Log.i(TAG, "HARD STOP / BARGE-IN triggered! New speechGenerationId=$newGen")
 
         try { activeTurnJob?.cancel(); activeTurnJob = null } catch (_: Exception) {}
         try { activeStreamCall?.cancel(); activeStreamCall = null } catch (_: Exception) {}
         try { fillerJob?.cancel(); fillerJob = null } catch (_: Exception) {}
 
-        // Drain and discard entire speech queue channel
-        while (speechQueue.tryReceive().isSuccess) {}
+        // Cancel every in-flight Edge-TTS prefetch HTTP call and drain buffered pipeline
+        try {
+            for (call in activeTtsPrefetchCalls) {
+                try { call.cancel() } catch (_: Exception) {}
+            }
+            activeTtsPrefetchCalls.clear()
+        } catch (_: Exception) {}
+
+        speechPipeline?.cancelAll()
         pendingSpeechCount.set(0)
+        currentlySpokenText = ""
+        proVoiceEngine?.setSpeakingContext("")
 
         // Immediately stop and reset active MediaPlayer
         try {
@@ -1425,6 +1524,12 @@ class JarvisVoiceService : Service() {
         isProcessingUserTurn.set(false)
         isCommandInFlight.set(false)
         isUtteranceActive = false
+        return newGen
+    }
+
+    fun triggerHardStop(speakAck: Boolean = false, isFa: Boolean = false) {
+        abortAudioAndQueueState()
+
         acousticState = AcousticState.IDLE
         proVoiceEngine?.triggerStandby()
         JarvisLocalAudioPlayer.setDucked(false)
@@ -1438,6 +1543,44 @@ class JarvisVoiceService : Service() {
             proVoiceEngine?.suppressNextActiveConversation()
             val ack = if (isFa) "به حالت استندبای رفتم قربان." else "Standing by, sir."
             enqueueSpeech(ack)
+        }
+    }
+
+    /**
+     * Live Wake-Word Barge-In Handler ("Jarvis" / "جارویس" while speaking):
+     * Cuts playback & pending prefetches immediately, flushes 150ms echo tail,
+     * and either enters ACTIVE_CONVERSATION listening or executes inline command right away!
+     */
+    fun handleLiveWakeBargeIn(
+        commandText: String,
+        wavBytes: ByteArray,
+        isFa: Boolean,
+        turnId: String = UUID.randomUUID().toString(),
+        createdAtMs: Long = System.currentTimeMillis()
+    ) {
+        val hasInlineCmd = commandText.isNotBlank()
+        abortAudioAndQueueState()
+        serviceListener?.onTtsFinished()
+        proVoiceEngine?.prepareForBargeInHandoff(hasInlineCommand = hasInlineCmd)
+
+        if (!hasInlineCmd) {
+            // Wake-only interrupt ("Jarvis"): crisp chime + instant ACTIVE_CONVERSATION listening
+            playActivationChime()
+            duckExternalAndLocalAudio(true)
+            acousticState = AcousticState.LISTENING
+            currentVadMode = VadMode.ACTIVE_COMMAND
+            awakeUntilTimestamp = System.currentTimeMillis() + ProVoiceEngine.ACTIVE_CONV_WINDOW_MS
+            serviceListener?.onWakeStateChanged("listening_cmd")
+            serviceListener?.onSpeechStarted()
+            broadcastUiUpdate(wakeStatus = "listening_cmd")
+            JarvisOverlayManager.instance?.showOverlay()
+            JarvisOverlayManager.instance?.updateState("listening", if (isFa) "گوش می‌دهم..." else "Listening...")
+            updateNotification(if (isFa) "بفرمایید قربان — گوش می‌دهم..." else "Interrupted — Listening for your command...")
+        } else {
+            // One-shot wake+command ("Jarvis stop" / "Jarvis turn off flashlight")
+            duckExternalAndLocalAudio(true)
+            acousticState = AcousticState.PROCESSING
+            dispatchVadUtteranceDirect(commandText, wavBytes, isFa, turnId, createdAtMs)
         }
     }
 
@@ -1782,7 +1925,7 @@ class JarvisVoiceService : Service() {
             } finally {
                 isCommandInFlight.set(false)
                 isProcessing = false
-                if (!isTtsSpeaking && pendingSpeechCount.get() <= 0) {
+                if (!isTtsSpeaking && activePendingSpeechCount() <= 0) {
                     acousticState = AcousticState.IDLE
                     val st = if (isServiceMuted) "paused" else if (currentVadMode == VadMode.ACTIVE_COMMAND) "listening_cmd" else "listening_wake"
                     serviceListener?.onWakeStateChanged(st)
@@ -2306,7 +2449,7 @@ class JarvisVoiceService : Service() {
                 fillerJob?.cancel()
                 withContext(Dispatchers.Main) {
                     isProcessing = false
-                    if (!isTtsSpeaking && pendingSpeechCount.get() <= 0) {
+                    if (!isTtsSpeaking && activePendingSpeechCount() <= 0) {
                         acousticState = AcousticState.IDLE
                         val isConv = proVoiceEngine?.currentState == ProVoiceEngine.EngineState.ACTIVE_CONVERSATION
                         val st = if (isServiceMuted) "paused" else if (isConv) "listening_cmd" else "listening_wake"
@@ -2373,20 +2516,60 @@ class JarvisVoiceService : Service() {
     }
 
     // -----------------------------------------------------------------------
-    // Unified Sequential SpeechQueue & Audio Playback Engine
+    // Unified Parallel TTS Prefetch & Zero-Gap Audio Playback Engine (v2.6.5)
     // -----------------------------------------------------------------------
 
     private fun initSpeechQueue() {
-        speechQueueJob?.cancel()
-        speechQueueJob = scope.launch(Dispatchers.IO) {
-            for (item in speechQueue) {
-                try {
-                    processSpeechItem(item)
-                } catch (e: Exception) {
-                    Log.w(TAG, "processSpeechItem exception: ${e.message}")
+        speechPipeline?.stop()
+        speechPipeline = SpeechPrefetchPipeline(
+            scope = scope,
+            generationProvider = { speechGenerationId.get() },
+            fetcher = { text, generationId, languageHint ->
+                fetchEdgeTtsBytes(text, generationId, languageHint)
+            },
+            onBeforePlayChunk = { text, genId ->
+                if (genId == speechGenerationId.get()) {
+                    currentlySpokenText = text
+                    proVoiceEngine?.setSpeakingContext(text)
+                    withContext(Dispatchers.Main) {
+                        if (genId == speechGenerationId.get()) {
+                            isTtsSpeaking = true
+                            acousticState = AcousticState.SPEAKING
+                            proVoiceEngine?.notifySpeaking(true)
+                            JarvisLocalAudioPlayer.setDucked(true)
+                            duckExternalAndLocalAudio(true)
+                            serviceListener?.onTtsStarted()
+                            broadcastUiUpdate(wakeStatus = "speaking")
+                            updateNotification("Speaking...")
+                        }
+                    }
                 }
-            }
-        }
+            },
+            player = { _, audioBytes, generationId, _ ->
+                playMp3Bytes(audioBytes, generationId)
+            },
+            onAllDrained = { aborted ->
+                currentlySpokenText = ""
+                proVoiceEngine?.setSpeakingContext("")
+                pendingSpeechCount.set(0)
+                if (!aborted) {
+                    withContext(Dispatchers.Main) {
+                        if (!isProcessingUserTurn.get()) {
+                            isTtsSpeaking = false
+                            isProcessing = false
+                            acousticState = AcousticState.IDLE
+                            proVoiceEngine?.notifySpeaking(false)
+                            JarvisLocalAudioPlayer.setDucked(false)
+                            duckExternalAndLocalAudio(false)
+                            serviceListener?.onTtsFinished()
+                        }
+                    }
+                }
+            },
+            maxConcurrentPrefetch = 2,
+            bufferCapacity = 4,
+            finalCooldownMs = ProVoiceEngine.POST_SPEECH_COOLDOWN_MS
+        ).apply { start() }
     }
 
     fun enqueueSpeech(text: String, onFinished: (() -> Unit)? = null, languageHint: String? = null) {
@@ -2395,14 +2578,19 @@ class JarvisVoiceService : Service() {
             onFinished?.invoke()
             return
         }
-        val gen = speechGenerationId.get()
-        val sentences = splitIntoSpeechSentences(clean)
-        for (i in sentences.indices) {
-            val isLast = (i == sentences.size - 1)
-            val cb = if (isLast) onFinished else null
-            pendingSpeechCount.incrementAndGet()
-            speechQueue.trySend(SpeechItem(sentences[i], gen, cb, languageHint))
+        val pipeline = speechPipeline ?: run {
+            initSpeechQueue()
+            speechPipeline!!
         }
+        val gen = speechGenerationId.get()
+        val rawSentences = splitIntoSpeechSentences(clean)
+        val coalesced = SpeechCoalescer.coalesceSentences(rawSentences)
+        if (coalesced.isEmpty()) {
+            onFinished?.invoke()
+            return
+        }
+        pendingSpeechCount.addAndGet(coalesced.size)
+        pipeline.enqueue(coalesced, gen, onFinished, languageHint)
     }
 
     private fun cleanTextForSpeech(text: String): String {
@@ -2430,108 +2618,15 @@ class JarvisVoiceService : Service() {
     }
 
     private fun splitIntoSpeechSentences(text: String): List<String> {
-        if (text.length < 100) return listOf(text.trim())
-        val raw = text.split(Regex("(?<=[.!?؛؟\\n])\\s+"))
-        val list = mutableListOf<String>()
-        for (s in raw) {
-            val t = s.trim()
-            if (t.isNotBlank()) {
-                list.add(t)
-            }
+        val trimmedText = text.trim()
+        if (trimmedText.isBlank()) return emptyList()
+        if (trimmedText.length < 180) {
+            return SpeechCoalescer.coalesceSentences(listOf(trimmedText))
         }
-        return if (list.isEmpty() && text.isNotBlank()) listOf(text.trim()) else list
-    }
-
-    private suspend fun processSpeechItem(item: SpeechItem) {
-        if (item.generationId != speechGenerationId.get()) {
-            Log.i(TAG, "Dropping stale speech item gen=${item.generationId} != current=${speechGenerationId.get()}: '${item.text}'")
-            val rem = pendingSpeechCount.decrementAndGet()
-            if (rem <= 0) pendingSpeechCount.set(0)
-            return
-        }
-
-        val text = item.text.trim()
-        if (text.isBlank()) {
-            item.onFinished?.invoke()
-            val rem = pendingSpeechCount.decrementAndGet()
-            if (rem <= 0) pendingSpeechCount.set(0)
-            return
-        }
-
-        withContext(Dispatchers.Main) {
-            isTtsSpeaking = true
-            acousticState = AcousticState.SPEAKING
-            proVoiceEngine?.notifySpeaking(true)
-            JarvisLocalAudioPlayer.setDucked(true)
-            duckExternalAndLocalAudio(true)
-            serviceListener?.onTtsStarted()
-            broadcastUiUpdate(wakeStatus = "speaking")
-            updateNotification("Speaking...")
-        }
-
-        val isFa = isPersianOrArabic(text)
-
-        // 1. Check local pre-cache first (<10ms instant playback) when no foreign language hint overrides
-        val cacheFolder = File(cacheDir, "jarvis_voice_cache")
-        val trimmed = text.trim().trimEnd('.', '!', '?')
-        val cachedFile = if (item.languageHint.isNullOrBlank() || item.languageHint in listOf("en", "fa")) {
-            when {
-                trimmed.startsWith("At your service") -> File(cacheFolder, "wake_ack.mp3")
-                trimmed.startsWith("Right away") -> File(cacheFolder, "action_ack.mp3")
-                trimmed.startsWith("All systems are online") -> File(cacheFolder, "online_ack.mp3")
-                trimmed.startsWith("Yes, sir") -> File(cacheFolder, "yes_sir.mp3")
-                trimmed.startsWith("بفرمایید قربان") -> File(cacheFolder, "yes_sir_fa.mp3")
-                trimmed.startsWith("Flashlight on") -> File(cacheFolder, "torch_on.mp3")
-                trimmed.startsWith("Flashlight off") -> File(cacheFolder, "torch_off.mp3")
-                trimmed.startsWith("در خدمت شما هستم") -> File(cacheFolder, "wake_ack_fa.mp3")
-                trimmed.startsWith("چراغ قوه روشن") -> File(cacheFolder, "torch_on_fa.mp3")
-                trimmed.startsWith("چراغ قوه خاموش") -> File(cacheFolder, "torch_off_fa.mp3")
-                trimmed.startsWith("Going into standby") -> File(cacheFolder, "standby_ack.mp3")
-                trimmed.startsWith("به حالت استندبای") -> File(cacheFolder, "standby_ack_fa.mp3")
-                else -> null
-            }
-        } else {
-            null
-        }
-
-        var played = false
-        if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 500 && item.generationId == speechGenerationId.get()) {
-            played = playLocalMp3File(cachedFile, item.generationId)
-        }
-
-        if (!played && item.generationId == speechGenerationId.get()) {
-            // 2. Play from disk SHA-256 cache or fetch from POST <serverUrl>/api/tts via MediaPlayer
-            played = playViaMediaPlayerPost(text, isFa, item.generationId, item.languageHint)
-        }
-
-        if (item.generationId != speechGenerationId.get()) {
-            Log.i(TAG, "Speech item aborted mid-flight due to generation increment")
-            return
-        }
-
-        if (!played) {
-            Log.w(TAG, "Edge-TTS playback failed for '$text'. (Google TTS fallback is strictly disabled)")
-        }
-
-        // Echo-decay cooldown: 350ms to allow acoustic reverberation to settle before reopening mic
-        delay(350)
-
-        item.onFinished?.invoke()
-
-        val remaining = pendingSpeechCount.decrementAndGet()
-        // If queue is now empty, restore IDLE state
-        if (remaining <= 0 || speechQueue.isEmpty) {
-            pendingSpeechCount.set(0)
-            withContext(Dispatchers.Main) {
-                isTtsSpeaking = false
-                isProcessing = false
-                acousticState = AcousticState.IDLE
-                proVoiceEngine?.notifySpeaking(false)
-                JarvisLocalAudioPlayer.setDucked(false)
-                duckExternalAndLocalAudio(false)
-                serviceListener?.onTtsFinished()
-            }
-        }
+        val raw = trimmedText.split(Regex("(?<=[.!?؛؟\\n])\\s+"))
+        val rawClean = raw.map { it.trim() }.filter { it.isNotBlank() }
+        val coalesced = SpeechCoalescer.coalesceSentences(rawClean)
+        return if (coalesced.isEmpty()) listOf(trimmedText) else coalesced
     }
 
     private fun getSha256(input: String): String {
@@ -2551,29 +2646,60 @@ class JarvisVoiceService : Service() {
         } catch (_: Exception) {}
     }
 
-    private suspend fun playViaMediaPlayerPost(
+    /**
+     * Fetch Edge-TTS MP3 payload cleanly into RAM (from cache or POST /api/tts)
+     * so Producer coroutine prefetches sentence #2 while sentence #1 plays!
+     */
+    private suspend fun fetchEdgeTtsBytes(
         text: String,
-        isFa: Boolean,
-        generationId: Long = 0L,
+        generationId: Long,
         languageHint: String? = null
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext false
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext null
         val clean = text.trim()
-        if (clean.isBlank()) return@withContext true
+        if (clean.isBlank()) return@withContext null
 
+        // 1. Check fast static phrase cache (<5ms)
+        val cacheFolder = File(cacheDir, "jarvis_voice_cache")
+        val trimmed = clean.trimEnd('.', '!', '?')
+        val quickFile = if (languageHint.isNullOrBlank() || languageHint in listOf("en", "fa")) {
+            when {
+                trimmed.startsWith("At your service") -> File(cacheFolder, "wake_ack.mp3")
+                trimmed.startsWith("Right away") -> File(cacheFolder, "action_ack.mp3")
+                trimmed.startsWith("All systems are online") -> File(cacheFolder, "online_ack.mp3")
+                trimmed.startsWith("Yes, sir") -> File(cacheFolder, "yes_sir.mp3")
+                trimmed.startsWith("بفرمایید قربان") -> File(cacheFolder, "yes_sir_fa.mp3")
+                trimmed.startsWith("Flashlight on") -> File(cacheFolder, "torch_on.mp3")
+                trimmed.startsWith("Flashlight off") -> File(cacheFolder, "torch_off.mp3")
+                trimmed.startsWith("در خدمت شما هستم") -> File(cacheFolder, "wake_ack_fa.mp3")
+                trimmed.startsWith("چراغ قوه روشن") -> File(cacheFolder, "torch_on_fa.mp3")
+                trimmed.startsWith("چراغ قوه خاموش") -> File(cacheFolder, "torch_off_fa.mp3")
+                trimmed.startsWith("Going into standby") -> File(cacheFolder, "standby_ack.mp3")
+                trimmed.startsWith("به حالت استندبای") -> File(cacheFolder, "standby_ack_fa.mp3")
+                else -> null
+            }
+        } else {
+            null
+        }
+        if (quickFile != null && quickFile.exists() && quickFile.length() > 500) {
+            try {
+                return@withContext quickFile.readBytes()
+            } catch (_: Exception) {}
+        }
+
+        // 2. Check SHA-256 disk TTS cache (<15ms)
         // 100% Male Edge-TTS ONLY (en-GB-RyanNeural, fa-IR-FaridNeural, de-DE-ConradNeural)
         val voice = LanguageModeManager.getVoiceForLanguage(languageHint, clean)
         val ttsDir = File(cacheDir, "tts_cache").apply { if (!exists()) mkdirs() }
         val hash = getSha256("$voice:$clean")
         val cachedFile = File(ttsDir, "$hash.mp3")
-
-        // 1. Immediate play from local disk MP3 cache (<30ms)
         if (cachedFile.exists() && cachedFile.length() > 200) {
-            val ok = playLocalMp3File(cachedFile, generationId)
-            if (ok) return@withContext true
+            try {
+                return@withContext cachedFile.readBytes()
+            } catch (_: Exception) {}
         }
 
-        // 2. Fetch from VPS POST /api/tts using shared HTTP/2 connection pool
+        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient
         val rate = if (voice == "fa-IR-FaridNeural" || voice == "de-DE-ConradNeural") "+0%" else "+5%"
         val pitch = "-2Hz"
         val server = getServerUrl().removeSuffix("/")
@@ -2581,7 +2707,8 @@ class JarvisVoiceService : Service() {
         val apiKey = prefs.getString("api_key", "") ?: ""
 
         for (attempt in 1..2) {
-            if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext false
+            if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext null
+            var activeCall: Call? = null
             try {
                 val reqObj = JSONObject().apply {
                     put("text", clean)
@@ -2600,33 +2727,39 @@ class JarvisVoiceService : Service() {
                     reqBuilder.addHeader("Authorization", "Bearer $apiKey")
                 }
 
-                JarvisHttpClient.ttsClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
+                activeCall = call
+                activeTtsPrefetchCalls.add(call)
+
+                call.execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val bodyStream = resp.body?.byteStream()
-                        if (bodyStream != null) {
-                            val tempFile = File(ttsDir, "$hash.tmp")
-                            tempFile.outputStream().use { out -> bodyStream.copyTo(out) }
-                            if (tempFile.length() > 200) {
-                                tempFile.renameTo(cachedFile)
-                                pruneTtsCache(ttsDir, maxFiles = 100)
-                                return@withContext playLocalMp3File(cachedFile, generationId)
-                            } else {
-                                tempFile.delete()
+                        val bytes = resp.body?.bytes()
+                        if (bytes != null && bytes.size > 200) {
+                            scope.launch(Dispatchers.IO) {
+                                try {
+                                    cachedFile.writeBytes(bytes)
+                                    pruneTtsCache(ttsDir, maxFiles = 100)
+                                } catch (_: Exception) {}
                             }
+                            return@withContext bytes
                         }
                     } else {
-                        Log.w(TAG, "POST /api/tts attempt $attempt returned HTTP ${resp.code}")
+                        Log.w(TAG, "POST /api/tts prefetch attempt $attempt returned HTTP ${resp.code}")
                     }
-                    Unit
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "POST /api/tts attempt $attempt error: ${e.message}")
+                if (activeCall?.isCanceled() == true) {
+                    return@withContext null
+                }
+                Log.w(TAG, "POST /api/tts prefetch attempt $attempt error: ${e.message}")
+            } finally {
+                activeCall?.let { activeTtsPrefetchCalls.remove(it) }
             }
-            if (attempt == 1) delay(200)
+            if (attempt == 1 && generationId == speechGenerationId.get()) delay(150)
         }
 
-        Log.e(TAG, "Failed to play Edge-TTS audio for '$clean' (NO Google TTS allowed)")
-        false
+        Log.e(TAG, "Failed to fetch Edge-TTS audio for '$clean' (NO Google TTS allowed)")
+        null
     }
 
     fun speakBritish(text: String, onFinished: (() -> Unit)? = null) {
@@ -2661,8 +2794,10 @@ class JarvisVoiceService : Service() {
         triggerHardStop(speakAck = false)
     }
 
-    private suspend fun playLocalMp3File(file: File, generationId: Long = 0L): Boolean = withContext(Dispatchers.Main) {
+    private suspend fun playMp3Bytes(bytes: ByteArray, generationId: Long = 0L): Boolean = withContext(Dispatchers.Main) {
         if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext false
+        if (bytes.size <= 200) return@withContext false
+
         val completed = CompletableDeferred<Boolean>()
         try {
             try {
@@ -2677,13 +2812,13 @@ class JarvisVoiceService : Service() {
             if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext false
 
             val mp = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .build()
                 )
+                setDataSource(InMemoryMediaDataSource(bytes))
                 setOnCompletionListener {
                     completed.complete(true)
                 }
@@ -2700,7 +2835,7 @@ class JarvisVoiceService : Service() {
                 completed.await()
             } ?: false
         } catch (e: Exception) {
-            Log.w(TAG, "playLocalMp3File error: ${e.message}")
+            Log.w(TAG, "playMp3Bytes error: ${e.message}")
             false
         } finally {
             try {
@@ -2891,12 +3026,17 @@ class JarvisVoiceService : Service() {
             unregisterReceiver(batteryWatchdogReceiver)
         } catch (_: Exception) {}
         try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: Exception) {}
+        try {
             headphoneDeviceCallback?.let { cb ->
                 val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 am?.unregisterAudioDeviceCallback(cb)
             }
         } catch (_: Exception) {}
         ProactiveWatchdog.stopVpsWatchdogLoop()
+        speechPipeline?.stop()
+        proVoiceEngine?.stop()
         try {
             audioRecord?.stop()
             audioRecord?.release()

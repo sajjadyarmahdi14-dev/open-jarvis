@@ -1898,6 +1898,19 @@ private fun JarvisSettingsDialog(
     var proactiveAlertsEnabled by remember {
         mutableStateOf(prefs.getBoolean("proactive_alerts_enabled", true))
     }
+    var allowVoiceBargeIn by remember {
+        mutableStateOf(prefs.getBoolean(ProVoiceEngine.PREF_ALLOW_VOICE_BARGE_IN, true))
+    }
+    val batteryPowerMgr = remember { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }
+    var isBatteryOptimizationIgnored by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                batteryPowerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true
+            } else {
+                true
+            }
+        )
+    }
     var showFloatingHud by remember {
         mutableStateOf(prefs.getBoolean(JarvisOverlayManager.PREF_OVERLAY_ENABLED, true))
     }
@@ -2526,6 +2539,41 @@ private fun JarvisSettingsDialog(
                     )
                 }
 
+                // Allow Voice Barge-In ("Jarvis" / "جارویس" Interrupts Speech)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Allow Voice Barge-In ('Jarvis' Interrupts Speech)",
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Say 'Jarvis' or 'جارویس' anytime while talking to cut off & issue a new command",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = allowVoiceBargeIn,
+                        onCheckedChange = { checked ->
+                            allowVoiceBargeIn = checked
+                            prefs.edit().putBoolean(ProVoiceEngine.PREF_ALLOW_VOICE_BARGE_IN, checked).apply()
+                            JarvisVoiceService.notifyBargeInSettingChanged(context, checked)
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = CyanNeon,
+                            checkedTrackColor = CyanDim,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = DarkSurface
+                        )
+                    )
+                }
+
                 // Show Floating HUD Overlay Master Toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2641,13 +2689,31 @@ private fun JarvisSettingsDialog(
                 }
 
                 Button(
-                    onClick = onBatterySetup,
+                    onClick = {
+                        onBatterySetup()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            isBatteryOptimizationIgnored =
+                                batteryPowerMgr?.isIgnoringBatteryOptimizations(context.packageName) == true
+                        }
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = DarkSurface),
-                    border = BorderStroke(0.6.dp, CyanNeon.copy(alpha = 0.4f)),
+                    border = BorderStroke(
+                        width = if (isBatteryOptimizationIgnored) 0.6.dp else 1.dp,
+                        color = if (isBatteryOptimizationIgnored) GreenActive.copy(alpha = 0.7f) else CyanNeon
+                    ),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(text = "Disable Battery Optimization", color = CyanNeon, fontSize = 12.sp)
+                    Text(
+                        text = if (isBatteryOptimizationIgnored) {
+                            "✓ Fix Screen-Off Listening (Battery Exemption Active)"
+                        } else {
+                            "🔋 Fix Screen-Off Listening (Disable Battery Optimization)"
+                        },
+                        color = if (isBatteryOptimizationIgnored) GreenActive else CyanNeon,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
 
                 Button(

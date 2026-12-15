@@ -227,7 +227,7 @@ object ActionDispatcher {
                     lastActionResult = "Email processed for $recipient"
                     true
                 }
-                "android_telegram_action", "send_messenger", "send_whatsapp_action", "telegram_send", "whatsapp_send" -> {
+                "android_telegram_action", "send_messenger", "send_message", "send_whatsapp_action", "telegram_send", "whatsapp_send" -> {
                     val app = act.optString("app", "telegram")
                     val contact = act.optString("contact", act.optString("recipient", ""))
                     val msg = act.optString("message", act.optString("body", ""))

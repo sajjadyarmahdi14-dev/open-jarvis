@@ -2,12 +2,14 @@ package com.sajjad.jarvis
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.NoiseSuppressor
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -57,15 +59,21 @@ class ProVoiceEngine(
 
         const val SPEECH_ONSET_MIN_CHUNKS = 2 // 100ms (2 x 50ms chunks)
         const val SPEECH_ONSET_MUSIC_CHUNKS = 3 // 150ms when music is playing
-        const val STANDBY_SILENCE_CUTOFF_MS = 650L
+        const val STANDBY_SILENCE_CUTOFF_MS = 420L
         const val STANDBY_MAX_DURATION_MS = 4500L
         const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 8000L
-        const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 850L
+        const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 650L
         const val ACTIVE_CONV_MAX_DURATION_MS = 12000L
-        const val POST_SPEECH_COOLDOWN_MS = 500L
+        const val POST_SPEECH_COOLDOWN_MS = 160L
         const val ACTIVE_CONV_WINDOW_MS = 25000L // 25s active conversation window
 
         const val HARD_STALE_TTL_MS = 20000L
+        const val ZERO_PCM_RECOVERY_MS = 1500L
+        const val BARGE_IN_PRE_ROLL_MS = 500
+        const val BARGE_IN_MIN_CAPTURE_MS = 1100L
+        const val BARGE_IN_MAX_CAPTURE_MS = 2200L
+        const val BARGE_IN_TAIL_FLUSH_MS = 150L
+        const val PREF_ALLOW_VOICE_BARGE_IN = "allow_voice_barge_in"
 
         /**
          * Peak-normalize 16-bit signed PCM audio before STT (Fix 2: 2).
@@ -410,6 +418,217 @@ class ProVoiceEngine(
         }
 
         /**
+         * Detect sustained all-zero PCM reads (>= 1.5s while unmuted and not in a phone call)
+         * so silenced AudioRecord instances on Xiaomi HyperOS screen-off are rebuilt automatically.
+         */
+        class ZeroPcmWatchdog(
+            private val thresholdMs: Long = ZERO_PCM_RECOVERY_MS
+        ) {
+            private var zeroStartMs: Long = -1L
+            var recoveryCount: Int = 0
+                private set
+
+            fun reset() {
+                zeroStartMs = -1L
+            }
+
+            fun step(maxAbs: Int, nowMs: Long, isMuted: Boolean, isInCall: Boolean): Boolean {
+                if (isMuted || isInCall || maxAbs > 0) {
+                    zeroStartMs = -1L
+                    return false
+                }
+                if (zeroStartMs < 0L) {
+                    zeroStartMs = nowMs
+                    return false
+                }
+                if (nowMs - zeroStartMs >= thresholdMs) {
+                    zeroStartMs = -1L
+                    recoveryCount++
+                    return true
+                }
+                return false
+            }
+        }
+
+        private val BARGE_IN_WAKE_TOKENS = setOf(
+            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarvez",
+            "جارویس", "جارویش", "جارویز", "جرویس", "جرویز", "چارویس", "چرویس"
+        )
+        private val BARGE_IN_WAKE_PREFIXES = listOf(
+            "hey jarvis", "hi jarvis", "ok jarvis", "okay jarvis", "hello jarvis",
+            "هی جارویس", "سلام جارویس", "ای جارویس",
+            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarvez",
+            "جارویس", "جارویش", "جارویز", "جرویس", "جرویز", "چارویس", "چرویس"
+        )
+        private val SELF_ECHO_WAKE_REGEX = Regex("(?:\\b(?:jarvis|jervis|jarvish)\\b|جارویس|جارویش|جرویس|چارویس)", RegexOption.IGNORE_CASE)
+
+        fun containsSelfEchoWakeLiteral(spokenText: String): Boolean {
+            if (spokenText.isBlank()) return false
+            return SELF_ECHO_WAKE_REGEX.containsMatchIn(spokenText)
+        }
+
+        /**
+         * High-confidence wake-word parser used ONLY during active TTS SPEAKING barge-in
+         * so random TTS words or noise never falsely cancel ongoing responses.
+         */
+        fun parseBargeInWakeTranscript(transcript: String): WakeParseResult {
+            val trimmed = transcript.trim()
+            if (trimmed.isBlank()) return WakeParseResult(false, "")
+            val lower = trimmed.lowercase(Locale.ROOT)
+            val cleanedOnly = lower.replace(Regex("[^a-z\\u0600-\\u06FF\\s]"), "").trim()
+
+            // Isolated high-confidence "service" fallback ONLY if the entire short utterance is literally "service"
+            if (cleanedOnly == "service" || cleanedOnly == "سرویس") {
+                return WakeParseResult(true, "")
+            }
+
+            // Leading wake phrase in first position or after a greeting word
+            for (prefix in BARGE_IN_WAKE_PREFIXES) {
+                val matched = Regex("^(?iu)${Regex.escape(prefix)}(?:[\\s,:;!?.،؛]+|$)").find(trimmed)
+                if (matched != null) {
+                    val rest = trimmed.substring(matched.range.last + 1)
+                        .trimStart(',', '.', '!', '?', ':', '،', '؛', ' ')
+                        .trim()
+                    val isOnlyWake = rest.isBlank() || rest.length < 2 || LocalCommandRouter.isAllWakeWords(rest)
+                    return WakeParseResult(true, if (isOnlyWake) "" else rest)
+                }
+            }
+
+            // Strict 1st/2nd token match (levenshtein <= 1 against canonical Jarvis forms)
+            val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (tokens.isNotEmpty()) {
+                val t0 = tokens[0].lowercase(Locale.ROOT).replace(Regex("[^a-z\\u0600-\\u06FF]"), "")
+                val t1 = if (tokens.size >= 2) tokens[1].lowercase(Locale.ROOT).replace(Regex("[^a-z\\u0600-\\u06FF]"), "") else ""
+                val isToken0Wake = BARGE_IN_WAKE_TOKENS.contains(t0) ||
+                    (t0.length >= 5 && (levenshtein(t0, "jarvis") <= 1 || levenshtein(t0, "جارویس") <= 1))
+                val isToken1Wake = !isToken0Wake && tokens.size >= 2 &&
+                    GREETING_ONLY_PREFIXES.contains(t0) &&
+                    (BARGE_IN_WAKE_TOKENS.contains(t1) || (t1.length >= 5 && (levenshtein(t1, "jarvis") <= 1 || levenshtein(t1, "جارویس") <= 1)))
+
+                val wakeIdx = when {
+                    isToken0Wake -> 1
+                    isToken1Wake -> 2
+                    else -> 0
+                }
+                if (wakeIdx > 0) {
+                    val rest = tokens.drop(wakeIdx).joinToString(" ")
+                        .trimStart(',', '.', '!', '?', ':', '،', '؛', ' ')
+                        .trim()
+                    val isOnlyWake = rest.isBlank() || rest.length < 2 || LocalCommandRouter.isAllWakeWords(rest)
+                    return WakeParseResult(true, if (isOnlyWake) "" else rest)
+                }
+            }
+
+            // Explicit canonical Jarvis appeared anywhere in a multi-word spoken interruption
+            val explicitMatch = Regex("(?:\\bjarvis\\b|\\bjarvish\\b|جارویس|جارویش)", RegexOption.IGNORE_CASE).find(trimmed)
+            if (explicitMatch != null) {
+                val after = trimmed.substring(explicitMatch.range.last + 1)
+                    .trimStart(',', '.', '!', '?', ':', '،', '؛', ' ')
+                    .trim()
+                val isOnlyWake = after.isBlank() || after.length < 2 || LocalCommandRouter.isAllWakeWords(after)
+                return WakeParseResult(true, if (isOnlyWake) "" else after)
+            }
+
+            return WakeParseResult(false, "")
+        }
+
+        /**
+         * Adaptive SPEAKING_BARGE_IN monitor:
+         * - Suppresses loudspeaker self-echo when the spoken text itself contains "Jarvis".
+         * - Uses calm voice threshold with headphones, or playback-envelope spike detection on speaker.
+         */
+        class SpeakingBargeInMonitor {
+            sealed class StepAction {
+                object None : StepAction()
+                object SuppressedSelfEcho : StepAction()
+                object SpeechSpikeOnset : StepAction()
+                data class CaptureReady(val durationMs: Long) : StepAction()
+            }
+
+            var playbackBaselineRms: Double = 140.0
+                private set
+            var isCapturingCandidate: Boolean = false
+                private set
+            private var onsetChunks: Int = 0
+            private var candidateStartMs: Long = 0L
+            private var lastSpeechMs: Long = 0L
+
+            fun reset() {
+                playbackBaselineRms = 140.0
+                isCapturingCandidate = false
+                onsetChunks = 0
+                candidateStartMs = 0L
+                lastSpeechMs = 0L
+            }
+
+            fun step(
+                nowMs: Long,
+                filteredRms: Double,
+                hasHeadphones: Boolean,
+                currentlySpokenText: String,
+                allowBargeIn: Boolean,
+                ambientNoiseFloor: Double = 90.0
+            ): StepAction {
+                if (!allowBargeIn) {
+                    reset()
+                    return StepAction.None
+                }
+
+                if (!hasHeadphones && containsSelfEchoWakeLiteral(currentlySpokenText) && !isCapturingCandidate) {
+                    onsetChunks = 0
+                    playbackBaselineRms = (playbackBaselineRms * 0.85 + filteredRms * 0.15).coerceIn(60.0, 2600.0)
+                    return StepAction.SuppressedSelfEcho
+                }
+
+                if (!isCapturingCandidate) {
+                    val triggerThreshold = if (hasHeadphones) {
+                        maxOf(ambientNoiseFloor * 1.35 + 65.0, 140.0)
+                    } else {
+                        val speakerThreshold = maxOf(playbackBaselineRms * 1.45 + 120.0, 380.0)
+                        val dipThreshold = if (playbackBaselineRms < 220.0) 260.0 else Double.MAX_VALUE
+                        minOf(speakerThreshold, dipThreshold)
+                    }
+                    val requiredChunks = if (hasHeadphones) 2 else 3 // 100ms headphones, 150ms loudspeaker (>= 120ms)
+
+                    if (filteredRms > triggerThreshold) {
+                        onsetChunks++
+                        if (onsetChunks >= requiredChunks) {
+                            isCapturingCandidate = true
+                            onsetChunks = 0
+                            candidateStartMs = nowMs
+                            lastSpeechMs = nowMs
+                            return StepAction.SpeechSpikeOnset
+                        }
+                    } else {
+                        onsetChunks = maxOf(0, onsetChunks - 1)
+                        if (!hasHeadphones) {
+                            playbackBaselineRms = (playbackBaselineRms * 0.88 + filteredRms * 0.12).coerceIn(60.0, 2600.0)
+                        }
+                    }
+                    return StepAction.None
+                }
+
+                // Candidate capture in progress (1.1s..2.2s non-blocking)
+                val activeThreshold = if (hasHeadphones) {
+                    maxOf(ambientNoiseFloor * 1.25 + 45.0, 120.0)
+                } else {
+                    maxOf(playbackBaselineRms * 1.15 + 50.0, 180.0)
+                }
+                if (filteredRms >= activeThreshold) {
+                    lastSpeechMs = nowMs
+                }
+
+                val elapsed = nowMs - candidateStartMs
+                val silentTail = nowMs - lastSpeechMs
+                if ((elapsed >= BARGE_IN_MIN_CAPTURE_MS && silentTail >= 320L) || elapsed >= BARGE_IN_MAX_CAPTURE_MS) {
+                    isCapturingCandidate = false
+                    return StepAction.CaptureReady(elapsed)
+                }
+                return StepAction.None
+            }
+        }
+
+        /**
          * Pure-Kotlin deterministic VAD & Endpointer State Machine (zero rolling /api/stt probes).
          */
         class VadCaptureStateMachine {
@@ -568,6 +787,8 @@ class ProVoiceEngine(
         fun onSttEmpty()
         fun onStandbyIgnored(transcript: String)
         fun onMicBlocked()
+        fun onZeroPcmRecovery(recoveryCount: Int) {}
+        fun onWakeBargeInDetected(commandText: String, wavBytes: ByteArray, isFa: Boolean, turnId: String, createdAtMs: Long) {}
     }
 
     @Volatile var currentState: EngineState = EngineState.STANDBY
@@ -580,7 +801,13 @@ class ProVoiceEngine(
         private set
 
     val isMicGated = AtomicBoolean(false)
-    private var consecutiveZeroAudioFrames = 0
+    @Volatile var isScreenOffState: Boolean = false
+        private set
+    @Volatile var allowVoiceBargeIn: Boolean = true
+    @Volatile var currentlySpokenText: String = ""
+    @Volatile private var forceRebuildRequested: Boolean = false
+    @Volatile private var postBargeInEchoDrainUntilMs: Long = 0L
+    private val bargeInVerificationInFlight = AtomicBoolean(false)
 
     private var audioRecord: AudioRecord? = null
     private var noiseSuppressor: NoiseSuppressor? = null
@@ -591,6 +818,7 @@ class ProVoiceEngine(
     private var recordJob: Job? = null
     private var watchdogJob: Job? = null
     private var cooldownJob: Job? = null
+    private var screenOffVerifyJob: Job? = null
     @Volatile private var suppressNextActiveConv: Boolean = false
 
     private var activeConversationUntil: Long = 0L
@@ -604,19 +832,31 @@ class ProVoiceEngine(
     // Ring buffer for pre-roll speech capture (never miss wake word onset)
     private val preRollBuffer = JarvisVoiceService.ShortRingBuffer(PRE_ROLL_SAMPLES)
     private val utteranceStream = ByteArrayOutputStream()
+    private val bargeInCandidateStream = ByteArrayOutputStream()
     private val vadStateMachine = VadCaptureStateMachine()
+    private val zeroPcmWatchdog = ZeroPcmWatchdog(ZERO_PCM_RECOVERY_MS)
+    private val bargeInMonitor = SpeakingBargeInMonitor()
 
     fun start() {
         if (isRunning) return
+        try {
+            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            allowVoiceBargeIn = prefs.getBoolean(PREF_ALLOW_VOICE_BARGE_IN, true)
+        } catch (_: Exception) {}
         isRunning = true
+        forceRebuildRequested = false
+        zeroPcmWatchdog.reset()
+        bargeInMonitor.reset()
         acquireBackgroundLocks()
         startAudioLoop()
         startWatchdog()
-        Log.i(TAG, "ProVoiceEngine started successfully")
+        Log.i(TAG, "ProVoiceEngine started successfully (bargeIn=$allowVoiceBargeIn)")
     }
 
     fun stop() {
         isRunning = false
+        screenOffVerifyJob?.cancel()
+        screenOffVerifyJob = null
         cooldownJob?.cancel()
         cooldownJob = null
         watchdogJob?.cancel()
@@ -626,6 +866,58 @@ class ProVoiceEngine(
         releaseAudioRecord()
         releaseBackgroundLocks()
         Log.i(TAG, "ProVoiceEngine stopped")
+    }
+
+    fun setAllowVoiceBargeIn(enabled: Boolean) {
+        allowVoiceBargeIn = enabled
+        if (!enabled) {
+            bargeInMonitor.reset()
+            bargeInCandidateStream.reset()
+        }
+        Log.i(TAG, "Voice barge-in setting updated: $enabled")
+    }
+
+    fun setSpeakingContext(text: String) {
+        currentlySpokenText = text
+    }
+
+    fun onScreenStateChanged(screenOff: Boolean) {
+        isScreenOffState = screenOff
+        screenOffVerifyJob?.cancel()
+        if (screenOff && isRunning && !isMuted) {
+            Log.i(TAG, "Screen OFF detected — applying soft-speech boost & scheduling 500ms AudioRecord verify")
+            screenOffVerifyJob = scope.launch(Dispatchers.IO) {
+                delay(500)
+                if (!isRunning || isMuted) return@launch
+                val rec = audioRecord
+                if (rec == null || rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    Log.w(TAG, "AudioRecord not RECORDSTATE_RECORDING 500ms after SCREEN_OFF! Recovering...")
+                    forceRebuildRequested = true
+                }
+            }
+        }
+    }
+
+    fun prepareForBargeInHandoff(hasInlineCommand: Boolean) {
+        cooldownJob?.cancel()
+        cooldownJob = null
+        suppressNextActiveConv = false
+        currentlySpokenText = ""
+        isDirectTapToTalk = false
+        vadStateMachine.reset()
+        utteranceStream.reset()
+        preRollBuffer.clear()
+        bargeInMonitor.reset()
+        bargeInCandidateStream.reset()
+        isUtteranceInProgress.set(false)
+        isMicGated.set(false)
+        // Flush trailing 150ms of speaker decay cleanly without dead-locking listening
+        postBargeInEchoDrainUntilMs = SystemClock.elapsedRealtime() + BARGE_IN_TAIL_FLUSH_MS
+        if (hasInlineCommand) {
+            updateState(EngineState.PROCESSING)
+        } else {
+            extendActiveConversation(ACTIVE_CONV_WINDOW_MS)
+        }
     }
 
     private fun acquireBackgroundLocks() {
@@ -713,14 +1005,19 @@ class ProVoiceEngine(
         if (isSpeaking) {
             cooldownJob?.cancel()
             cooldownJob = null
-            isMicGated.set(true)
+            // Keep mic actively reading in SPEAKING_BARGE_IN mode instead of dead-muting!
+            isMicGated.set(false)
+            bargeInMonitor.reset()
+            bargeInCandidateStream.reset()
             updateState(EngineState.SPEAKING)
         } else {
             val shouldSuppressConv = suppressNextActiveConv
             suppressNextActiveConv = false
+            currentlySpokenText = ""
+            bargeInMonitor.reset()
+            bargeInCandidateStream.reset()
             cooldownJob?.cancel()
             cooldownJob = scope.launch {
-                // Full 500ms post-speech tail gate so speaker echo never wakes VAD
                 isMicGated.set(true)
                 delay(POST_SPEECH_COOLDOWN_MS)
                 preRollBuffer.clear()
@@ -873,50 +1170,93 @@ class ProVoiceEngine(
                         securityAudioListener?.invoke(readBuffer, readCount)
 
                         val now = SystemClock.elapsedRealtime()
+                        val isInCall = am?.let {
+                            it.mode == AudioManager.MODE_IN_CALL || it.mode == AudioManager.MODE_IN_COMMUNICATION
+                        } ?: false
 
-                        // Detect OS all-zero silenced mic
+                        // Detect OS all-zero silenced mic (>= 1.5s) or screen-off rebuild demand and re-bind AudioRecord
                         var maxSample = 0
                         for (i in 0 until readCount) {
                             val absVal = Math.abs(readBuffer[i].toInt())
                             if (absVal > maxSample) maxSample = absVal
                         }
 
-                        if (!isMicGated.get() && !isMuted) {
-                            if (maxSample == 0) {
-                                consecutiveZeroAudioFrames++
-                                if (consecutiveZeroAudioFrames == 60) {
-                                    Log.e(TAG, "Mic blocked or delivering all zeros from OS for 3 seconds!")
-                                    scope.launch(Dispatchers.Main) {
-                                        listener.onMicBlocked()
-                                    }
+                        if (forceRebuildRequested || zeroPcmWatchdog.step(maxSample, now, isMuted, isInCall)) {
+                            val recoveries = zeroPcmWatchdog.recoveryCount
+                            Log.w(TAG, "Zero-PCM/screen-off watchdog rebuilding AudioRecord (recoveries=$recoveries, force=$forceRebuildRequested)")
+                            forceRebuildRequested = false
+                            scope.launch(Dispatchers.Main) {
+                                listener.onZeroPcmRecovery(recoveries)
+                                if (recoveries >= 3) {
+                                    listener.onMicBlocked()
                                 }
-                            } else {
-                                if (consecutiveZeroAudioFrames >= 60) {
-                                    Log.i(TAG, "Mic recovered from all-zero state (sample=$maxSample)")
-                                }
-                                consecutiveZeroAudioFrames = 0
                             }
-                        } else {
-                            consecutiveZeroAudioFrames = 0
+                            break
                         }
 
-                        // Drain AudioRecord continuously while gated, speaking, muted, or a user command is in flight
+                        // During brief tail drain, MUTED, PROCESSING, or active user turn: flush audio cleanly
                         if (isMuted || isMicGated.get() ||
-                            currentState == EngineState.SPEAKING ||
+                            now < postBargeInEchoDrainUntilMs ||
                             currentState == EngineState.PROCESSING ||
-                            isUserTurnInFlight()
+                            (currentState != EngineState.SPEAKING && isUserTurnInFlight())
                         ) {
                             preRollBuffer.clear()
                             utteranceStream.reset()
                             vadStateMachine.reset()
+                            bargeInMonitor.reset()
+                            bargeInCandidateStream.reset()
                             isUtteranceInProgress.set(false)
                             hpf180.reset()
                             continue
                         }
 
-                        val isScreenOff = pm?.let { !it.isInteractive } ?: false
+                        val isScreenOff = isScreenOffState || (pm?.let { !it.isInteractive } ?: false)
                         val captureSamples = normalizeFrameForCapture(readBuffer, readCount, isScreenOff)
                         val filteredRms = hpf180.apply(captureSamples, readCount)
+
+                        // Active SPEAKING_BARGE_IN monitoring: listen for "Jarvis" / "جارویس" without AEC gain squashing!
+                        if (currentState == EngineState.SPEAKING) {
+                            utteranceStream.reset()
+                            vadStateMachine.reset()
+                            isUtteranceInProgress.set(false)
+
+                            if (allowVoiceBargeIn && !bargeInVerificationInFlight.get()) {
+                                val hasHeadphones = isHeadphoneOutputConnected(am)
+                                val bargeAction = bargeInMonitor.step(
+                                    nowMs = now,
+                                    filteredRms = filteredRms,
+                                    hasHeadphones = hasHeadphones,
+                                    currentlySpokenText = currentlySpokenText,
+                                    allowBargeIn = allowVoiceBargeIn,
+                                    ambientNoiseFloor = liveNoiseFloor
+                                )
+                                when (bargeAction) {
+                                    SpeakingBargeInMonitor.StepAction.SpeechSpikeOnset -> {
+                                        bargeInCandidateStream.reset()
+                                        bargeInCandidateStream.write(preRollBuffer.toByteArray())
+                                        bargeInCandidateStream.write(shortsToBytes(captureSamples, readCount))
+                                    }
+                                    is SpeakingBargeInMonitor.StepAction.CaptureReady -> {
+                                        bargeInCandidateStream.write(shortsToBytes(captureSamples, readCount))
+                                        val pcmSnippet = bargeInCandidateStream.toByteArray()
+                                        bargeInCandidateStream.reset()
+                                        verifySpeakingBargeInAsync(pcmSnippet)
+                                    }
+                                    SpeakingBargeInMonitor.StepAction.SuppressedSelfEcho,
+                                    SpeakingBargeInMonitor.StepAction.None -> {
+                                        if (bargeInMonitor.isCapturingCandidate) {
+                                            bargeInCandidateStream.write(shortsToBytes(captureSamples, readCount))
+                                        } else {
+                                            preRollBuffer.write(captureSamples, readCount)
+                                        }
+                                    }
+                                }
+                            } else {
+                                preRollBuffer.clear()
+                                bargeInCandidateStream.reset()
+                            }
+                            continue
+                        }
 
                         // Update noise floor only when NOT actively buffering speech so floor never balloons mid-sentence
                         if (!vadStateMachine.isCapturing) {
@@ -992,7 +1332,60 @@ class ProVoiceEngine(
                 } finally {
                     releaseAudioRecord()
                 }
-                delay(500)
+                delay(150)
+            }
+        }
+    }
+
+    private fun isHeadphoneOutputConnected(am: AudioManager?): Boolean {
+        if (am == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { dev ->
+                val t = dev.type
+                t == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                    t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                    t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    t == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun verifySpeakingBargeInAsync(pcmSnippet: ByteArray) {
+        if (pcmSnippet.size < SAMPLE_RATE * 2 * 0.4) return
+        if (!bargeInVerificationInFlight.compareAndSet(false, true)) return
+
+        val createdAtMs = System.currentTimeMillis()
+        val turnId = UUID.randomUUID().toString()
+        scope.launch(Dispatchers.IO) {
+            try {
+                val normalized = peakNormalizePcm(pcmSnippet)
+                val wavBytes = pcmToWav(normalized, SAMPLE_RATE)
+                val transcriptObj = transcribeAudio(getServerUrl(), wavBytes)
+                val transcript = transcriptObj.optString("text", transcriptObj.optString("transcript", "")).trim()
+                if (transcript.isBlank()) return@launch
+
+                val parsed = parseBargeInWakeTranscript(transcript)
+                if (!parsed.isWake) {
+                    Log.d(TAG, "Barge-in STT non-wake '$transcript' ignored without disturbing playback")
+                    return@launch
+                }
+
+                // Still suppress if TTS happened to just change state unless still speaking
+                if (currentState != EngineState.SPEAKING) return@launch
+
+                val isFa = transcript.any { it in '\u0600'..'\u06FF' }
+                Log.i(TAG, "LIVE WAKE BARGE-IN CONFIRMED during SPEAKING: '$transcript' (cmd='${parsed.commandText}')")
+                scope.launch(Dispatchers.Main) {
+                    listener.onWakeBargeInDetected(parsed.commandText, wavBytes, isFa, turnId, createdAtMs)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "verifySpeakingBargeInAsync error: ${e.message}")
+            } finally {
+                bargeInVerificationInFlight.set(false)
             }
         }
     }
