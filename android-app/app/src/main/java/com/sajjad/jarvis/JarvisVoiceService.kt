@@ -2746,6 +2746,7 @@ class JarvisVoiceService : Service() {
                     } else {
                         Log.w(TAG, "POST /api/tts prefetch attempt $attempt returned HTTP ${resp.code}")
                     }
+                    Unit
                 }
             } catch (e: Exception) {
                 if (activeCall?.isCanceled() == true) {
