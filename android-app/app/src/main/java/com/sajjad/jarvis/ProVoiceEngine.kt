@@ -803,8 +803,9 @@ class ProVoiceEngine(
     val isMicGated = AtomicBoolean(false)
     @Volatile var isScreenOffState: Boolean = false
         private set
-    @Volatile var allowVoiceBargeIn: Boolean = true
+    @Volatile private var allowVoiceBargeInEnabled: Boolean = true
     @Volatile var currentlySpokenText: String = ""
+        private set
     @Volatile private var forceRebuildRequested: Boolean = false
     @Volatile private var postBargeInEchoDrainUntilMs: Long = 0L
     private val bargeInVerificationInFlight = AtomicBoolean(false)
@@ -841,7 +842,7 @@ class ProVoiceEngine(
         if (isRunning) return
         try {
             val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            allowVoiceBargeIn = prefs.getBoolean(PREF_ALLOW_VOICE_BARGE_IN, true)
+            allowVoiceBargeInEnabled = prefs.getBoolean(PREF_ALLOW_VOICE_BARGE_IN, true)
         } catch (_: Exception) {}
         isRunning = true
         forceRebuildRequested = false
@@ -850,7 +851,7 @@ class ProVoiceEngine(
         acquireBackgroundLocks()
         startAudioLoop()
         startWatchdog()
-        Log.i(TAG, "ProVoiceEngine started successfully (bargeIn=$allowVoiceBargeIn)")
+        Log.i(TAG, "ProVoiceEngine started successfully (bargeIn=$allowVoiceBargeInEnabled)")
     }
 
     fun stop() {
@@ -869,7 +870,7 @@ class ProVoiceEngine(
     }
 
     fun setAllowVoiceBargeIn(enabled: Boolean) {
-        allowVoiceBargeIn = enabled
+        allowVoiceBargeInEnabled = enabled
         if (!enabled) {
             bargeInMonitor.reset()
             bargeInCandidateStream.reset()
@@ -1220,14 +1221,14 @@ class ProVoiceEngine(
                             vadStateMachine.reset()
                             isUtteranceInProgress.set(false)
 
-                            if (allowVoiceBargeIn && !bargeInVerificationInFlight.get()) {
+                            if (allowVoiceBargeInEnabled && !bargeInVerificationInFlight.get()) {
                                 val hasHeadphones = isHeadphoneOutputConnected(am)
                                 val bargeAction = bargeInMonitor.step(
                                     nowMs = now,
                                     filteredRms = filteredRms,
                                     hasHeadphones = hasHeadphones,
                                     currentlySpokenText = currentlySpokenText,
-                                    allowBargeIn = allowVoiceBargeIn,
+                                    allowBargeIn = allowVoiceBargeInEnabled,
                                     ambientNoiseFloor = liveNoiseFloor
                                 )
                                 when (bargeAction) {

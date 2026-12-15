@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -37,12 +38,21 @@ def isolated_v265_env(tmp_path, monkeypatch):
     )
 
     from openjarvis.memory_store import MemoryStore
+    from openjarvis.engine import cloud_rest
 
     old_cached_agent = server._cached_agent
     old_cached_tools = server._cached_tools
     old_apps = list(server._device_apps)
     old_hist = list(server._conversation_history)
     old_mem_instance = MemoryStore._instance
+    old_live_models = list(cloud_rest._OPENROUTER_LIVE_FREE_MODELS)
+    old_live_ts = cloud_rest._OPENROUTER_LIVE_MODELS_TS
+    old_live_fetched = cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED
+
+    cloud_rest._OPENROUTER_LIVE_FREE_MODELS = ["google/gemma-3-27b-it:free"]
+    cloud_rest._OPENROUTER_LIVE_MODELS_TS = time.monotonic() + 9999
+    cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = True
+
     MemoryStore._instance = MemoryStore(db_path=tmp_path / "jarvis_memory.db")
     server._cached_agent = None
     server._cached_tools = None
@@ -60,6 +70,9 @@ def isolated_v265_env(tmp_path, monkeypatch):
     yield openjarvis_dir
 
     MemoryStore._instance = old_mem_instance
+    cloud_rest._OPENROUTER_LIVE_FREE_MODELS = old_live_models
+    cloud_rest._OPENROUTER_LIVE_MODELS_TS = old_live_ts
+    cloud_rest._OPENROUTER_LIVE_MODELS_FETCHED = old_live_fetched
     server._cached_agent = old_cached_agent
     server._cached_tools = old_cached_tools
     server._device_apps = old_apps
