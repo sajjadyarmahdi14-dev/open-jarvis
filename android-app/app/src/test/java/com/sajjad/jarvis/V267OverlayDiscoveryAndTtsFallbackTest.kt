@@ -40,6 +40,7 @@ class V267OverlayDiscoveryAndTtsFallbackTest {
         assertFalse(sm.onMicLevel())
         assertFalse(sm.isVisible)
 
+        assertEquals(OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE, sm.onPinnedChanged(false))
         assertEquals(OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE, sm.onStateUpdate("standby"))
         // Even while overlay_enabled=true & unpinned, STANDBY NEVER stays visible
         assertEquals(OverlayVisibilityStateMachine.OverlayAction.HIDE_IMMEDIATE, sm.onOverlayEnabledChanged(true))
