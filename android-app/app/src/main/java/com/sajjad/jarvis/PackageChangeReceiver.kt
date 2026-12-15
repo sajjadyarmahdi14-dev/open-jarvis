@@ -25,8 +25,7 @@ class PackageChangeReceiver : BroadcastReceiver() {
             action == Intent.ACTION_PACKAGE_REPLACED ||
             action == Intent.ACTION_PACKAGE_REMOVED
         ) {
-            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val serverUrl = prefs.getString("server_url", "http://104.252.175.159:8765") ?: "http://104.252.175.159:8765"
+            val serverUrl = ServerConfig.getServerUrl(context)
 
             // Re-index all launchable packages
             AppLauncher.refreshInstalledApps(context)

@@ -13,6 +13,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -120,7 +121,9 @@ class SpeechPrefetchPipeline(
     private val onAllDrained: (suspend (aborted: Boolean) -> Unit)? = null,
     maxConcurrentPrefetch: Int = 2,
     bufferCapacity: Int = 4,
-    private val finalCooldownMs: Long = 160L
+    private val finalCooldownMs: Long = 160L,
+    private val fetchTimeoutMs: Long = 8_500L,
+    private val onChunkSkipped: (suspend (text: String, generationId: Long) -> Unit)? = null
 ) {
     private data class QueuedRequest(
         val text: String,
@@ -178,51 +181,73 @@ class SpeechPrefetchPipeline(
         consumerJob = scope.launch(Dispatchers.IO) {
             for (item in prefetchChannel) {
                 if (!isActive) break
-                if (item.generationId != generationProvider()) {
-                    item.audioDeferred.cancel()
-                    completeSkipped()
-                    continue
-                }
-
-                currentConsumerItem = item
-                onBeforePlayChunk?.invoke(item.text, item.generationId)
-
-                val bytes = try {
-                    item.audioDeferred.await()
-                } catch (_: Throwable) {
-                    null
-                } finally {
-                    if (currentConsumerItem === item) {
-                        currentConsumerItem = null
+                var abortedByGeneration = false
+                try {
+                    if (item.generationId != generationProvider()) {
+                        item.audioDeferred.cancel()
+                        abortedByGeneration = true
+                        continue
                     }
-                }
 
-                if (item.generationId != generationProvider()) {
-                    completeSkipped()
-                    continue
-                }
+                    currentConsumerItem = item
+                    val bytes = try {
+                        withTimeoutOrNull(fetchTimeoutMs) {
+                            item.audioDeferred.await()
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        if (currentConsumerItem === item) {
+                            currentConsumerItem = null
+                        }
+                    }
 
-                if (bytes != null && bytes.isNotEmpty()) {
+                    if (item.generationId != generationProvider()) {
+                        item.audioDeferred.cancel()
+                        abortedByGeneration = true
+                        continue
+                    }
+
+                    if (bytes == null || bytes.isEmpty()) {
+                        // Never enter SPEAKING... with 0 audio when TTS failed or timed out
+                        try {
+                            onChunkSkipped?.invoke(item.text, item.generationId)
+                        } catch (_: Throwable) {}
+                    } else {
+                        onBeforePlayChunk?.invoke(item.text, item.generationId)
+                        if (item.generationId != generationProvider()) {
+                            abortedByGeneration = true
+                            continue
+                        }
+                        try {
+                            player(item.text, bytes, item.generationId, item.languageHint)
+                        } catch (_: Throwable) {}
+                    }
+
+                    if (item.generationId != generationProvider()) {
+                        abortedByGeneration = true
+                        continue
+                    }
+
                     try {
-                        player(item.text, bytes, item.generationId, item.languageHint)
+                        item.onFinished?.invoke()
                     } catch (_: Throwable) {}
-                }
-
-                if (item.generationId != generationProvider()) {
-                    completeSkipped()
-                    continue
-                }
-
-                item.onFinished?.invoke()
-
-                val rem = activePending.decrementAndGet()
-                if (rem <= 0 && intakeChannel.isEmpty && prefetchChannel.isEmpty) {
-                    activePending.set(0)
-                    if (finalCooldownMs > 0L) {
-                        delay(finalCooldownMs)
+                } finally {
+                    val rem = activePending.decrementAndGet()
+                    if (rem <= 0) {
+                        activePending.set(0)
                     }
-                    if (item.generationId == generationProvider() && activePending.get() <= 0) {
-                        onAllDrained?.invoke(false)
+                    if (rem <= 0 && intakeChannel.isEmpty && prefetchChannel.isEmpty) {
+                        if (!abortedByGeneration && finalCooldownMs > 0L && item.generationId == generationProvider()) {
+                            try {
+                                delay(finalCooldownMs)
+                            } catch (_: Throwable) {}
+                        }
+                        if (activePending.get() <= 0) {
+                            try {
+                                onAllDrained?.invoke(abortedByGeneration || item.generationId != generationProvider())
+                            } catch (_: Throwable) {}
+                        }
                     }
                 }
             }

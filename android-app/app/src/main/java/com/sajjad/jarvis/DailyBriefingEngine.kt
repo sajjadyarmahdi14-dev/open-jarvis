@@ -149,8 +149,7 @@ object DailyBriefingEngine {
         var vpsLine = ""
         try {
             val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val server = (prefs.getString("server_url", "http://104.252.175.159:8765")
-                ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+            val server = ServerConfig.getServerUrl(context)
             val city = prefs.getString(PREF_BRIEFING_CITY, "Tehran")?.trim().orEmpty().ifBlank { "Tehran" }
             val encCity = URLEncoder.encode(city, "UTF-8")
             val u = URL("$server/api/briefing?city=$encCity&language=${if (isFa) "fa" else "en"}")

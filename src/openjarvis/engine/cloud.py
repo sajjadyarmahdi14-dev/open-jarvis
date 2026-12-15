@@ -192,7 +192,7 @@ def _is_anthropic_model(model: str) -> bool:
 
 def _is_google_model(model: str) -> bool:
     return (
-        "gemini" in model.lower()
+        ("gemini" in model.lower() or model.lower().startswith("gemma"))
         and not _is_openrouter_model(model)
         and not _is_atlascloud_model(model)
     )
@@ -925,17 +925,23 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         if self._google_client is None:
-            if self._gemini_key:
-                from openjarvis.engine.cloud_rest import generate_gemini_rest
+            gem_key = self._gemini_key or (self._openai_key if (self._openai_key or "").startswith("AIza") else None)
+            if gem_key:
+                from openjarvis.engine.cloud_rest import (
+                    GOOGLE_OPENAI_COMPAT_BASE,
+                    generate_openai_compat_rest,
+                    normalize_model_for_provider,
+                )
 
-                return generate_gemini_rest(
+                clean_model = normalize_model_for_provider("google_ai_studio", model)
+                return generate_openai_compat_rest(
                     client=self._rest_client,
-                    api_key=self._gemini_key,
-                    model=model,
+                    base_url=GOOGLE_OPENAI_COMPAT_BASE,
+                    api_key=gem_key,
+                    model=clean_model,
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    thought_sigs=self._thought_sigs,
                     **kwargs,
                 )
             raise EngineConnectionError(
@@ -1375,8 +1381,14 @@ class CloudEngine(InferenceEngine):
             max_tokens=max_tokens,
             **kwargs,
         )
+        is_google_active = bool(self._google_client is not None or self._gemini_key or (self._openai_key or "").startswith("AIza"))
+        is_explicit_google_provider = (self._openai_key or "").startswith("AIza") or (
+            os.environ.get("ACTIVE_PROVIDER", "").strip().lower() == "google_ai_studio" and bool(self._gemini_key)
+        )
         if _is_codex_model(model):
             return self._generate_codex(messages, **kw)
+        if is_explicit_google_provider and not _is_anthropic_model(model):
+            return self._generate_google(messages, **kw)
         if _is_openrouter_model(model):
             return self._generate_openrouter(messages, **kw)
         if _is_atlascloud_model(model):
@@ -1387,7 +1399,7 @@ class CloudEngine(InferenceEngine):
             return self._generate_deepseek(messages, **kw)
         if _is_anthropic_model(model):
             return self._generate_anthropic(messages, **kw)
-        if _is_google_model(model):
+        if _is_google_model(model) and is_google_active and not model.endswith(":free"):
             return self._generate_google(messages, **kw)
         return self._generate_openai(messages, **kw)
 
@@ -1646,17 +1658,23 @@ class CloudEngine(InferenceEngine):
     ) -> AsyncIterator[StreamChunk]:
         """Stream Google text and function-call parts as full chunks."""
         if self._google_client is None:
-            if self._gemini_key:
-                from openjarvis.engine.cloud_rest import stream_full_gemini_rest
+            gem_key = self._gemini_key or (self._openai_key if (self._openai_key or "").startswith("AIza") else None)
+            if gem_key:
+                from openjarvis.engine.cloud_rest import (
+                    GOOGLE_OPENAI_COMPAT_BASE,
+                    normalize_model_for_provider,
+                    stream_full_openai_compat_rest,
+                )
 
-                async for chunk in stream_full_gemini_rest(
+                clean_model = normalize_model_for_provider("google_ai_studio", model)
+                async for chunk in stream_full_openai_compat_rest(
                     async_client=self._get_async_rest_client(),
-                    api_key=self._gemini_key,
-                    model=model,
+                    base_url=GOOGLE_OPENAI_COMPAT_BASE,
+                    api_key=gem_key,
+                    model=clean_model,
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    thought_sigs=self._thought_sigs,
                     **kwargs,
                 ):
                     yield chunk
@@ -2248,10 +2266,17 @@ class CloudEngine(InferenceEngine):
             max_tokens=max_tokens,
             **kwargs,
         )
-        if _is_anthropic_model(model):
+        is_google_active = bool(self._google_client is not None or self._gemini_key or (self._openai_key or "").startswith("AIza"))
+        is_explicit_google_provider = (self._openai_key or "").startswith("AIza") or (
+            os.environ.get("ACTIVE_PROVIDER", "").strip().lower() == "google_ai_studio" and bool(self._gemini_key)
+        )
+        if is_explicit_google_provider and not _is_anthropic_model(model):
+            async for chunk in self._stream_full_google(messages, **kw):
+                yield chunk
+        elif _is_anthropic_model(model):
             async for chunk in self._stream_full_anthropic(messages, **kw):
                 yield chunk
-        elif _is_google_model(model):
+        elif _is_google_model(model) and is_google_active and not model.endswith(":free"):
             async for chunk in self._stream_full_google(messages, **kw):
                 yield chunk
         else:
@@ -2306,8 +2331,10 @@ class CloudEngine(InferenceEngine):
         if _is_anthropic_model(model):
             return self._anthropic_client
         if _is_google_model(model):
-            return self._google_client or ({"rest": "google"} if self._gemini_key else None)
-        if _is_openai_model(model) or self._openai_base_url:
+            return self._google_client or (
+                {"rest": "google"} if (self._gemini_key or (self._openai_key or "").startswith("AIza")) else None
+            )
+        if _is_openai_model(model) or self._openai_base_url or (self._openai_key or "").startswith(("gsk_", "xai-", "AIza")):
             return self._openai_client or (
                 {"rest": "openai"} if (self._openai_key or self._openai_base_url) else None
             )

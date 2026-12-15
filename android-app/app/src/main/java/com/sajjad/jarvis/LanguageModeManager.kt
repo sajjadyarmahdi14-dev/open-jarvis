@@ -193,8 +193,7 @@ object LanguageModeManager {
         var conn: HttpURLConnection? = null
         try {
             val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val server = (prefs.getString("server_url", "http://104.252.175.159:8765")
-                ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+            val server = ServerConfig.getServerUrl(context)
             val apiKey = prefs.getString("api_key", "") ?: ""
 
             val u = URL("$server/api/language/turn")

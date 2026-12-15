@@ -733,7 +733,7 @@ def test_test_connection_endpoint():
     with patch("openjarvis.engine.cloud_rest.generate_openai_compat_rest") as mock_gen:
         mock_gen.return_value = {"content": "Pong", "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"}
         resp = client.post("/api/test-connection", json={
-            "server_url": "http://104.252.175.159:8765",
+            "server_url": "http://31.57.63.41:8765",
             "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
             "api_key": "sk-or-v1-dummytestkey12345",
             "save": False

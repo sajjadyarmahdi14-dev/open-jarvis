@@ -344,8 +344,7 @@ object ActionDispatcher {
                 "android_operate_ui", "operate_device_ui", "autonomous_agent", "agent_goal", "in_app_task" -> {
                     val goal = act.optString("goal", act.optString("objective", ""))
                     val targetApp = act.optString("target_app", act.optString("target", act.optString("package", "")))
-                    val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-                    val serverUrl = prefs.getString("server_url", "http://104.252.175.159:8765") ?: "http://104.252.175.159:8765"
+                    val serverUrl = ServerConfig.getServerUrl(context)
 
                     if (!JarvisAccessibilityService.isServiceRunning()) {
                         val missingAcc = if (isFa) {

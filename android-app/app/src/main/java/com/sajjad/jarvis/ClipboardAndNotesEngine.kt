@@ -341,8 +341,6 @@ object ClipboardAndNotesEngine {
     }
 
     private fun getServerUrl(context: Context): String {
-        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        return (prefs.getString("server_url", "http://104.252.175.159:8765")
-            ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+        return ServerConfig.getServerUrl(context)
     }
 }

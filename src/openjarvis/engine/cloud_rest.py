@@ -8,6 +8,7 @@ on Android / Termux and low-resource environments.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -32,7 +33,12 @@ from openjarvis.engine._stubs import StreamChunk
 logger = logging.getLogger(__name__)
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+GOOGLE_OPENAI_COMPAT_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+GROQ_API_BASE = "https://api.groq.com/openai/v1"
+OPENAI_API_BASE = "https://api.openai.com/v1"
+XAI_API_BASE = "https://api.x.ai/v1"
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_GEMINI_CHAT_MODEL = "gemini-2.5-flash"
 
 
 # ---------------------------------------------------------------------------
@@ -1048,6 +1054,638 @@ def get_openrouter_free_models(
     return fetch_live_free_models(force_refresh=force_refresh, api_key=api_key)
 
 
+_PROVIDER_ALIAS_MAP: Dict[str, str] = {
+    "google": "google_ai_studio",
+    "gemini": "google_ai_studio",
+    "google_ai_studio": "google_ai_studio",
+    "openrouter": "openrouter",
+    "groq": "groq",
+    "xai": "xai",
+    "openai": "openai",
+    "custom": "custom",
+}
+
+_EXCLUDED_NON_CHAT_MODEL_TOKENS = (
+    "embedding",
+    "embed-",
+    "text-embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "lyria",
+    "-tts",
+    "tts-",
+    "whisper",
+    "guard",
+    "moderation",
+    "native-audio",
+    "audio-preview",
+    "realtime-preview",
+    "robotics",
+    "dall-e",
+)
+
+
+def detect_provider(
+    api_key: Optional[str] = None,
+    explicit_provider: Optional[str] = None,
+    custom_base_url: Optional[str] = None,
+) -> str:
+    """Strictly detect the target AI provider from API key prefix, optional explicit provider, or base URL."""
+    key = (api_key or "").strip()
+    if key.startswith("AIza"):
+        return "google_ai_studio"
+    if key.startswith("sk-or-"):
+        return "openrouter"
+    if key.startswith("gsk_"):
+        return "groq"
+    if key.startswith("xai-"):
+        return "xai"
+    if key.startswith("sk-"):
+        base_low = (custom_base_url or "").strip().lower()
+        if base_low and not any(d in base_low for d in ("openrouter.ai", "api.openai.com", "api.groq.com", "generativelanguage.googleapis.com", "api.x.ai")):
+            return "custom"
+        return "openai"
+
+    exp = _PROVIDER_ALIAS_MAP.get((explicit_provider or "").strip().lower(), "")
+    if exp:
+        return exp
+
+    base_low = (custom_base_url or "").strip().lower()
+    if "generativelanguage.googleapis.com" in base_low:
+        return "google_ai_studio"
+    if "api.groq.com" in base_low:
+        return "groq"
+    if "api.x.ai" in base_low:
+        return "xai"
+    if "openrouter.ai" in base_low:
+        return "openrouter"
+    if "api.openai.com" in base_low:
+        return "openai"
+    if base_low:
+        return "custom"
+    return "openrouter"
+
+
+def provider_display_label(provider: str) -> str:
+    return {
+        "google_ai_studio": "Google AI Studio",
+        "openrouter": "OpenRouter",
+        "groq": "Groq",
+        "xai": "xAI",
+        "openai": "OpenAI",
+        "custom": "Custom OpenAI-Compatible",
+    }.get(provider, provider or "Unknown")
+
+
+def normalize_model_for_provider(provider: str, model: Optional[str]) -> str:
+    """Cleanly adapt model IDs for a detected provider (strip accidental ':free' / 'models/' prefixes)."""
+    m = (model or "").strip()
+    if provider == "google_ai_studio":
+        if m.startswith("models/"):
+            m = m[len("models/") :]
+        if m.startswith("openrouter/"):
+            m = m[len("openrouter/") :]
+        if m.endswith(":free"):
+            m = m[: -len(":free")]
+        if m.startswith("google/"):
+            m = m[len("google/") :]
+        low = m.lower()
+        if not m or m == "free" or ("gemini" not in low and not low.startswith("gemma")):
+            return DEFAULT_GEMINI_CHAT_MODEL
+        return m
+
+    if provider in ("groq", "xai", "openai", "custom"):
+        if m.startswith("openrouter/"):
+            m = m[len("openrouter/") :]
+        if m.endswith(":free"):
+            m = m[: -len(":free")]
+        return m
+
+    return _normalize_openrouter_slug(m)
+
+
+def resolve_provider_chat_target(
+    api_key: Optional[str],
+    base_url: Optional[str],
+    model: Optional[str],
+    explicit_provider: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Resolve `(provider, chat_base_url, cleaned_model)` with strict API-key precedence."""
+    prov = detect_provider(api_key=api_key, explicit_provider=explicit_provider, custom_base_url=base_url)
+    clean_base = (base_url or "").strip().rstrip("/")
+
+    if prov == "google_ai_studio":
+        eff_base = GOOGLE_OPENAI_COMPAT_BASE
+    elif prov == "groq":
+        eff_base = GROQ_API_BASE
+    elif prov == "xai":
+        eff_base = XAI_API_BASE
+    elif prov == "openrouter":
+        eff_base = clean_base if "openrouter" in clean_base.lower() else OPENROUTER_API_BASE
+    elif prov == "custom" and clean_base:
+        eff_base = clean_base
+    else:
+        eff_base = clean_base or OPENAI_API_BASE
+
+    eff_model = normalize_model_for_provider(prov, model)
+    return prov, eff_base, eff_model
+
+
+def _rank_google_model_key(model_id: str) -> Tuple[int, str]:
+    low = model_id.lower()
+    if low == "gemini-2.5-flash":
+        return (0, low)
+    if low == "gemini-2.5-flash-lite":
+        return (1, low)
+    if low == "gemini-2.0-flash":
+        return (2, low)
+    if low == "gemini-2.5-pro":
+        return (3, low)
+    if low == "gemini-2.0-flash-lite":
+        return (4, low)
+    if low.startswith("gemini-2.5"):
+        return (5, low)
+    if low.startswith("gemini-2.0"):
+        return (6, low)
+    if "flash" in low and "exp" not in low:
+        return (7, low)
+    if "pro" in low and "exp" not in low:
+        return (8, low)
+    return (9, low)
+
+
+def _rank_groq_model_key(model_id: str) -> Tuple[int, str]:
+    low = model_id.lower()
+    if "llama-3.3-70b" in low:
+        return (0, low)
+    if "llama-3.1-8b-instant" in low:
+        return (1, low)
+    if "llama-4" in low:
+        return (2, low)
+    if "qwen" in low:
+        return (3, low)
+    if "gemma" in low:
+        return (4, low)
+    return (5, low)
+
+
+def _probe_single_openai_compat_model(
+    chat_base_url: str,
+    api_key: str,
+    model_id: str,
+    *,
+    extra_headers: Optional[Dict[str, str]] = None,
+    timeout_s: float = 4.0,
+) -> Dict[str, Any]:
+    """Run a 1-token chat probe to confirm whether *model_id* returns HTTP 200 for *api_key*."""
+    probe_url = f"{chat_base_url.rstrip('/')}/chat/completions"
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+    }
+    try:
+        try:
+            ctx = httpx.Client(timeout=timeout_s)
+        except TypeError:
+            ctx = httpx.Client()
+        with ctx as client:
+            post_fn = getattr(client, "post", None)
+            if not callable(post_fn):
+                return {"model": model_id, "state": "unprobed"}
+            try:
+                resp = post_fn(probe_url, headers=headers, json=payload, timeout=timeout_s)
+            except TypeError:
+                resp = post_fn(probe_url, headers=headers, json=payload)
+        code = int(getattr(resp, "status_code", 200) or 200)
+        text = _safe_resp_text(resp)
+        if 200 <= code < 300:
+            return {"model": model_id, "state": "verified", "code": code}
+        err_msg = text
+        try:
+            body_json = resp.json()
+            if isinstance(body_json, dict) and "error" in body_json:
+                _, extracted = _extract_error_code_and_message(body_json)
+                if extracted:
+                    err_msg = extracted
+        except Exception:
+            pass
+        return {"model": model_id, "state": "failed", "code": code, "error": err_msg[:200]}
+    except Exception as exc:
+        return {"model": model_id, "state": "unprobed", "error": str(exc)[:120]}
+
+
+def _probe_models_concurrently(
+    chat_base_url: str,
+    api_key: str,
+    candidates: List[Dict[str, Any]],
+    *,
+    max_probes: int = 6,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Concurrently verify up to *max_probes* candidate chat models with max_tokens=1, 4s timeout."""
+    probe_targets = [str(m.get("id") or "") for m in candidates[:max_probes] if m.get("id")]
+    if not probe_targets:
+        return {}
+    results: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=min(max_probes, len(probe_targets))) as pool:
+        futs = {
+            pool.submit(
+                _probe_single_openai_compat_model,
+                chat_base_url,
+                api_key,
+                mid,
+                extra_headers=extra_headers,
+                timeout_s=4.0,
+            ): mid
+            for mid in probe_targets
+        }
+        for fut, mid in futs.items():
+            try:
+                results[mid] = fut.result(timeout=5.0)
+            except Exception as exc:
+                results[mid] = {"model": mid, "state": "unprobed", "error": str(exc)[:120]}
+    return results
+
+
+def _discover_google_ai_studio_models(
+    api_key: str,
+    *,
+    verify_live: bool = True,
+) -> Dict[str, Any]:
+    """Fetch and live-verify real models from Google AI Studio (`generativelanguage.googleapis.com`)."""
+    clean_key = (api_key or "").strip()
+    if not clean_key or len(clean_key) < 12:
+        return {
+            "status": "error",
+            "provider": "google_ai_studio",
+            "provider_label": provider_display_label("google_ai_studio"),
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": "Google AI Studio API key is missing or too short.",
+            "status_code": 401,
+        }
+
+    catalog_url = f"{GEMINI_API_BASE}?key={clean_key}"
+    try:
+        try:
+            ctx = httpx.Client(timeout=8.0)
+        except TypeError:
+            ctx = httpx.Client()
+        with ctx as client:
+            resp = client.get(catalog_url)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "provider": "google_ai_studio",
+            "provider_label": provider_display_label("google_ai_studio"),
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": f"Failed reaching Google AI Studio: {exc}",
+            "status_code": 504,
+        }
+
+    status_code = int(getattr(resp, "status_code", 200) or 200)
+    if not (200 <= status_code < 300):
+        err_msg = _safe_resp_text(resp)
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and "error" in err_json:
+                err_msg = err_json["error"].get("message") or str(err_json["error"])
+        except Exception:
+            pass
+        return {
+            "status": "error",
+            "provider": "google_ai_studio",
+            "provider_label": provider_display_label("google_ai_studio"),
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": f"Google AI Studio key verification failed (HTTP {status_code}): {err_msg}",
+            "status_code": status_code,
+        }
+
+    data = resp.json() if hasattr(resp, "json") else {}
+    raw_models = data.get("models", []) if isinstance(data, dict) else []
+    parsed: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        raw_name = str(item.get("name") or "").strip()
+        mid = raw_name[len("models/") :] if raw_name.startswith("models/") else raw_name
+        if not mid or mid in seen_ids:
+            continue
+        low = mid.lower()
+        if any(tok in low for tok in _EXCLUDED_NON_CHAT_MODEL_TOKENS):
+            continue
+        seen_ids.add(mid)
+        display_name = str(item.get("displayName") or mid).strip()
+        in_toks = int(item.get("inputTokenLimit") or 1048576)
+        desc = str(item.get("description") or f"Google AI Studio ({mid})").strip()
+        parsed.append({
+            "id": mid,
+            "name": display_name,
+            "context_length": in_toks,
+            "pricing": "free_tier",
+            "description": desc,
+            "provider": "google_ai_studio",
+            "verified": False,
+        })
+
+    parsed.sort(key=lambda m: _rank_google_model_key(m["id"]))
+
+    if not parsed:
+        return {
+            "status": "error",
+            "provider": "google_ai_studio",
+            "provider_label": provider_display_label("google_ai_studio"),
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": "No chat-capable Gemini models returned for this Google AI Studio key.",
+            "status_code": 404,
+        }
+
+    verified_count = 0
+    if verify_live:
+        probes = _probe_models_concurrently(GOOGLE_OPENAI_COMPAT_BASE, clean_key, parsed, max_probes=6)
+        auth_failures = [p for p in probes.values() if p.get("code") in (401, 403)]
+        if len(auth_failures) == len(probes) and probes:
+            first_err = auth_failures[0].get("error") or "API key invalid or forbidden"
+            code = auth_failures[0].get("code") or 403
+            return {
+                "status": "error",
+                "provider": "google_ai_studio",
+                "provider_label": provider_display_label("google_ai_studio"),
+                "verified": False,
+                "verified_count": 0,
+                "models": [],
+                "error": f"Google AI Studio key failed verification (HTTP {code}): {first_err}",
+                "status_code": code,
+            }
+        kept: List[Dict[str, Any]] = []
+        for entry in parsed:
+            pr = probes.get(entry["id"])
+            if pr is None:
+                kept.append(entry)
+                continue
+            if pr.get("state") == "verified":
+                entry["verified"] = True
+                entry["description"] = f"Verified Live (Google AI Studio) • {entry['description']}"
+                verified_count += 1
+                kept.append(entry)
+            elif pr.get("state") == "unprobed":
+                kept.append(entry)
+            else:
+                pcode = pr.get("code")
+                # Drop confirmed 400/404 unavailable models when live probing is active; keep 429 only if nothing verified
+                if pcode not in (400, 404, 429):
+                    kept.append(entry)
+        if not kept:
+            kept = [entry for entry in parsed if probes.get(entry["id"], {}).get("code") not in (400, 404)]
+        kept.sort(key=lambda m: (0 if m.get("verified") else 1, _rank_google_model_key(m["id"])))
+        parsed = kept
+
+    return {
+        "status": "success",
+        "provider": "google_ai_studio",
+        "provider_label": provider_display_label("google_ai_studio"),
+        "verified": verified_count > 0,
+        "verified_count": verified_count,
+        "models": parsed,
+        "error": None,
+        "status_code": 200,
+    }
+
+
+def _discover_openai_compat_provider_models(
+    provider: str,
+    base_url: str,
+    api_key: str,
+    *,
+    verify_live: bool = True,
+) -> Dict[str, Any]:
+    """Fetch and live-verify real models from Groq, xAI, OpenAI, or a custom OpenAI-compatible endpoint."""
+    label = provider_display_label(provider)
+    clean_key = (api_key or "").strip()
+    clean_base = base_url.rstrip("/")
+    headers = {"Accept": "application/json"}
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    try:
+        try:
+            ctx = httpx.Client(timeout=8.0)
+        except TypeError:
+            ctx = httpx.Client()
+        with ctx as client:
+            resp = client.get(f"{clean_base}/models", headers=headers)
+    except Exception as exc:
+        return {
+            "status": "error",
+            "provider": provider,
+            "provider_label": label,
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": f"Failed reaching {label} /models: {exc}",
+            "status_code": 504,
+        }
+
+    status_code = int(getattr(resp, "status_code", 200) or 200)
+    if not (200 <= status_code < 300):
+        err_msg = _safe_resp_text(resp)
+        try:
+            ej = resp.json()
+            if isinstance(ej, dict) and "error" in ej:
+                _, extracted = _extract_error_code_and_message(ej)
+                if extracted:
+                    err_msg = extracted
+        except Exception:
+            pass
+        return {
+            "status": "error",
+            "provider": provider,
+            "provider_label": label,
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": f"{label} rejected key (HTTP {status_code}): {err_msg}",
+            "status_code": status_code,
+        }
+
+    data = resp.json() if hasattr(resp, "json") else {}
+    raw_items = data.get("data", []) if isinstance(data, dict) else []
+    parsed: List[Dict[str, Any]] = []
+    seen = set()
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        low = mid.lower()
+        if any(tok in low for tok in _EXCLUDED_NON_CHAT_MODEL_TOKENS):
+            continue
+        seen.add(mid)
+        ctx_len = int(item.get("context_window") or item.get("context_length") or 32768)
+        parsed.append({
+            "id": mid,
+            "name": str(item.get("name") or mid).strip(),
+            "context_length": ctx_len,
+            "pricing": "free_tier" if provider == "groq" else "provider",
+            "description": f"{label} live model",
+            "provider": provider,
+            "verified": False,
+        })
+
+    if provider == "groq":
+        parsed.sort(key=lambda m: _rank_groq_model_key(m["id"]))
+
+    if not parsed:
+        return {
+            "status": "error",
+            "provider": provider,
+            "provider_label": label,
+            "verified": False,
+            "verified_count": 0,
+            "models": [],
+            "error": f"No chat models found on {label}.",
+            "status_code": 404,
+        }
+
+    verified_count = 0
+    if verify_live and clean_key:
+        probes = _probe_models_concurrently(clean_base, clean_key, parsed, max_probes=6)
+        kept: List[Dict[str, Any]] = []
+        for entry in parsed:
+            pr = probes.get(entry["id"])
+            if pr is None:
+                kept.append(entry)
+            elif pr.get("state") == "verified":
+                entry["verified"] = True
+                entry["description"] = f"Verified Live ({label})"
+                verified_count += 1
+                kept.append(entry)
+            elif pr.get("state") == "unprobed" or pr.get("code") not in (400, 404):
+                kept.append(entry)
+        if kept:
+            kept.sort(key=lambda m: (0 if m.get("verified") else 1))
+            parsed = kept
+
+    return {
+        "status": "success",
+        "provider": provider,
+        "provider_label": label,
+        "verified": verified_count > 0,
+        "verified_count": verified_count,
+        "models": parsed,
+        "error": None,
+        "status_code": 200,
+    }
+
+
+def discover_provider_models(
+    api_key: Optional[str] = None,
+    *,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    force_refresh: bool = False,
+    verify_live: bool = True,
+) -> Dict[str, Any]:
+    """Discover & optionally verify live models specifically for the user's detected AI provider."""
+    clean_key = (api_key or "").strip()
+    detected = detect_provider(api_key=clean_key, explicit_provider=provider, custom_base_url=base_url)
+
+    if detected == "google_ai_studio":
+        eff_key = clean_key or (os.environ.get("GEMINI_API_KEY") or "").strip()
+        return _discover_google_ai_studio_models(eff_key, verify_live=verify_live)
+
+    if detected == "groq":
+        eff_key = clean_key or (os.environ.get("OPENAI_API_KEY") or "").strip()
+        return _discover_openai_compat_provider_models("groq", GROQ_API_BASE, eff_key, verify_live=verify_live)
+
+    if detected == "xai":
+        eff_key = clean_key or (os.environ.get("OPENAI_API_KEY") or "").strip()
+        return _discover_openai_compat_provider_models("xai", XAI_API_BASE, eff_key, verify_live=verify_live)
+
+    if detected in ("openai", "custom"):
+        eff_key = clean_key or (os.environ.get("OPENAI_API_KEY") or "").strip()
+        eff_base = (base_url or os.environ.get("OPENAI_BASE_URL") or OPENAI_API_BASE).strip().rstrip("/")
+        return _discover_openai_compat_provider_models(detected, eff_base, eff_key, verify_live=verify_live)
+
+    # OpenRouter free catalog
+    models = fetch_detailed_free_models(api_key=clean_key, force_refresh=force_refresh)
+    verified_count = 0
+    or_models: List[Dict[str, Any]] = []
+    for item in models:
+        mid = str(item.get("id") or "")
+        if not mid or is_model_dead(mid):
+            continue
+        copy_item = dict(item)
+        copy_item["provider"] = "openrouter"
+        copy_item.setdefault("verified", False)
+        or_models.append(copy_item)
+
+    if verify_live and clean_key.startswith("sk-or-") and "test" not in clean_key.lower() and or_models:
+        probe_candidates = [m for m in or_models if m["id"] != "openrouter/free"][:5]
+        probes = _probe_models_concurrently(
+            OPENROUTER_API_BASE,
+            clean_key,
+            probe_candidates,
+            max_probes=5,
+            extra_headers={
+                "HTTP-Referer": "https://github.com/sajjadyarmahdi14-dev/open-jarvis",
+                "X-Title": "Open Jarvis",
+            },
+        )
+        filtered: List[Dict[str, Any]] = []
+        for entry in or_models:
+            pr = probes.get(entry["id"])
+            if pr is None:
+                filtered.append(entry)
+            elif pr.get("state") == "verified":
+                entry["verified"] = True
+                verified_count += 1
+                filtered.append(entry)
+            elif pr.get("code") == 404:
+                mark_model_dead(entry["id"], pr.get("error") or "probe 404")
+            elif pr.get("code") == 429:
+                # Keep transiently rate-limited OpenRouter free models visible cleanly
+                entry["rate_limited"] = True
+                filtered.append(entry)
+            else:
+                filtered.append(entry)
+        if filtered:
+            filtered.sort(key=lambda m: (0 if m.get("verified") else (1 if m.get("id") != "openrouter/free" else 2)))
+            or_models = filtered
+
+    return {
+        "status": "success",
+        "provider": "openrouter",
+        "provider_label": provider_display_label("openrouter"),
+        "verified": verified_count > 0,
+        "verified_count": verified_count,
+        "models": or_models,
+        "error": None,
+        "status_code": 200,
+    }
+
+
 def _normalize_openrouter_slug(model: Optional[str]) -> str:
     """Normalize user model strings without breaking 'openrouter/free' or full slugs."""
     m = (model or "").strip()
@@ -1233,11 +1871,16 @@ def generate_openai_compat_rest(
     voice_fast = bool(kwargs.pop("voice_fast", False))
     respect_selected_first = bool(kwargs.pop("respect_selected_first", True))
     user_prompt = kwargs.pop("user_prompt", None)
+    raise_on_error = bool(kwargs.pop("raise_on_error", False))
     per_model_timeout = float(kwargs.pop("per_model_timeout", 8.0))
     overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
+
+    prov, eff_base_url, eff_model = resolve_provider_chat_target(api_key, base_url, model)
+    is_openrouter = (prov == "openrouter") and ("openrouter" in eff_base_url.lower())
+
     raw_tools = kwargs.pop("tools", None)
     payload: Dict[str, Any] = {
-        "model": model,
+        "model": eff_model,
         "messages": messages_to_dicts(messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -1255,14 +1898,14 @@ def generate_openai_compat_rest(
         if "tool_choice" not in payload:
             payload["tool_choice"] = "auto"
 
-    url = f"{base_url.rstrip('/')}/chat/completions"
+    url = f"{eff_base_url.rstrip('/')}/chat/completions"
     t0 = time.monotonic()
     overall_deadline = t0 + overall_deadline_s
 
     models_to_try = _select_candidate_models(
-        base_url,
+        eff_base_url,
         api_key,
-        model,
+        eff_model,
         voice_fast=voice_fast,
         is_async=False,
         respect_selected_first=respect_selected_first,
@@ -1272,8 +1915,8 @@ def generate_openai_compat_rest(
     data = None
     selected_model = initial_model
     saw_quota = False
+    last_http_exc: Optional[httpx.HTTPStatusError] = None
     is_real_httpx = isinstance(client, httpx.Client)
-    is_openrouter = "openrouter" in (base_url or "").lower()
 
     for idx, candidate in enumerate(models_to_try):
         remaining_budget = overall_deadline - time.monotonic()
@@ -1308,6 +1951,7 @@ def generate_openai_compat_rest(
             if _is_dead_model_error(status_code, resp_text):
                 _log_upstream_failure("generate-dead-404", candidate, status_code, resp_text)
                 mark_model_dead(candidate, resp_text)
+                last_http_exc = httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("POST", url), response=resp)
                 if has_next:
                     continue
                 break
@@ -1316,6 +1960,7 @@ def generate_openai_compat_rest(
             if status_code == 429:
                 _log_upstream_failure("generate-rate-limit-429", candidate, status_code, resp_text)
                 cooldown_rate_limited_model(candidate)
+                last_http_exc = httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("POST", url), response=resp)
                 if has_next:
                     continue
                 break
@@ -1323,6 +1968,7 @@ def generate_openai_compat_rest(
             # Auth / payment / server / timeout errors: rotate cleanly without redundant same-model retry
             if status_code in (401, 402, 403, 408, 500, 502, 503, 504):
                 _log_upstream_failure("generate", candidate, status_code, resp_text)
+                last_http_exc = httpx.HTTPStatusError(f"HTTP {status_code}", request=httpx.Request("POST", url), response=resp)
                 if has_next:
                     continue
                 break
@@ -1438,6 +2084,8 @@ def generate_openai_compat_rest(
     is_fa = detect_user_prompt_is_persian(messages, user_prompt=user_prompt)
 
     if data is None:
+        if raise_on_error and last_http_exc is not None:
+            raise last_http_exc
         if saw_quota:
             quota_reply = QUOTA_EXHAUSTED_REPLY_FA if is_fa else QUOTA_EXHAUSTED_REPLY_EN
             return {
@@ -1533,9 +2181,13 @@ async def stream_full_openai_compat_rest(
     user_prompt = kwargs.pop("user_prompt", None)
     first_token_timeout_s = max(1.0, float(kwargs.pop("first_token_timeout_s", 8.0)))
     overall_deadline_s = max(2.0, float(kwargs.pop("overall_deadline_s", 18.0)))
+
+    prov, eff_base_url, eff_model = resolve_provider_chat_target(api_key, base_url, model)
+    is_openrouter = (prov == "openrouter") and ("openrouter" in eff_base_url.lower())
+
     raw_tools = kwargs.pop("tools", None)
     payload: Dict[str, Any] = {
-        "model": model,
+        "model": eff_model,
         "messages": messages_to_dicts(messages),
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -1553,10 +2205,9 @@ async def stream_full_openai_compat_rest(
         if "tool_choice" not in payload:
             payload["tool_choice"] = "auto"
 
-    url = f"{base_url.rstrip('/')}/chat/completions"
+    url = f"{eff_base_url.rstrip('/')}/chat/completions"
     accumulated_tool_calls: Dict[int, Dict[str, Any]] = {}
 
-    is_openrouter = "openrouter" in (base_url or "").lower()
     if is_openrouter:
         try:
             await afetch_live_free_models(api_key=api_key)
@@ -1564,9 +2215,9 @@ async def stream_full_openai_compat_rest(
             pass
 
     models_to_try = _select_candidate_models(
-        base_url,
+        eff_base_url,
         api_key,
-        model,
+        eff_model,
         voice_fast=voice_fast,
         is_async=True,
         respect_selected_first=respect_selected_first,
@@ -2186,7 +2837,9 @@ __all__ = [
     "convert_tools_to_gemini",
     "cooldown_rate_limited_model",
     "dead_models_cache",
+    "detect_provider",
     "detect_user_prompt_is_persian",
+    "discover_provider_models",
     "fetch_detailed_free_models",
     "fetch_live_free_models",
     "generate_gemini_rest",
@@ -2198,9 +2851,12 @@ __all__ = [
     "is_model_dead",
     "is_quota_status_or_text",
     "mark_model_dead",
+    "normalize_model_for_provider",
     "normalize_openai_tools",
+    "provider_display_label",
     "rate_limit_cooldown_cache",
     "resolve_openrouter_model_name",
+    "resolve_provider_chat_target",
     "safe_extract_message_content",
     "safe_extract_tool_calls",
     "safe_get_dict",

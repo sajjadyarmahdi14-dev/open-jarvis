@@ -285,8 +285,7 @@ class FakeCallActivity : ComponentActivity() {
 
         CoroutineScope(Dispatchers.IO).launch {
             val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val serverUrl = (prefs.getString("server_url", "http://104.252.175.159:8765")
-                ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+            val serverUrl = ServerConfig.getServerUrl(applicationContext)
             val apiKey = prefs.getString("api_key", "") ?: ""
             val voice = if (isFa) "fa-IR-FaridNeural" else "en-GB-RyanNeural"
             val dir = File(cacheDir, "fakecall_cache").apply { mkdirs() }

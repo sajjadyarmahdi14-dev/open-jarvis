@@ -794,8 +794,8 @@
       <div class="modal-body">
         <div class="form-group">
           <label>Backend Server URL <span class="badge" style="background:rgba(6,182,212,0.15); color:var(--cyan)">VPS / Termux</span></label>
-          <input type="text" id="input-server-url" placeholder="http://104.252.175.159:8765 or http://127.0.0.1:8765" autocomplete="off">
-          <small>Default is <code>http://104.252.175.159:8765</code> (24/7 VPS). Can be changed to <code>http://127.0.0.1:8765</code> for local Termux.</small>
+          <input type="text" id="input-server-url" placeholder="http://31.57.63.41:8765 or http://127.0.0.1:8765" autocomplete="off">
+          <small>Default is <code>http://31.57.63.41:8765</code> (24/7 VPS). Can be changed to <code>http://127.0.0.1:8765</code> for local Termux.</small>
         </div>
 
         <div class="form-group">
@@ -1523,8 +1523,8 @@
           } else {
             sUrl = localStorage.getItem('server_url') || '';
           }
-          if (!sUrl || sUrl === 'http://127.0.0.1:8765' || sUrl === 'http://localhost:8765') {
-            sUrl = 'http://104.252.175.159:8765';
+          if (!sUrl || sUrl === 'http://127.0.0.1:8765' || sUrl === 'http://localhost:8765' || sUrl === 'http://104.252.175.159:8765') {
+            sUrl = 'http://31.57.63.41:8765';
             localStorage.setItem('server_url', sUrl);
           }
           serverInput.value = sUrl;

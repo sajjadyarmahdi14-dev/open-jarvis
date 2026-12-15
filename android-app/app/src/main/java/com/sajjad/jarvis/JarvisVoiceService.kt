@@ -140,8 +140,15 @@ object JarvisHttpClient {
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+    }
+
+    fun evictStaleConnections() {
+        try { pool.evictAll() } catch (_: Exception) {}
+        try { sttPool.evictAll() } catch (_: Exception) {}
+        try { ttsPool.evictAll() } catch (_: Exception) {}
     }
 }
 
@@ -186,6 +193,24 @@ class JarvisVoiceService : Service() {
         const val EXTRA_OVERLAY_PINNED = "extra_overlay_pinned"
         const val ACTION_BARGE_IN_SETTING_CHANGED = "com.sajjad.jarvis.BARGE_IN_SETTING_CHANGED"
         const val EXTRA_ALLOW_BARGE_IN = "extra_allow_barge_in"
+        const val ACTION_SERVER_URL_CHANGED = "com.sajjad.jarvis.SERVER_URL_CHANGED"
+        const val EXTRA_SERVER_URL = "extra_server_url"
+
+        fun notifyServerUrlChanged(context: Context, newUrl: String) {
+            val clean = ServerConfig.setServerUrl(context, newUrl)
+            JarvisHttpClient.evictStaleConnections()
+            instance?.proVoiceEngine?.setServerUrl(clean)
+            if (!isServiceRunning) return
+            try {
+                val intent = Intent(context, JarvisVoiceService::class.java).apply {
+                    action = ACTION_SERVER_URL_CHANGED
+                    putExtra(EXTRA_SERVER_URL, clean)
+                }
+                context.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "notifyServerUrlChanged error: ${e.message}")
+            }
+        }
 
         fun notifyBargeInSettingChanged(context: Context, allowBargeIn: Boolean) {
             if (!isServiceRunning) return
@@ -411,6 +436,9 @@ class JarvisVoiceService : Service() {
     @Volatile private var isProcessing = false
     @Volatile var isTtsSpeaking = false
     @Volatile private var activeMediaPlayer: MediaPlayer? = null
+    @Volatile private var activePlaybackCompletion: CompletableDeferred<Boolean>? = null
+    @Volatile private var ttsWatchdogJob: Job? = null
+    @Volatile private var lastTtsErrorDiagnostic: String = ""
     private val audioPlayMutex = Mutex()
 
     private var proVoiceEngine: ProVoiceEngine? = null
@@ -545,7 +573,7 @@ class JarvisVoiceService : Service() {
         createNotificationChannel()
         initSpeechQueue()
         preCacheCommonAudio()
-        JarvisOverlayManager.init(applicationContext)
+        JarvisOverlayManager.init(applicationContext).syncPreferencesFromStorage()
 
         // Ensure PARTIAL_WAKE_LOCK & WifiLock are active for screen-off listening
         acquireLocks(this)
@@ -669,6 +697,16 @@ class JarvisVoiceService : Service() {
                 proVoiceEngine?.setAllowVoiceBargeIn(allow)
                 return START_STICKY
             }
+            ACTION_SERVER_URL_CHANGED -> {
+                val newUrl = intent.getStringExtra(EXTRA_SERVER_URL) ?: ""
+                val clean = if (newUrl.isNotBlank()) ServerConfig.setServerUrl(applicationContext, newUrl) else getServerUrl()
+                JarvisHttpClient.evictStaleConnections()
+                proVoiceEngine?.setServerUrl(clean)
+                Log.i(TAG, "Live server URL synced across service & ProVoiceEngine: $clean")
+                AppLauncher.syncAppsToServer(applicationContext, clean)
+                preCacheCommonAudio()
+                return START_STICKY
+            }
             JarvisLocalAudioPlayer.ACTION_LOCAL_MEDIA_CONTROL -> {
                 val cmd = intent.getStringExtra(JarvisLocalAudioPlayer.EXTRA_MEDIA_CMD) ?: ""
                 when (cmd) {
@@ -690,6 +728,7 @@ class JarvisVoiceService : Service() {
                     }
                 } catch (_: Exception) {}
 
+                JarvisOverlayManager.init(applicationContext).syncPreferencesFromStorage()
                 startAsForeground()
                 startProVoiceEngine()
                 return START_STICKY
@@ -769,14 +808,7 @@ class JarvisVoiceService : Service() {
     // -----------------------------------------------------------------------
 
     fun getServerUrl(): String {
-        val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val raw = prefs.getString("server_url", "http://104.252.175.159:8765")?.trim() ?: "http://104.252.175.159:8765"
-        // Auto-migrate legacy localhost default to 24/7 remote VPS
-        if (raw.isBlank() || raw == "http://127.0.0.1:8765" || raw == "http://localhost:8765") {
-            prefs.edit().putString("server_url", "http://104.252.175.159:8765").apply()
-            return "http://104.252.175.159:8765"
-        }
-        return raw.removeSuffix("/")
+        return ServerConfig.getServerUrl(applicationContext)
     }
 
     fun getActiveModel(): String {
@@ -990,6 +1022,11 @@ class JarvisVoiceService : Service() {
                         acquireLocks(applicationContext)
                     }
 
+                    override fun onSttDiagnostic(diagnostic: String) {
+                        serviceListener?.onCommandTrace(diagnostic)
+                        broadcastUiUpdate(commandTrace = diagnostic)
+                    }
+
                     override fun onWakeBargeInDetected(
                         commandText: String,
                         wavBytes: ByteArray,
@@ -1147,7 +1184,9 @@ class JarvisVoiceService : Service() {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 Log.i(TAG, "User turn cancelled cleanly for '$transcript'")
             } catch (e: Exception) {
+                val dt = SystemClock.elapsedRealtime() - turnStartMs
                 Log.e(TAG, "dispatchVadUtteranceDirect error: ${e.message}", e)
+                emitCommandTrace(transcript, "ERR:${e.message?.take(24) ?: "Server"}", dt)
                 val errMsg = if (isFa) "خطا در برقراری ارتباط با سرور قربان." else "Sorry sir, I could not reach the server."
                 speakBritish(errMsg)
             } finally {
@@ -1506,6 +1545,9 @@ class JarvisVoiceService : Service() {
         pendingSpeechCount.set(0)
         currentlySpokenText = ""
         proVoiceEngine?.setSpeakingContext("")
+        stopTtsWatchdog()
+        try { activePlaybackCompletion?.complete(false) } catch (_: Exception) {}
+        activePlaybackCompletion = null
 
         // Immediately stop and reset active MediaPlayer
         try {
@@ -2519,6 +2561,63 @@ class JarvisVoiceService : Service() {
     // Unified Parallel TTS Prefetch & Zero-Gap Audio Playback Engine (v2.6.5)
     // -----------------------------------------------------------------------
 
+    private fun startTtsWatchdog(generationId: Long, expectedMaxMs: Long = 20_000L) {
+        ttsWatchdogJob?.cancel()
+        ttsWatchdogJob = scope.launch {
+            val start = SystemClock.elapsedRealtime()
+            var noPlayerTicks = 0
+            while (isActive && isTtsSpeaking && generationId == speechGenerationId.get()) {
+                delay(500)
+                if (!isTtsSpeaking || generationId != speechGenerationId.get()) break
+                val mpPlaying = try { activeMediaPlayer?.isPlaying == true } catch (_: Exception) { false }
+                val pending = speechPipeline?.pendingCount() ?: 0
+                if (!mpPlaying && pending <= 0) {
+                    noPlayerTicks++
+                    if (noPlayerTicks >= 2) {
+                        Log.w(TAG, "TTS safety watchdog forced exit from stale SPEAKING state (>1s idle)")
+                        forceExitSpeakingState()
+                        break
+                    }
+                } else {
+                    noPlayerTicks = 0
+                }
+                if (SystemClock.elapsedRealtime() - start > expectedMaxMs + 1500L) {
+                    Log.w(TAG, "TTS safety watchdog forced exit after max playback duration exceeded")
+                    try { activePlaybackCompletion?.complete(false) } catch (_: Exception) {}
+                    forceExitSpeakingState()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun stopTtsWatchdog() {
+        try { ttsWatchdogJob?.cancel() } catch (_: Exception) {}
+        ttsWatchdogJob = null
+    }
+
+    private fun forceExitSpeakingState() {
+        currentlySpokenText = ""
+        proVoiceEngine?.setSpeakingContext("")
+        pendingSpeechCount.set(0)
+        isTtsSpeaking = false
+        isProcessing = false
+        acousticState = AcousticState.IDLE
+        proVoiceEngine?.notifySpeaking(false)
+        JarvisLocalAudioPlayer.setDucked(false)
+        duckExternalAndLocalAudio(false)
+        serviceListener?.onTtsFinished()
+        val st = when (proVoiceEngine?.currentState) {
+            ProVoiceEngine.EngineState.ACTIVE_CONVERSATION,
+            ProVoiceEngine.EngineState.LISTENING_UTTERANCE -> "listening_cmd"
+            ProVoiceEngine.EngineState.MUTED -> "paused"
+            else -> "listening_wake"
+        }
+        serviceListener?.onWakeStateChanged(st)
+        broadcastUiUpdate(wakeStatus = st)
+        updateNotification()
+    }
+
     private fun initSpeechQueue() {
         speechPipeline?.stop()
         speechPipeline = SpeechPrefetchPipeline(
@@ -2541,6 +2640,7 @@ class JarvisVoiceService : Service() {
                             serviceListener?.onTtsStarted()
                             broadcastUiUpdate(wakeStatus = "speaking")
                             updateNotification("Speaking...")
+                            startTtsWatchdog(genId)
                         }
                     }
                 }
@@ -2548,27 +2648,27 @@ class JarvisVoiceService : Service() {
             player = { _, audioBytes, generationId, _ ->
                 playMp3Bytes(audioBytes, generationId)
             },
-            onAllDrained = { aborted ->
-                currentlySpokenText = ""
-                proVoiceEngine?.setSpeakingContext("")
-                pendingSpeechCount.set(0)
-                if (!aborted) {
-                    withContext(Dispatchers.Main) {
-                        if (!isProcessingUserTurn.get()) {
-                            isTtsSpeaking = false
-                            isProcessing = false
-                            acousticState = AcousticState.IDLE
-                            proVoiceEngine?.notifySpeaking(false)
-                            JarvisLocalAudioPlayer.setDucked(false)
-                            duckExternalAndLocalAudio(false)
-                            serviceListener?.onTtsFinished()
-                        }
+            onAllDrained = { _ ->
+                withContext(Dispatchers.Main) {
+                    stopTtsWatchdog()
+                    if ((speechPipeline?.pendingCount() ?: 0) <= 0) {
+                        forceExitSpeakingState()
                     }
                 }
             },
             maxConcurrentPrefetch = 2,
             bufferCapacity = 4,
-            finalCooldownMs = ProVoiceEngine.POST_SPEECH_COOLDOWN_MS
+            finalCooldownMs = ProVoiceEngine.POST_SPEECH_COOLDOWN_MS,
+            fetchTimeoutMs = 8_500L,
+            onChunkSkipped = { _, _ ->
+                val reason = lastTtsErrorDiagnostic.ifBlank { "Timeout / unreachable" }
+                val traceMsg = "TTS failed: $reason"
+                Log.w(TAG, traceMsg)
+                withContext(Dispatchers.Main) {
+                    serviceListener?.onCommandTrace(traceMsg)
+                    broadcastUiUpdate(commandTrace = traceMsg)
+                }
+            }
         ).apply { start() }
     }
 
@@ -2699,67 +2799,69 @@ class JarvisVoiceService : Service() {
             } catch (_: Exception) {}
         }
 
-        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient
+        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient (strict 8s callTimeout)
+        lastTtsErrorDiagnostic = ""
         val rate = if (voice == "fa-IR-FaridNeural" || voice == "de-DE-ConradNeural") "+0%" else "+5%"
         val pitch = "-2Hz"
         val server = getServerUrl().removeSuffix("/")
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         val apiKey = prefs.getString("api_key", "") ?: ""
 
-        for (attempt in 1..2) {
-            if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext null
-            var activeCall: Call? = null
-            try {
-                val reqObj = JSONObject().apply {
-                    put("text", clean)
-                    put("voice", voice)
-                    put("rate", rate)
-                    put("pitch", pitch)
-                    if (!languageHint.isNullOrBlank()) {
-                        put("language", languageHint)
-                    }
+        var activeCall: Call? = null
+        try {
+            val reqObj = JSONObject().apply {
+                put("text", clean)
+                put("voice", voice)
+                put("rate", rate)
+                put("pitch", pitch)
+                if (!languageHint.isNullOrBlank()) {
+                    put("language", languageHint)
                 }
-                val reqBuilder = Request.Builder()
-                    .url("$server/api/tts")
-                    .post(reqObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .addHeader("Accept", "audio/mpeg")
-                if (apiKey.isNotBlank()) {
-                    reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-                }
-
-                val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
-                activeCall = call
-                activeTtsPrefetchCalls.add(call)
-
-                call.execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val bytes = resp.body?.bytes()
-                        if (bytes != null && bytes.size > 200) {
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    cachedFile.writeBytes(bytes)
-                                    pruneTtsCache(ttsDir, maxFiles = 100)
-                                } catch (_: Exception) {}
-                            }
-                            return@withContext bytes
-                        }
-                    } else {
-                        Log.w(TAG, "POST /api/tts prefetch attempt $attempt returned HTTP ${resp.code}")
-                    }
-                    Unit
-                }
-            } catch (e: Exception) {
-                if (activeCall?.isCanceled() == true) {
-                    return@withContext null
-                }
-                Log.w(TAG, "POST /api/tts prefetch attempt $attempt error: ${e.message}")
-            } finally {
-                activeCall?.let { activeTtsPrefetchCalls.remove(it) }
             }
-            if (attempt == 1 && generationId == speechGenerationId.get()) delay(150)
+            val reqBuilder = Request.Builder()
+                .url("$server/api/tts")
+                .post(reqObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .addHeader("Accept", "audio/mpeg")
+            if (apiKey.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+            }
+
+            val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
+            activeCall = call
+            activeTtsPrefetchCalls.add(call)
+
+            call.execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bytes = resp.body?.bytes()
+                    if (bytes != null && bytes.size > 200) {
+                        lastTtsErrorDiagnostic = ""
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                cachedFile.writeBytes(bytes)
+                                pruneTtsCache(ttsDir, maxFiles = 100)
+                            } catch (_: Exception) {}
+                        }
+                        return@withContext bytes
+                    } else {
+                        lastTtsErrorDiagnostic = "Empty audio payload"
+                    }
+                } else {
+                    lastTtsErrorDiagnostic = "HTTP ${resp.code}"
+                    Log.w(TAG, "POST $server/api/tts returned HTTP ${resp.code}")
+                }
+                Unit
+            }
+        } catch (e: Exception) {
+            if (activeCall?.isCanceled() == true) {
+                return@withContext null
+            }
+            lastTtsErrorDiagnostic = e.message?.take(36) ?: e.javaClass.simpleName
+            Log.w(TAG, "POST $server/api/tts error: ${e.message}")
+        } finally {
+            activeCall?.let { activeTtsPrefetchCalls.remove(it) }
         }
 
-        Log.e(TAG, "Failed to fetch Edge-TTS audio for '$clean' (NO Google TTS allowed)")
+        Log.e(TAG, "Failed to fetch Edge-TTS audio for '$clean' ($lastTtsErrorDiagnostic)")
         null
     }
 
@@ -2800,6 +2902,7 @@ class JarvisVoiceService : Service() {
         if (bytes.size <= 200) return@withContext false
 
         val completed = CompletableDeferred<Boolean>()
+        activePlaybackCompletion = completed
         try {
             try {
                 activeMediaPlayer?.let {
@@ -2823,7 +2926,8 @@ class JarvisVoiceService : Service() {
                 setOnCompletionListener {
                     completed.complete(true)
                 }
-                setOnErrorListener { _, _, _ ->
+                setOnErrorListener { _, what, extra ->
+                    lastTtsErrorDiagnostic = "MediaPlayer err ($what/$extra)"
                     completed.complete(false)
                     true
                 }
@@ -2831,18 +2935,27 @@ class JarvisVoiceService : Service() {
                 start()
             }
             activeMediaPlayer = mp
-            val waitTimeoutMs = maxOf(8_000L, (mp.duration + 2000L).coerceAtLeast(8000L))
+            val durMs = if (mp.duration > 0) mp.duration.toLong() else 9_000L
+            val waitTimeoutMs = (durMs + 1_000L).coerceIn(3_000L, 25_000L)
+            startTtsWatchdog(generationId, waitTimeoutMs)
             withTimeoutOrNull(waitTimeoutMs) {
                 completed.await()
             } ?: false
         } catch (e: Exception) {
+            lastTtsErrorDiagnostic = e.message?.take(36) ?: "MediaPlayer exception"
             Log.w(TAG, "playMp3Bytes error: ${e.message}")
             false
         } finally {
+            if (activePlaybackCompletion === completed) {
+                activePlaybackCompletion = null
+            }
             try {
-                activeMediaPlayer?.release()
-                activeMediaPlayer = null
+                activeMediaPlayer?.apply {
+                    if (isPlaying) stop()
+                    release()
+                }
             } catch (_: Exception) {}
+            activeMediaPlayer = null
         }
     }
 

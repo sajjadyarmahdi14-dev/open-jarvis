@@ -194,8 +194,7 @@ object ProactiveWatchdog {
 
     private fun pollVpsOnce(context: Context) {
         val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val server = (prefs.getString("server_url", "http://104.252.175.159:8765")
-            ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+        val server = ServerConfig.getServerUrl(context)
         val nowMs = System.currentTimeMillis()
         val isFa = Locale.getDefault().language == "fa"
 
@@ -299,9 +298,7 @@ object ProactiveWatchdog {
         if (notifyTelegram) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-                    val server = (prefs.getString("server_url", "http://104.252.175.159:8765")
-                        ?: "http://104.252.175.159:8765").trim().removeSuffix("/")
+                    val server = ServerConfig.getServerUrl(context)
                     val u = URL("$server/api/security/alert")
                     val conn = (u.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"

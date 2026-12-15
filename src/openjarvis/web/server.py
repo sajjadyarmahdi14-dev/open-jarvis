@@ -311,6 +311,8 @@ def _sync_request_ai_overrides(
         if auth.startswith("Bearer "):
             bearer_key = auth[7:].strip()
 
+    from openjarvis.engine.cloud_rest import detect_provider, normalize_model_for_provider, resolve_provider_chat_target
+
     chosen_model = (req_model or header_model or "").strip()
 
     raw_candidates = [req_api_key, header_key, bearer_key]
@@ -321,20 +323,56 @@ def _sync_request_ai_overrides(
             break
 
     save_kwargs: Dict[str, Any] = {}
+    detected_prov = ""
     if chosen_key:
-        if chosen_key.startswith("AIza"):
-            if chosen_key != os.environ.get("GEMINI_API_KEY", "").strip():
+        detected_prov = detect_provider(
+            api_key=chosen_key,
+            custom_base_url=os.environ.get("OPENAI_BASE_URL") or None,
+        )
+        _, target_base, clean_m = resolve_provider_chat_target(
+            chosen_key,
+            os.environ.get("OPENAI_BASE_URL") or None,
+            chosen_model or os.environ.get("DEFAULT_MODEL") or "",
+            explicit_provider=detected_prov,
+        )
+        if detected_prov == "google_ai_studio":
+            if chosen_key != os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("ACTIVE_PROVIDER") != "google_ai_studio":
                 save_kwargs["gemini_api_key"] = chosen_key
+                save_kwargs["openai_api_key"] = chosen_key
+                save_kwargs["openai_base_url"] = target_base
+                save_kwargs["active_provider"] = "google_ai_studio"
+            if clean_m and (not chosen_model or chosen_model != clean_m):
+                chosen_model = clean_m
+        elif detected_prov in ("groq", "xai", "openai", "custom"):
+            if (
+                chosen_key != os.environ.get("OPENAI_API_KEY", "").strip()
+                or os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/") != target_base
+                or os.environ.get("ACTIVE_PROVIDER") != detected_prov
+            ):
+                save_kwargs["openai_api_key"] = chosen_key
+                save_kwargs["openai_base_url"] = target_base
+                save_kwargs["active_provider"] = detected_prov
+            if clean_m and (not chosen_model or chosen_model != clean_m):
+                chosen_model = clean_m
         else:
-            if chosen_key != os.environ.get("OPENROUTER_API_KEY", "").strip():
+            cur_prov = (os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
+            if chosen_key != os.environ.get("OPENROUTER_API_KEY", "").strip() or cur_prov not in ("", "openrouter"):
                 save_kwargs["openrouter_api_key"] = chosen_key
+                save_kwargs["openai_api_key"] = chosen_key
+                save_kwargs["openai_base_url"] = target_base
+                save_kwargs["active_provider"] = "openrouter"
 
     if chosen_model:
+        eff_prov = detected_prov or os.environ.get("ACTIVE_PROVIDER", "").strip() or (
+            "google_ai_studio" if "gemini" in chosen_model.lower() else ""
+        )
+        if eff_prov:
+            chosen_model = normalize_model_for_provider(eff_prov, chosen_model) or chosen_model
         current_default = os.environ.get("DEFAULT_MODEL", "").strip()
         current_active = (get_config_status().get("active_model") or "").strip()
         if chosen_model != current_default or chosen_model != current_active:
             save_kwargs["active_model"] = chosen_model
-            if "gemini" in chosen_model.lower():
+            if eff_prov == "google_ai_studio" or "gemini" in chosen_model.lower():
                 save_kwargs["gemini_model"] = chosen_model
             else:
                 save_kwargs["openrouter_model"] = chosen_model
@@ -346,11 +384,12 @@ def _sync_request_ai_overrides(
     elif _cached_agent is not None and chosen_key:
         eng = getattr(_cached_agent, "engine", None) or getattr(_cached_agent, "_engine", None)
         if eng is not None and type(eng).__name__ == "CloudEngine":
-            cur_eng_key = (
-                getattr(eng, "_gemini_key", None)
-                if chosen_key.startswith("AIza")
-                else getattr(eng, "_openrouter_key", None)
-            )
+            if detected_prov == "google_ai_studio":
+                cur_eng_key = getattr(eng, "_gemini_key", None)
+            elif detected_prov in ("groq", "xai", "openai", "custom"):
+                cur_eng_key = getattr(eng, "_openai_key", None)
+            else:
+                cur_eng_key = getattr(eng, "_openrouter_key", None)
             if cur_eng_key != chosen_key:
                 _cached_agent = None
                 _cached_tools = None
@@ -1973,18 +2012,41 @@ async def update_config(req: ConfigUpdateRequest):
     """Save persistent configuration and hot-reload the inference engine."""
     global _cached_agent, _cached_tools
 
+    from openjarvis.engine.cloud_rest import (
+        clear_model_penalties,
+        detect_provider,
+        resolve_provider_chat_target,
+    )
+
     op_key = req.openrouter_api_key
     gem_key = req.gemini_api_key
-    if req.api_key:
-        clean_k = req.api_key.strip()
-        if clean_k.startswith("AIza"):
-            gem_key = clean_k
-        else:
-            op_key = clean_k
-
+    oa_key = None
+    oa_base = None
+    act_prov = None
     resolved_active = (req.active_model or req.model or "").strip() or None
     resolved_or_model = (req.openrouter_model or "").strip() or None
     resolved_gem_model = (req.gemini_model or "").strip() or None
+
+    if req.api_key:
+        clean_k = req.api_key.strip()
+        act_prov = detect_provider(clean_k)
+        _, oa_base, clean_m = resolve_provider_chat_target(
+            clean_k,
+            None,
+            resolved_active or resolved_gem_model or resolved_or_model or "",
+            explicit_provider=act_prov,
+        )
+        oa_key = clean_k
+        if act_prov == "google_ai_studio":
+            gem_key = clean_k
+            resolved_active = clean_m or resolved_active
+            if resolved_active:
+                resolved_gem_model = resolved_active
+        elif act_prov in ("groq", "xai", "openai", "custom"):
+            if clean_m:
+                resolved_active = clean_m
+        else:
+            op_key = clean_k
 
     if not resolved_active:
         if resolved_or_model:
@@ -2000,7 +2062,6 @@ async def update_config(req: ConfigUpdateRequest):
             resolved_or_model = resolved_active
 
     try:
-        from openjarvis.engine.cloud_rest import clear_model_penalties
         if resolved_active:
             clear_model_penalties(resolved_active)
         if resolved_or_model:
@@ -2014,6 +2075,9 @@ async def update_config(req: ConfigUpdateRequest):
         openrouter_model=resolved_or_model,
         gemini_model=resolved_gem_model,
         active_model=resolved_active,
+        openai_api_key=oa_key,
+        openai_base_url=oa_base,
+        active_provider=act_prov,
     )
 
     # Invalidate cached agent and tools so the next request uses the fresh engine
@@ -2035,49 +2099,153 @@ async def update_config(req: ConfigUpdateRequest):
         }
 
 
-@app.get("/api/models/free")
-async def get_free_models_endpoint(
+class ModelDiscoverRequest(BaseModel):
+    api_key: Optional[str] = None
+    provider: Optional[str] = None
+    base_url: Optional[str] = None
+    refresh: bool = True
+    verify: bool = True
+
+
+def _extract_discovery_credentials(
     request: Request,
+    *,
     api_key: Optional[str] = None,
-    refresh: bool = False,
-):
-    """Return live free models discovered from OpenRouter, active model, and blacklisted 404 models."""
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> tuple[str, str, str]:
     key = (api_key or "").strip()
+    if _is_masked_api_key(key):
+        key = ""
     if not key:
-        key = request.headers.get("x-openjarvis-api-key", "").strip()
+        hdr_key = request.headers.get("x-openjarvis-api-key", "").strip()
+        if hdr_key and not _is_masked_api_key(hdr_key):
+            key = hdr_key
     if not key:
         auth_header = request.headers.get("authorization", "")
         if auth_header.startswith("Bearer "):
-            key = auth_header[7:].strip()
+            bearer = auth_header[7:].strip()
+            if bearer and not _is_masked_api_key(bearer):
+                key = bearer
     if not key:
-        key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
+        act_prov = (os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
+        if act_prov in ("google_ai_studio", "gemini"):
+            key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        elif act_prov in ("groq", "xai", "openai", "custom"):
+            key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        else:
+            key = (
+                os.environ.get("OPENROUTER_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or os.environ.get("GEMINI_API_KEY")
+                or ""
+            ).strip()
+    prov_hint = (provider or request.headers.get("x-openjarvis-provider", "")).strip()
+    base_hint = (base_url or request.headers.get("x-openjarvis-base-url", "")).strip()
+    return key, prov_hint, base_hint
 
+
+async def _run_model_discovery(
+    *,
+    key: str,
+    provider: str,
+    base_url: str,
+    refresh: bool,
+    verify: bool,
+) -> Dict[str, Any]:
     from openjarvis.engine.cloud_rest import (
-        fetch_detailed_free_models,
+        discover_provider_models,
         get_blacklisted_dead_models,
         get_rate_limited_models,
     )
-    models = await asyncio.to_thread(fetch_detailed_free_models, api_key=key, force_refresh=refresh)
+
+    discovery = await asyncio.to_thread(
+        discover_provider_models,
+        api_key=key,
+        provider=provider or None,
+        base_url=base_url or None,
+        force_refresh=refresh,
+        verify_live=verify,
+    )
     cfg_status = get_config_status()
     blacklisted = get_blacklisted_dead_models()
     rate_limited = get_rate_limited_models()
+    models = discovery.get("models") or []
     return {
-        "status": "success",
+        "status": discovery.get("status", "success"),
+        "provider": discovery.get("provider", "openrouter"),
+        "provider_label": discovery.get("provider_label", "OpenRouter"),
+        "verified": bool(discovery.get("verified", False)),
+        "verified_count": int(discovery.get("verified_count", 0)),
         "count": len(models),
         "active_model": cfg_status.get("active_model") or DEFAULT_OPENROUTER_MODEL,
         "models": models,
+        "error": discovery.get("error"),
+        "status_code": discovery.get("status_code", 200),
         "blacklisted_models": blacklisted,
         "dead_models": blacklisted,
         "rate_limited_models": rate_limited,
     }
 
 
+@app.get("/api/models/free")
+async def get_free_models_endpoint(
+    request: Request,
+    api_key: Optional[str] = None,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+    refresh: bool = False,
+    verify: Optional[bool] = None,
+):
+    """Discover & verify live models for the user's detected provider (Google AI Studio, Groq, OpenRouter, etc.)."""
+    key, prov_hint, base_hint = _extract_discovery_credentials(
+        request,
+        api_key=api_key,
+        provider=provider,
+        base_url=base_url,
+    )
+    from openjarvis.engine.cloud_rest import detect_provider
+
+    detected = detect_provider(api_key=key, explicit_provider=prov_hint or None, custom_base_url=base_hint or None)
+    eff_verify = verify if verify is not None else (refresh or detected != "openrouter")
+    return await _run_model_discovery(
+        key=key,
+        provider=prov_hint,
+        base_url=base_hint,
+        refresh=refresh,
+        verify=eff_verify,
+    )
+
+
+@app.post("/api/models/discover")
+async def discover_models_endpoint(req: ModelDiscoverRequest, request: Request):
+    """Discover & live-verify provider models via POST so API keys are never exposed in URL query strings."""
+    key, prov_hint, base_hint = _extract_discovery_credentials(
+        request,
+        api_key=req.api_key,
+        provider=req.provider,
+        base_url=req.base_url,
+    )
+    return await _run_model_discovery(
+        key=key,
+        provider=prov_hint,
+        base_url=base_hint,
+        refresh=req.refresh,
+        verify=req.verify,
+    )
+
+
 @app.post("/api/test-connection")
 async def test_connection_endpoint(req: TestConnectionRequest, request: Request):
-    """Test AI model connection with provided API key and model parameters."""
+    """Test AI model connection with auto-detected provider routing and live diagnostics."""
     import time
     import httpx
     from openjarvis.core.types import Message, Role
+    from openjarvis.engine.cloud_rest import (
+        detect_provider,
+        provider_display_label,
+        resolve_provider_chat_target,
+    )
 
     key = (req.api_key or "").strip()
     if not key:
@@ -2089,9 +2257,27 @@ async def test_connection_endpoint(req: TestConnectionRequest, request: Request)
     if _is_masked_api_key(key):
         key = ""
 
-    model = (req.model or request.headers.get("x-openjarvis-model", "")).strip()
-    if not model:
-        model = os.environ.get("DEFAULT_MODEL") or DEFAULT_OPENROUTER_MODEL
+    raw_model = (req.model or request.headers.get("x-openjarvis-model", "")).strip()
+    prov_hint = request.headers.get("x-openjarvis-provider", "").strip()
+    custom_base = os.environ.get("OPENAI_BASE_URL") or None
+
+    provider, target_base, model = resolve_provider_chat_target(
+        key or None,
+        custom_base,
+        raw_model or os.environ.get("DEFAULT_MODEL") or DEFAULT_OPENROUTER_MODEL,
+        explicit_provider=prov_hint or None,
+    )
+    if not key:
+        if provider == "google_ai_studio" or "gemini" in model.lower():
+            key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("OPENAI_API_KEY", "")
+        else:
+            key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENROUTER_API_KEY") or ""
+        provider, target_base, model = resolve_provider_chat_target(
+            key or None,
+            custom_base,
+            raw_model or model,
+            explicit_provider=prov_hint or None,
+        )
 
     try:
         from openjarvis.engine.cloud_rest import clear_model_penalties
@@ -2099,70 +2285,86 @@ async def test_connection_endpoint(req: TestConnectionRequest, request: Request)
     except Exception:
         pass
 
-    # If save is requested and key or model is provided, persist it immediately to .env & config
+    # If save is requested and key or model is provided, persist cleanly with detected provider
     if req.save and (key or model):
-        op_key = None if (not key or key.startswith("AIza")) else key
-        gem_key = key if (key and key.startswith("AIza")) else None
-        save_persistent_config(
-            openrouter_api_key=op_key,
-            gemini_api_key=gem_key,
-            openrouter_model=None if "gemini" in model.lower() else model,
-            gemini_model=model if "gemini" in model.lower() else None,
-            active_model=model,
-        )
+        if provider == "google_ai_studio":
+            save_persistent_config(
+                gemini_api_key=key or None,
+                gemini_model=model,
+                active_model=model,
+                openai_api_key=key or None,
+                openai_base_url=target_base,
+                active_provider="google_ai_studio",
+            )
+        elif provider in ("groq", "xai", "openai", "custom"):
+            save_persistent_config(
+                openai_api_key=key or None,
+                openai_base_url=target_base,
+                openrouter_model=model,
+                active_model=model,
+                active_provider=provider,
+            )
+        else:
+            save_persistent_config(
+                openrouter_api_key=key or None,
+                openrouter_model=model,
+                active_model=model,
+                openai_api_key=key or None,
+                openai_base_url=target_base,
+                active_provider="openrouter",
+            )
         global _cached_agent, _cached_tools
         _cached_agent = None
         _cached_tools = None
 
-    if not key:
-        if "gemini" in model.lower():
-            key = os.environ.get("GEMINI_API_KEY", "")
-        else:
-            key = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-
     t0 = time.monotonic()
     try:
-        is_gemini = "gemini" in model.lower() or (key and key.startswith("AIza"))
-        test_messages = [Message(role=Role.USER, content="Ping. Respond with 'Pong' and nothing else.")]
+        if provider == "google_ai_studio" and (not key or key == "your_gemini_api_key_here"):
+            return {
+                "status": "error",
+                "provider": provider,
+                "provider_label": provider_display_label(provider),
+                "message": "Google AI Studio API key is required but missing.",
+                "status_code": 401,
+            }
 
-        if is_gemini:
-            if not key or key == "your_gemini_api_key_here":
-                return {
-                    "status": "error",
-                    "message": "Gemini API key is required but missing.",
-                    "status_code": 401,
-                }
-            from openjarvis.engine.cloud_rest import generate_gemini_rest
-            with httpx.Client(timeout=10.0) as client:
-                result = generate_gemini_rest(
-                    client=client,
-                    api_key=key,
-                    model=model,
-                    messages=test_messages,
-                    max_tokens=30,
-                )
-        else:
-            base_url = os.environ.get("OPENAI_BASE_URL") or "https://openrouter.ai/api/v1"
-            from openjarvis.engine.cloud_rest import generate_openai_compat_rest
-            with httpx.Client(timeout=12.0) as client:
-                result = generate_openai_compat_rest(
-                    client=client,
-                    base_url=base_url,
-                    api_key=key,
-                    model=model,
-                    messages=test_messages,
-                    max_tokens=30,
-                )
+        test_messages = [Message(role=Role.USER, content="Ping. Respond with 'Pong' and nothing else.")]
+        from openjarvis.engine.cloud_rest import generate_openai_compat_rest
+        with httpx.Client(timeout=12.0) as client:
+            result = generate_openai_compat_rest(
+                client=client,
+                base_url=target_base,
+                api_key=key,
+                model=model,
+                messages=test_messages,
+                max_tokens=30,
+                raise_on_error=True,
+                respect_selected_first=True,
+            )
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        finish_reason = str(result.get("finish_reason") or "").lower()
         content = result.get("content", "").strip()
         used_model = result.get("model", model)
+        if finish_reason in ("error", "quota_exhausted"):
+            return {
+                "status": "error",
+                "provider": provider,
+                "provider_label": provider_display_label(provider),
+                "model": used_model,
+                "latency_ms": elapsed_ms,
+                "message": content or "Model probe returned an error.",
+                "status_code": 429 if finish_reason == "quota_exhausted" else 502,
+            }
+
         return {
             "status": "success",
+            "provider": provider,
+            "provider_label": provider_display_label(provider),
             "response": content or "Pong",
             "model": used_model,
             "latency_ms": elapsed_ms,
-            "message": f"Connection Successful! AI Model responded in {elapsed_ms}ms.",
+            "message": f"Connection Successful! {provider_display_label(provider)} ({used_model}) responded in {elapsed_ms}ms.",
         }
     except httpx.HTTPStatusError as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)

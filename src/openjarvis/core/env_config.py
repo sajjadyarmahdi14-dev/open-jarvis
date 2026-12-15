@@ -114,12 +114,25 @@ def load_all_env_and_config(override: bool = False) -> Dict[str, str]:
                 def_model = data.get("active_model") or data.get("default_model") or data.get("DEFAULT_MODEL")
                 if def_model and (override or not os.environ.get("DEFAULT_MODEL")):
                     os.environ["DEFAULT_MODEL"] = str(def_model).strip()
+
+                oa_key = data.get("openai_api_key") or data.get("OPENAI_API_KEY")
+                if oa_key and (override or not os.environ.get("OPENAI_API_KEY")):
+                    os.environ["OPENAI_API_KEY"] = str(oa_key).strip()
+
+                oa_base = data.get("openai_base_url") or data.get("OPENAI_BASE_URL")
+                if oa_base and (override or not os.environ.get("OPENAI_BASE_URL")):
+                    os.environ["OPENAI_BASE_URL"] = str(oa_base).strip().rstrip("/")
+
+                act_prov = data.get("active_provider") or data.get("ACTIVE_PROVIDER")
+                if act_prov and (override or not os.environ.get("ACTIVE_PROVIDER")):
+                    os.environ["ACTIVE_PROVIDER"] = str(act_prov).strip()
         except Exception as exc:
             logger.warning("Failed to load %s: %s", CONFIG_JSON_PATH, exc)
 
-    # 3. Synchronize OpenAI key and base URL if OpenRouter is set
+    # 3. Synchronize OpenAI key and base URL when OpenRouter is set (only if no explicit non-OpenRouter provider is active)
     openrouter_key = os.environ.get("OPENROUTER_API_KEY")
-    if openrouter_key:
+    active_provider_env = (os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
+    if openrouter_key and active_provider_env not in ("google_ai_studio", "groq", "xai", "openai", "custom"):
         if not os.environ.get("OPENAI_API_KEY"):
             os.environ["OPENAI_API_KEY"] = openrouter_key
         if not os.environ.get("OPENAI_BASE_URL"):
@@ -166,13 +179,23 @@ def get_config_status() -> Dict[str, Any]:
     else:
         active_model = DEFAULT_OPENROUTER_MODEL
 
-    active_provider = "gemini" if "gemini" in active_model.lower() else "openrouter"
+    active_provider_env = (os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
+    if active_provider_env:
+        active_provider = active_provider_env
+    elif os.environ.get("OPENAI_BASE_URL", "").startswith("https://api.groq.com"):
+        active_provider = "groq"
+    elif "gemini" in active_model.lower() or os.environ.get("OPENAI_BASE_URL", "").startswith("https://generativelanguage.googleapis.com"):
+        active_provider = "google_ai_studio"
+    else:
+        active_provider = "openrouter"
 
     return {
         "has_openrouter_key": bool(openrouter_key),
         "openrouter_key_masked": mask_key(openrouter_key),
         "has_gemini_key": bool(gemini_key),
         "gemini_key_masked": mask_key(gemini_key),
+        "has_openai_key": bool(os.environ.get("OPENAI_API_KEY")),
+        "openai_base_url": os.environ.get("OPENAI_BASE_URL") or "",
         "openrouter_model": openrouter_model,
         "gemini_model": gemini_model,
         "active_model": active_model,
@@ -195,6 +218,9 @@ def save_persistent_config(
     openrouter_model: Optional[str] = None,
     gemini_model: Optional[str] = None,
     active_model: Optional[str] = None,
+    openai_api_key: Optional[str] = None,
+    openai_base_url: Optional[str] = None,
+    active_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Save persistent configuration to ~/.openjarvis/config.json and .env files."""
     OPENJARVIS_DIR.mkdir(parents=True, exist_ok=True)
@@ -212,14 +238,35 @@ def save_persistent_config(
         if key_str and not key_str.startswith("sk-or-..."):
             current_data["openrouter_api_key"] = key_str
             os.environ["OPENROUTER_API_KEY"] = key_str
-            os.environ["OPENAI_API_KEY"] = key_str
-            os.environ["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
+            if openai_api_key is None and active_provider in (None, "", "openrouter"):
+                os.environ["OPENAI_API_KEY"] = key_str
+                os.environ["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
+                os.environ["ACTIVE_PROVIDER"] = "openrouter"
 
     if gemini_api_key is not None:
         gem_str = gemini_api_key.strip()
         if gem_str and not gem_str.endswith("..."):
             current_data["gemini_api_key"] = gem_str
             os.environ["GEMINI_API_KEY"] = gem_str
+            if openai_api_key is None and active_provider in ("google_ai_studio", "gemini"):
+                os.environ["OPENAI_API_KEY"] = gem_str
+                os.environ["OPENAI_BASE_URL"] = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+    if openai_api_key is not None:
+        oa_str = openai_api_key.strip()
+        if oa_str and not oa_str.endswith("..."):
+            current_data["openai_api_key"] = oa_str
+            os.environ["OPENAI_API_KEY"] = oa_str
+
+    if openai_base_url is not None and openai_base_url.strip():
+        clean_base = openai_base_url.strip().rstrip("/")
+        current_data["openai_base_url"] = clean_base
+        os.environ["OPENAI_BASE_URL"] = clean_base
+
+    if active_provider is not None and active_provider.strip():
+        clean_prov = active_provider.strip()
+        current_data["active_provider"] = clean_prov
+        os.environ["ACTIVE_PROVIDER"] = clean_prov
 
     if openrouter_model is not None and openrouter_model.strip():
         current_data["openrouter_model"] = openrouter_model.strip()
@@ -241,14 +288,24 @@ def save_persistent_config(
     for env_path in env_targets:
         try:
             env_vars = parse_env_file(env_path) if env_path.is_file() else {}
+            if "openai_api_key" in current_data:
+                env_vars["OPENAI_API_KEY"] = current_data["openai_api_key"]
+            elif "openrouter_api_key" in current_data:
+                env_vars["OPENAI_API_KEY"] = current_data["openrouter_api_key"]
+            if "openai_base_url" in current_data:
+                env_vars["OPENAI_BASE_URL"] = current_data["openai_base_url"]
+            elif "openrouter_api_key" in current_data and "OPENAI_BASE_URL" not in env_vars:
+                env_vars["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
             if "openrouter_api_key" in current_data:
                 env_vars["OPENROUTER_API_KEY"] = current_data["openrouter_api_key"]
-                env_vars["OPENAI_API_KEY"] = current_data["openrouter_api_key"]
-                env_vars["OPENAI_BASE_URL"] = "https://openrouter.ai/api/v1"
             if "gemini_api_key" in current_data:
                 env_vars["GEMINI_API_KEY"] = current_data["gemini_api_key"]
+            if "active_provider" in current_data:
+                env_vars["ACTIVE_PROVIDER"] = current_data["active_provider"]
             if "openrouter_model" in current_data:
                 env_vars["OPENROUTER_MODEL"] = current_data["openrouter_model"]
+            if "gemini_model" in current_data:
+                env_vars["GEMINI_MODEL"] = current_data["gemini_model"]
             if "active_model" in current_data:
                 env_vars["DEFAULT_MODEL"] = current_data["active_model"]
             elif "default_model" in current_data:

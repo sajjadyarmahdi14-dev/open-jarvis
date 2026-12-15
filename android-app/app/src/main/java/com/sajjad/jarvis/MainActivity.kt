@@ -127,7 +127,10 @@ data class FreeModelItem(
     val id: String,
     val name: String,
     val contextLength: Int = 32768,
-    val description: String = ""
+    val description: String = "",
+    val provider: String = "openrouter",
+    val verified: Boolean = false,
+    val pricing: String = "free"
 )
 
 private val CuratedFreeModels = listOf(
@@ -193,7 +196,7 @@ private fun pcmToWavBytes(pcmData: ByteArray, sampleRate: Int = 16000): ByteArra
 
 class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener {
 
-    private var serverUrlState = mutableStateOf("http://104.252.175.159:8765")
+    private var serverUrlState = mutableStateOf(ServerConfig.DEFAULT_SERVER_URL)
     private var activeModelState = mutableStateOf("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
     private var apiKeyState = mutableStateOf("")
     private var isConnectedState = mutableStateOf(false)
@@ -372,6 +375,8 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         JarvisOverlayManager.init(applicationContext).setMainActivityForeground(true)
         JarvisVoiceService.serviceListener = this
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        serverUrlState.value = ServerConfig.getServerUrl(applicationContext)
+        startHealthCheckLoop()
         val bgListening = prefs.getBoolean("bg_listening_enabled", true)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             if (bgListening && !JarvisVoiceService.isServiceRunning) {
@@ -402,9 +407,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
     private fun loadPreferences() {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val rawUrl = prefs.getString("server_url", "http://104.252.175.159:8765")?.trim() ?: "http://104.252.175.159:8765"
-        val cleanUrl = if (rawUrl.isBlank() || rawUrl == "http://127.0.0.1:8765") "http://104.252.175.159:8765" else rawUrl.removeSuffix("/")
-        serverUrlState.value = cleanUrl
+        serverUrlState.value = ServerConfig.getServerUrl(applicationContext)
 
         val rawModel = prefs.getString("active_model", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free") ?: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
         activeModelState.value = if (rawModel == "openrouter/free" || rawModel.isBlank()) "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" else rawModel
@@ -425,18 +428,20 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
     }
 
     private fun savePreferences(newUrl: String, newModel: String, newApiKey: String) {
-        val cleanUrl = newUrl.trim().removeSuffix("/")
+        val cleanUrl = ServerConfig.setServerUrl(applicationContext, newUrl)
         val cleanModel = newModel.trim()
         val cleanApiKey = newApiKey.trim()
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         prefs.edit()
-            .putString("server_url", cleanUrl)
             .putString("active_model", cleanModel)
             .putString("api_key", cleanApiKey)
-            .apply()
+            .commit()
         serverUrlState.value = cleanUrl
         activeModelState.value = cleanModel
         apiKeyState.value = cleanApiKey
+        JarvisVoiceService.notifyServerUrlChanged(applicationContext, cleanUrl)
+        AppLauncher.syncAppsToServer(applicationContext, cleanUrl)
+        startHealthCheckLoop()
         Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
 
         if (cleanUrl.isNotBlank()) {
@@ -614,7 +619,11 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
     }
 
     override fun onTtsFinished() {
-        // State transition after cooldown is driven by onWakeStateChanged(st), avoiding STANDBY flicker.
+        runOnUiThread {
+            if (voiceStateText.value == "SPEAKING...") {
+                voiceStateText.value = "STANDBY: Say \"Jarvis\""
+            }
+        }
     }
 
     override fun onCommandTrace(trace: String) {
@@ -729,26 +738,18 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         healthCheckJob?.cancel()
         healthCheckJob = lifecycleScope.launch(Dispatchers.IO) {
             while (isActive) {
-                val ok = checkServerHealth(serverUrlState.value)
+                val activeUrl = serverUrlState.value.trim().ifBlank { ServerConfig.getServerUrl(applicationContext) }
+                val ok = checkServerHealth(activeUrl)
                 withContext(Dispatchers.Main) {
                     isConnectedState.value = ok
                 }
-                delay(6000)
+                delay(5000)
             }
         }
     }
 
     private fun checkServerHealth(urlStr: String): Boolean {
-        return try {
-            val u = URL("${urlStr.removeSuffix("/")}/api/health")
-            val conn = u.openConnection() as HttpURLConnection
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.requestMethod = "GET"
-            conn.responseCode in 200..299
-        } catch (_: Exception) {
-            false
-        }
+        return ServerConfig.pingServerHealth(urlStr, timeoutMs = 3000)
     }
 
     private fun speakText(text: String) {
@@ -1934,6 +1935,9 @@ private fun JarvisSettingsDialog(
     var showMemoryDialog by remember { mutableStateOf(false) }
     var showHealthCheckDialog by remember { mutableStateOf(false) }
     var availableModels by remember { mutableStateOf(CuratedFreeModels) }
+    var discoveredProviderLabel by remember { mutableStateOf("OpenRouter") }
+    var discoveredVerified by remember { mutableStateOf(false) }
+    var modelSearchError by remember { mutableStateOf<String?>(null) }
 
     var isTestingMic by remember { mutableStateOf(false) }
     var isTestingScreenCapture by remember { mutableStateOf(false) }
@@ -2060,48 +2064,32 @@ private fun JarvisSettingsDialog(
                             if (!isFetchingModels) {
                                 isFetchingModels = true
                                 coroutineScope.launch(Dispatchers.IO) {
-                                    val fetchedList = mutableListOf<FreeModelItem>()
-                                    try {
-                                        val server = urlText.trim().removeSuffix("/")
-                                        val u = URL("$server/api/models/free")
-                                        val conn = u.openConnection() as HttpURLConnection
-                                        conn.requestMethod = "GET"
-                                        conn.setRequestProperty("Accept", "application/json")
-                                        val k = apiKeyText.trim()
-                                        if (k.isNotBlank()) {
-                                            conn.setRequestProperty("Authorization", "Bearer $k")
-                                        }
-                                        conn.connectTimeout = 7000
-                                        conn.readTimeout = 12000
-
-                                        val code = conn.responseCode
-                                        if (code in 200..299) {
-                                            val respStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                                            val json = JSONObject(respStr)
-                                            val arr = json.optJSONArray("models")
-                                            if (arr != null && arr.length() > 0) {
-                                                for (i in 0 until arr.length()) {
-                                                    val obj = arr.getJSONObject(i)
-                                                    val id = obj.optString("id", "")
-                                                    if (id.isNotBlank() && id.endsWith(":free")) {
-                                                        val name = obj.optString("name", id)
-                                                        val ctx = obj.optInt("context_length", 32768)
-                                                        val desc = obj.optString("description", "")
-                                                        fetchedList.add(FreeModelItem(id, name, ctx, desc))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } catch (e: Exception) {
-                                        Log.w("JarvisSettings", "Failed fetching free models from server: ${e.message}")
-                                    }
+                                    val server = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
+                                    val activeKey = apiKeyText.trim()
+                                    val outcome = ModelDiscoveryHelper.discoverModels(server, activeKey)
 
                                     withContext(Dispatchers.Main) {
                                         isFetchingModels = false
-                                        if (fetchedList.isNotEmpty()) {
-                                            availableModels = fetchedList
-                                        } else {
+                                        discoveredProviderLabel = outcome.providerLabel
+                                        discoveredVerified = outcome.verified
+                                        modelSearchError = outcome.errorMessage
+
+                                        if (outcome.models.isNotEmpty()) {
+                                            availableModels = outcome.models.map { m ->
+                                                FreeModelItem(
+                                                    id = m.id,
+                                                    name = m.name,
+                                                    contextLength = m.contextLength,
+                                                    description = m.description,
+                                                    provider = m.provider,
+                                                    verified = m.verified,
+                                                    pricing = m.pricing
+                                                )
+                                            }
+                                        } else if (ModelDiscoveryHelper.shouldAllowCuratedOpenRouterFallback(activeKey, outcome.provider, hadError = !outcome.ok)) {
                                             availableModels = CuratedFreeModels
+                                        } else {
+                                            availableModels = emptyList()
                                         }
                                         showModelSelectionDialog = true
                                     }
@@ -2210,11 +2198,14 @@ private fun JarvisSettingsDialog(
                                         isTestingConnection = false
                                         if (status == "success") {
                                             // Keep Android SharedPreferences and MainActivity state in sync with tested VPS credentials
+                                            if (server.isNotBlank()) {
+                                                ServerConfig.setServerUrl(context.applicationContext, server)
+                                                JarvisVoiceService.notifyServerUrlChanged(context.applicationContext, server)
+                                            }
                                             prefs.edit().apply {
-                                                if (server.isNotBlank()) putString("server_url", server)
                                                 if (m.isNotBlank()) putString("active_model", m)
                                                 if (k.isNotBlank()) putString("api_key", k)
-                                            }.apply()
+                                            }.commit()
                                             onCredentialsVerified(server, m, k)
                                             testDialogIsError = false
                                             testDialogTitle = "Connection Successful!"
@@ -2597,7 +2588,7 @@ private fun JarvisSettingsDialog(
                         checked = showFloatingHud,
                         onCheckedChange = { checked ->
                             showFloatingHud = checked
-                            prefs.edit().putBoolean(JarvisOverlayManager.PREF_OVERLAY_ENABLED, checked).apply()
+                            prefs.edit().putBoolean(JarvisOverlayManager.PREF_OVERLAY_ENABLED, checked).commit()
                             JarvisOverlayManager.init(context.applicationContext).setOverlayEnabled(checked)
                             JarvisVoiceService.notifyOverlaySettingsChanged(
                                 context,
@@ -2641,7 +2632,7 @@ private fun JarvisSettingsDialog(
                             prefs.edit()
                                 .putBoolean(JarvisOverlayManager.PREF_OVERLAY_PINNED, checked)
                                 .putBoolean(JarvisOverlayManager.PREF_PIN_HUD, checked)
-                                .apply()
+                                .commit()
                             JarvisOverlayManager.init(context.applicationContext).setPinned(checked)
                             JarvisVoiceService.notifyOverlaySettingsChanged(
                                 context,
@@ -3340,33 +3331,73 @@ private fun JarvisSettingsDialog(
         AlertDialog(
             onDismissRequest = { showModelSelectionDialog = false },
             title = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "SELECT FREE MODEL",
-                        color = CyanNeon,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        text = "${availableModels.size} available",
-                        color = TextSecondary,
-                        fontSize = 11.sp
-                    )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SELECT MODEL",
+                            color = CyanNeon,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            text = "${availableModels.size} available",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = if (discoveredVerified) GreenActive.copy(alpha = 0.16f) else CyanNeon.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (discoveredVerified) GreenActive.copy(alpha = 0.6f) else CyanNeon.copy(alpha = 0.4f)
+                        )
+                    ) {
+                        Text(
+                            text = if (discoveredVerified) {
+                                "Provider: $discoveredProviderLabel (Verified)"
+                            } else {
+                                "Provider: $discoveredProviderLabel"
+                            },
+                            color = if (discoveredVerified) GreenActive else CyanNeon,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             },
             text = {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "Select a verified free model to power J.A.R.V.I.S.:",
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    if (!modelSearchError.isNullOrBlank()) {
+                        Surface(
+                            color = RedOffline.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, RedOffline.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = modelSearchError!!,
+                                color = RedOffline,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                    } else {
+                        Text(
+                            text = "Select a live model discovered for $discoveredProviderLabel:",
+                            color = TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -3407,12 +3438,27 @@ private fun JarvisSettingsDialog(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = item.name,
-                                            color = if (isSelected) CyanNeon else TextPrimary,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = item.name,
+                                                color = if (isSelected) CyanNeon else TextPrimary,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (item.verified) {
+                                                Text(
+                                                    text = "Verified ✓",
+                                                    color = GreenActive,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
                                         Text(
                                             text = item.id,
                                             color = TextSecondary,
@@ -3420,8 +3466,9 @@ private fun JarvisSettingsDialog(
                                             fontFamily = FontFamily.Monospace
                                         )
                                         if (item.contextLength > 0) {
+                                            val tierLabel = if (item.pricing == "free") "Free" else "Free Tier"
                                             Text(
-                                                text = "Context: ${item.contextLength / 1024}k tokens • Free",
+                                                text = "Context: ${item.contextLength / 1024}k tokens • $tierLabel",
                                                 color = GreenActive,
                                                 fontSize = 10.sp
                                             )

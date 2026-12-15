@@ -756,8 +756,9 @@ class ProVoiceEngine(
                 val silenceCutoff = if (conv || tap) ACTIVE_CONV_SILENCE_CUTOFF_MS else STANDBY_SILENCE_CUTOFF_MS
                 val maxCap = if (conv || tap) ACTIVE_CONV_MAX_DURATION_MS else STANDBY_MAX_DURATION_MS
                 val hasMinAudio = capturedPcmBytes >= (SAMPLE_RATE * 2 * 0.25)
+                val minUtteranceDurationMs = if (conv || tap) 250L else 300L
 
-                if ((hasMinAudio && silenceDur >= silenceCutoff) || utterDur >= maxCap) {
+                if ((hasMinAudio && utterDur >= minUtteranceDurationMs && silenceDur >= silenceCutoff) || utterDur >= maxCap) {
                     val outConv = conv
                     val outTap = tap
                     reset()
@@ -788,7 +789,19 @@ class ProVoiceEngine(
         fun onStandbyIgnored(transcript: String)
         fun onMicBlocked()
         fun onZeroPcmRecovery(recoveryCount: Int) {}
+        fun onSttDiagnostic(diagnostic: String) {}
         fun onWakeBargeInDetected(commandText: String, wavBytes: ByteArray, isFa: Boolean, turnId: String, createdAtMs: Long) {}
+    }
+
+    private data class SttResult(val text: String, val error: String? = null)
+
+    @Volatile private var liveServerUrlOverride: String? = null
+
+    fun setServerUrl(url: String) {
+        val clean = url.trim().removeSuffix("/")
+        if (clean.isNotBlank()) {
+            liveServerUrlOverride = clean
+        }
     }
 
     @Volatile var currentState: EngineState = EngineState.STANDBY
@@ -1365,8 +1378,8 @@ class ProVoiceEngine(
             try {
                 val normalized = peakNormalizePcm(pcmSnippet)
                 val wavBytes = pcmToWav(normalized, SAMPLE_RATE)
-                val transcriptObj = transcribeAudio(getServerUrl(), wavBytes)
-                val transcript = transcriptObj.optString("text", transcriptObj.optString("transcript", "")).trim()
+                val sttRes = transcribeAudio(getServerUrl(), wavBytes)
+                val transcript = sttRes.text.trim()
                 if (transcript.isBlank()) return@launch
 
                 val parsed = parseBargeInWakeTranscript(transcript)
@@ -1424,14 +1437,22 @@ class ProVoiceEngine(
         scope.launch(Dispatchers.IO) {
             updateState(EngineState.PROCESSING)
 
+            val durSec = maxOf(0.0, (wavBytes.size - 44) / (SAMPLE_RATE * 2.0))
+            val durStr = String.format(Locale.US, "%.1fs", durSec)
             val serverUrl = getServerUrl()
-            val transcriptObj = transcribeAudio(serverUrl, wavBytes)
-            val transcript = transcriptObj.optString("text", transcriptObj.optString("transcript", "")).trim()
+            val sttRes = transcribeAudio(serverUrl, wavBytes)
+            val transcript = sttRes.text.trim()
             val isFa = transcript.any { it in '\u0600'..'\u06FF' }
 
             if (transcript.isBlank()) {
-                Log.i(TAG, "No speech transcribed from captured utterance (empty STT)")
+                val diagMsg = if (!sttRes.error.isNullOrBlank()) {
+                    "STT err: ${sttRes.error} ($durStr)"
+                } else {
+                    "STT empty ($durStr)"
+                }
+                Log.i(TAG, "No speech transcribed from captured utterance: $diagMsg (url=$serverUrl)")
                 scope.launch(Dispatchers.Main) {
+                    listener.onSttDiagnostic(diagMsg)
                     listener.onSttEmpty()
                 }
                 val isConv = SystemClock.elapsedRealtime() < activeConversationUntil
@@ -1439,6 +1460,10 @@ class ProVoiceEngine(
                 return@launch
             }
 
+            scope.launch(Dispatchers.Main) {
+                val shortTr = if (transcript.length > 28) transcript.take(25) + "..." else transcript
+                listener.onSttDiagnostic("STT: \"$shortTr\" ($durStr)")
+            }
             Log.i(TAG, "Transcribed ONCE: '$transcript' (ConvMode=$isConvMode, DirectTap=$isDirectTap)")
 
             if (isConvMode || isDirectTap) {
@@ -1483,24 +1508,29 @@ class ProVoiceEngine(
         }
     }
 
-    private fun transcribeAudio(serverUrl: String, wavData: ByteArray): JSONObject {
+    private fun transcribeAudio(serverUrl: String, wavData: ByteArray): SttResult {
         return try {
+            val cleanBase = serverUrl.trim().removeSuffix("/")
             val req = Request.Builder()
-                .url("${serverUrl.removeSuffix("/")}/api/stt")
+                .url("$cleanBase/api/stt")
                 .post(wavData.toRequestBody("audio/wav".toMediaType()))
                 .addHeader("Accept", "application/json")
                 .build()
             JarvisHttpClient.sttClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     val bodyStr = resp.body?.string() ?: "{}"
-                    JSONObject(bodyStr)
+                    val obj = JSONObject(bodyStr)
+                    val txt = obj.optString("text", obj.optString("transcript", "")).trim()
+                    val err = obj.optString("error", "").trim().takeIf { it.isNotBlank() }
+                    SttResult(text = txt, error = err)
                 } else {
-                    JSONObject()
+                    Log.w(TAG, "POST $cleanBase/api/stt returned HTTP ${resp.code}")
+                    SttResult(text = "", error = "HTTP ${resp.code}")
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "transcribeAudio error: ${e.message}")
-            JSONObject()
+            SttResult(text = "", error = e.message?.take(42) ?: e.javaClass.simpleName)
         }
     }
 
@@ -1551,8 +1581,7 @@ class ProVoiceEngine(
     }
 
     private fun getServerUrl(): String {
-        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        return prefs.getString("server_url", "http://104.252.175.159:8765") ?: "http://104.252.175.159:8765"
+        return liveServerUrlOverride?.takeIf { it.isNotBlank() } ?: ServerConfig.getServerUrl(context)
     }
 
     private fun pcmToWav(pcmData: ByteArray, sampleRate: Int = SAMPLE_RATE): ByteArray {
