@@ -389,7 +389,12 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
     override fun onPause() {
         super.onPause()
-        JarvisOverlayManager.init(applicationContext).setMainActivityForeground(false)
+        JarvisOverlayManager.init(applicationContext).onBackgrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        JarvisOverlayManager.init(applicationContext).onBackgrounded()
     }
 
     override fun onDestroy() {
@@ -881,6 +886,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                 // 1. Live Token-by-Token Streaming via /api/chat/stream (matching voice responsiveness)
                 var streamedContent = false
                 var receivedTokenDeltas = false
+                val fullTokenBuffer = StringBuilder()
                 val spokenSentenceList = mutableListOf<String>()
                 val chatImages = mutableListOf<ChatImage>()
 
@@ -932,6 +938,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                                 if (delta.isNotEmpty()) {
                                                     receivedTokenDeltas = true
                                                     streamedContent = true
+                                                    fullTokenBuffer.append(delta)
                                                     handleStreamingAssistantToken(delta, turnId)
                                                 }
                                             }
@@ -983,8 +990,13 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                         isProcessingState.value = false
                         voiceStateText.value = "STANDBY: Say \"Jarvis\""
                     }
-                    if (!isTtsMutedState.value && JarvisVoiceService.instance == null && spokenSentenceList.isNotEmpty()) {
-                        speakText(spokenSentenceList.joinToString(" "))
+                    if (!isTtsMutedState.value) {
+                        val streamedReply = fullTokenBuffer.toString().trim()
+                        if (JarvisVoiceService.instance == null && spokenSentenceList.isNotEmpty()) {
+                            speakText(spokenSentenceList.joinToString(" "))
+                        } else if (spokenSentenceList.isEmpty() && streamedReply.isNotBlank()) {
+                            speakText(streamedReply)
+                        }
                     }
                     return@launch
                 }
@@ -2063,9 +2075,23 @@ private fun JarvisSettingsDialog(
                         onClick = {
                             if (!isFetchingModels) {
                                 isFetchingModels = true
+                                val server = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
+                                val typedKey = apiKeyText.trim()
+                                val activeKey = if (typedKey.isNotBlank()) {
+                                    typedKey
+                                } else {
+                                    prefs.getString("api_key", "")?.trim() ?: ""
+                                }
+                                if (activeKey.isNotBlank()) {
+                                    if (typedKey.isBlank()) apiKeyText = activeKey
+                                    prefs.edit().putString("api_key", activeKey).commit()
+                                    onCredentialsVerified(server, modelText.trim(), activeKey)
+                                }
+                                val (_, initialProvLabel) = ModelDiscoveryHelper.detectLocalProviderLabel(activeKey)
+                                discoveredProviderLabel = initialProvLabel
+                                modelSearchError = null
+
                                 coroutineScope.launch(Dispatchers.IO) {
-                                    val server = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
-                                    val activeKey = apiKeyText.trim()
                                     val outcome = ModelDiscoveryHelper.discoverModels(server, activeKey)
 
                                     withContext(Dispatchers.Main) {
@@ -2157,6 +2183,12 @@ private fun JarvisSettingsDialog(
                     onClick = {
                         if (!isTestingConnection) {
                             isTestingConnection = true
+                            val typedKey = apiKeyText.trim()
+                            val activeKeyNow = if (typedKey.isNotBlank()) typedKey else (prefs.getString("api_key", "")?.trim() ?: "")
+                            if (activeKeyNow.isNotBlank()) {
+                                prefs.edit().putString("api_key", activeKeyNow).commit()
+                                onCredentialsVerified(urlText.trim().removeSuffix("/"), modelText.trim(), activeKeyNow)
+                            }
                             coroutineScope.launch(Dispatchers.IO) {
                                 try {
                                     val server = urlText.trim().removeSuffix("/")
@@ -2165,7 +2197,7 @@ private fun JarvisSettingsDialog(
                                     conn.requestMethod = "POST"
                                     conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                                     conn.setRequestProperty("Accept", "application/json")
-                                    val k = apiKeyText.trim()
+                                    val k = activeKeyNow
                                     val m = modelText.trim()
                                     if (k.isNotBlank()) {
                                         conn.setRequestProperty("Authorization", "Bearer $k")
@@ -3406,11 +3438,49 @@ private fun JarvisSettingsDialog(
                     ) {
                         items(availableModels) { item ->
                             val isSelected = modelText.trim() == item.id
+                            val selectDiscoveredModel: (String) -> Unit = { chosenModel ->
+                                modelText = chosenModel
+                                showModelSelectionDialog = false
+                                val srv = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
+                                val typedK = apiKeyText.trim()
+                                val keyToSave = if (typedK.isNotBlank()) typedK else (prefs.getString("api_key", "")?.trim() ?: "")
+                                prefs.edit().apply {
+                                    putString("active_model", chosenModel)
+                                    if (keyToSave.isNotBlank()) putString("api_key", keyToSave)
+                                }.commit()
+                                onCredentialsVerified(srv, chosenModel, keyToSave)
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    try {
+                                        val cfgConn = (URL("$srv/api/config").openConnection() as HttpURLConnection).apply {
+                                            requestMethod = "POST"
+                                            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                                            setRequestProperty("Accept", "application/json")
+                                            if (keyToSave.isNotBlank()) {
+                                                setRequestProperty("Authorization", "Bearer $keyToSave")
+                                                setRequestProperty("X-OpenJarvis-Api-Key", keyToSave)
+                                            }
+                                            setRequestProperty("X-OpenJarvis-Model", chosenModel)
+                                            connectTimeout = 5000
+                                            readTimeout = 8000
+                                            doOutput = true
+                                        }
+                                        val body = JSONObject().apply {
+                                            if (keyToSave.isNotBlank()) put("api_key", keyToSave)
+                                            put("active_model", chosenModel)
+                                            if (chosenModel.lowercase(Locale.ROOT).contains("gemini")) {
+                                                put("gemini_model", chosenModel)
+                                            } else {
+                                                put("openrouter_model", chosenModel)
+                                            }
+                                        }
+                                        OutputStreamWriter(cfgConn.outputStream, "UTF-8").use { it.write(body.toString()) }
+                                        cfgConn.responseCode
+                                        cfgConn.disconnect()
+                                    } catch (_: Exception) {}
+                                }
+                            }
                             Surface(
-                                onClick = {
-                                    modelText = item.id
-                                    showModelSelectionDialog = false
-                                },
+                                onClick = { selectDiscoveredModel(item.id) },
                                 color = if (isSelected) CyanNeon.copy(alpha = 0.15f) else DarkSurface,
                                 border = BorderStroke(
                                     1.dp,
@@ -3427,10 +3497,7 @@ private fun JarvisSettingsDialog(
                                 ) {
                                     RadioButton(
                                         selected = isSelected,
-                                        onClick = {
-                                            modelText = item.id
-                                            showModelSelectionDialog = false
-                                        },
+                                        onClick = { selectDiscoveredModel(item.id) },
                                         colors = RadioButtonDefaults.colors(
                                             selectedColor = CyanNeon,
                                             unselectedColor = CyanDim.copy(alpha = 0.4f)

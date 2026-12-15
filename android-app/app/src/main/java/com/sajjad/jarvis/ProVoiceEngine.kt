@@ -65,7 +65,7 @@ class ProVoiceEngine(
         const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 650L
         const val ACTIVE_CONV_MAX_DURATION_MS = 12000L
         const val POST_SPEECH_COOLDOWN_MS = 160L
-        const val ACTIVE_CONV_WINDOW_MS = 25000L // 25s active conversation window
+        const val ACTIVE_CONV_WINDOW_MS = 8000L // 8s active conversation window
 
         const val HARD_STALE_TTL_MS = 20000L
         const val ZERO_PCM_RECOVERY_MS = 1500L

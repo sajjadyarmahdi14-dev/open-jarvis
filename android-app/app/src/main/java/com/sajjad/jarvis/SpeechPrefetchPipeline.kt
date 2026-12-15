@@ -123,7 +123,8 @@ class SpeechPrefetchPipeline(
     bufferCapacity: Int = 4,
     private val finalCooldownMs: Long = 160L,
     private val fetchTimeoutMs: Long = 8_500L,
-    private val onChunkSkipped: (suspend (text: String, generationId: Long) -> Unit)? = null
+    private val onChunkSkipped: (suspend (text: String, generationId: Long) -> Unit)? = null,
+    private val fallbackPlayer: (suspend (text: String, generationId: Long, languageHint: String?) -> Boolean)? = null
 ) {
     private data class QueuedRequest(
         val text: String,
@@ -209,10 +210,28 @@ class SpeechPrefetchPipeline(
                     }
 
                     if (bytes == null || bytes.isEmpty()) {
-                        // Never enter SPEAKING... with 0 audio when TTS failed or timed out
-                        try {
-                            onChunkSkipped?.invoke(item.text, item.generationId)
-                        } catch (_: Throwable) {}
+                        if (fallbackPlayer != null) {
+                            onBeforePlayChunk?.invoke(item.text, item.generationId)
+                            if (item.generationId != generationProvider()) {
+                                abortedByGeneration = true
+                                continue
+                            }
+                            val fallbackOk = try {
+                                fallbackPlayer.invoke(item.text, item.generationId, item.languageHint)
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            if (!fallbackOk) {
+                                try {
+                                    onChunkSkipped?.invoke(item.text, item.generationId)
+                                } catch (_: Throwable) {}
+                            }
+                        } else {
+                            // Never enter SPEAKING... with 0 audio when TTS failed or timed out
+                            try {
+                                onChunkSkipped?.invoke(item.text, item.generationId)
+                            } catch (_: Throwable) {}
+                        }
                     } else {
                         onBeforePlayChunk?.invoke(item.text, item.generationId)
                         if (item.generationId != generationProvider()) {
@@ -341,6 +360,30 @@ class VoiceLockCoordinator(
             if (wifiLockActive) onReleaseWifi()
         } finally {
             wifiLockActive = false
+        }
+    }
+}
+
+/**
+ * Testable transient AudioFocus coordinator verifying acquisition before TTS and guaranteed
+ * release in finally even if playback throws or is interrupted.
+ */
+class VoiceAudioFocusCoordinator(
+    private val onRequestFocus: () -> Boolean,
+    private val onAbandonFocus: () -> Unit
+) {
+    @Volatile var hasAudioFocus: Boolean = false
+        private set
+
+    fun withAudioFocus(block: () -> Boolean): Boolean {
+        hasAudioFocus = onRequestFocus()
+        return try {
+            block()
+        } finally {
+            if (hasAudioFocus) {
+                runCatching { onAbandonFocus() }
+                hasAudioFocus = false
+            }
         }
     }
 }

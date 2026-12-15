@@ -38,6 +38,9 @@ import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.speech.RecognizerIntent
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -226,6 +229,14 @@ class JarvisVoiceService : Service() {
         }
 
         fun notifyOverlaySettingsChanged(context: Context, overlayEnabled: Boolean, overlayPinned: Boolean) {
+            try {
+                val broadcast = Intent(JarvisOverlayManager.ACTION_OVERLAY_CONFIG_CHANGED).apply {
+                    putExtra(EXTRA_OVERLAY_ENABLED, overlayEnabled)
+                    putExtra(EXTRA_OVERLAY_PINNED, overlayPinned)
+                    setPackage(context.packageName)
+                }
+                context.sendBroadcast(broadcast)
+            } catch (_: Throwable) {}
             if (!isServiceRunning) return
             try {
                 val intent = Intent(context, JarvisVoiceService::class.java).apply {
@@ -437,6 +448,12 @@ class JarvisVoiceService : Service() {
     @Volatile var isTtsSpeaking = false
     @Volatile private var activeMediaPlayer: MediaPlayer? = null
     @Volatile private var activePlaybackCompletion: CompletableDeferred<Boolean>? = null
+    @Volatile private var localFallbackTts: TextToSpeech? = null
+    @Volatile private var isLocalFallbackTtsReady: Boolean = false
+    @Volatile private var isLocalFallbackTtsSpeaking: Boolean = false
+    @Volatile private var activeFallbackTtsCompletion: CompletableDeferred<Boolean>? = null
+    private var fallbackTtsInitDeferred: CompletableDeferred<Boolean>? = null
+    private val fallbackTtsLock = Any()
     @Volatile private var ttsWatchdogJob: Job? = null
     @Volatile private var lastTtsErrorDiagnostic: String = ""
     private val audioPlayMutex = Mutex()
@@ -463,19 +480,18 @@ class JarvisVoiceService : Service() {
         try {
             if (duck) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    if (transientDuckFocusRequest == null) {
-                        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                            .setAudioAttributes(
-                                AudioAttributes.Builder()
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                                    .build()
-                            )
-                            .setOnAudioFocusChangeListener { /* transient ducking listener */ }
-                            .build()
-                        transientDuckFocusRequest = req
-                        am.requestAudioFocus(req)
-                    }
+                    val req = transientDuckFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                .build()
+                        )
+                        .setWillPauseWhenDucked(false)
+                        .setOnAudioFocusChangeListener { /* transient ducking listener */ }
+                        .build()
+                        .also { transientDuckFocusRequest = it }
+                    am.requestAudioFocus(req)
                 } else {
                     @Suppress("DEPRECATION")
                     am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -648,6 +664,7 @@ class JarvisVoiceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_SPEAK_TEXT -> {
+                startAsForeground()
                 val text = intent.getStringExtra(EXTRA_SPEAK_TEXT) ?: ""
                 if (text.isNotBlank()) {
                     speakBritish(text)
@@ -679,7 +696,8 @@ class JarvisVoiceService : Service() {
                 triggerStealthListen()
                 return START_STICKY
             }
-            ACTION_OVERLAY_SETTINGS_CHANGED -> {
+            ACTION_OVERLAY_SETTINGS_CHANGED,
+            JarvisOverlayManager.ACTION_OVERLAY_CONFIG_CHANGED -> {
                 val overlayMgr = JarvisOverlayManager.init(applicationContext)
                 if (intent.hasExtra(EXTRA_OVERLAY_ENABLED)) {
                     overlayMgr.setOverlayEnabled(intent.getBooleanExtra(EXTRA_OVERLAY_ENABLED, true))
@@ -935,7 +953,7 @@ class JarvisVoiceService : Service() {
                         // Duck music cleanly once wake word is confirmed; keep reply ultra-short & pre-cached
                         duckExternalAndLocalAudio(true)
                         playActivationChime()
-                        val reply = if (isFa) "بفرمایید قربان." else "Yes, sir?"
+                        val reply = if (isFa) "بله قربان؟" else "Yes, sir?"
                         val turnId = UUID.randomUUID().toString()
                         serviceListener?.onAssistantResponse(reply, turnId, false)
                         broadcastUiUpdate(assistantReply = reply, turnId = turnId, isAppend = false, wakeStatus = "speaking")
@@ -959,7 +977,7 @@ class JarvisVoiceService : Service() {
                             delay(1500)
                             val st = if (proVoiceEngine?.currentState == ProVoiceEngine.EngineState.ACTIVE_CONVERSATION) "listening_cmd" else "active"
                             broadcastUiUpdate(wakeStatus = st)
-                            val notif = if (proVoiceEngine?.currentState == ProVoiceEngine.EngineState.ACTIVE_CONVERSATION) "Active Conversation Window (25s)" else "J.A.R.V.I.S. Standby — Say 'Jarvis' anytime"
+                            val notif = if (proVoiceEngine?.currentState == ProVoiceEngine.EngineState.ACTIVE_CONVERSATION) "Active Conversation Window (8s)" else "J.A.R.V.I.S. Standby — Say 'Jarvis' anytime"
                             updateNotification(notif)
                         }
                     }
@@ -1003,7 +1021,7 @@ class JarvisVoiceService : Service() {
                         }
                         val notifText = when (state) {
                             ProVoiceEngine.EngineState.STANDBY -> "J.A.R.V.I.S. Standby — Say 'Jarvis' anytime"
-                            ProVoiceEngine.EngineState.ACTIVE_CONVERSATION -> "Active Conversation Window (25s)"
+                            ProVoiceEngine.EngineState.ACTIVE_CONVERSATION -> "Active Conversation Window (8s)"
                             ProVoiceEngine.EngineState.LISTENING_UTTERANCE -> "Listening for command..."
                             ProVoiceEngine.EngineState.PROCESSING -> "Processing command..."
                             ProVoiceEngine.EngineState.SPEAKING -> "Responding..."
@@ -1548,6 +1566,10 @@ class JarvisVoiceService : Service() {
         stopTtsWatchdog()
         try { activePlaybackCompletion?.complete(false) } catch (_: Exception) {}
         activePlaybackCompletion = null
+        try { activeFallbackTtsCompletion?.complete(false) } catch (_: Exception) {}
+        activeFallbackTtsCompletion = null
+        isLocalFallbackTtsSpeaking = false
+        try { localFallbackTts?.stop() } catch (_: Exception) {}
 
         // Immediately stop and reset active MediaPlayer
         try {
@@ -2569,7 +2591,8 @@ class JarvisVoiceService : Service() {
             while (isActive && isTtsSpeaking && generationId == speechGenerationId.get()) {
                 delay(500)
                 if (!isTtsSpeaking || generationId != speechGenerationId.get()) break
-                val mpPlaying = try { activeMediaPlayer?.isPlaying == true } catch (_: Exception) { false }
+                val mpPlaying = isLocalFallbackTtsSpeaking ||
+                    (try { activeMediaPlayer?.isPlaying == true } catch (_: Exception) { false })
                 val pending = speechPipeline?.pendingCount() ?: 0
                 if (!mpPlaying && pending <= 0) {
                     noPlayerTicks++
@@ -2649,6 +2672,7 @@ class JarvisVoiceService : Service() {
                 playMp3Bytes(audioBytes, generationId)
             },
             onAllDrained = { _ ->
+                duckExternalAndLocalAudio(false)
                 withContext(Dispatchers.Main) {
                     stopTtsWatchdog()
                     if ((speechPipeline?.pendingCount() ?: 0) <= 0) {
@@ -2660,6 +2684,9 @@ class JarvisVoiceService : Service() {
             bufferCapacity = 4,
             finalCooldownMs = ProVoiceEngine.POST_SPEECH_COOLDOWN_MS,
             fetchTimeoutMs = 8_500L,
+            fallbackPlayer = { text, generationId, languageHint ->
+                speakWithAndroidFallbackTts(text, generationId, languageHint)
+            },
             onChunkSkipped = { _, _ ->
                 val reason = lastTtsErrorDiagnostic.ifBlank { "Timeout / unreachable" }
                 val traceMsg = "TTS failed: $reason"
@@ -2768,6 +2795,7 @@ class JarvisVoiceService : Service() {
                 trimmed.startsWith("Right away") -> File(cacheFolder, "action_ack.mp3")
                 trimmed.startsWith("All systems are online") -> File(cacheFolder, "online_ack.mp3")
                 trimmed.startsWith("Yes, sir") -> File(cacheFolder, "yes_sir.mp3")
+                trimmed.startsWith("بله قربان") -> File(cacheFolder, "yes_sir_fa_v2.mp3")
                 trimmed.startsWith("بفرمایید قربان") -> File(cacheFolder, "yes_sir_fa.mp3")
                 trimmed.startsWith("Flashlight on") -> File(cacheFolder, "torch_on.mp3")
                 trimmed.startsWith("Flashlight off") -> File(cacheFolder, "torch_off.mp3")
@@ -2897,10 +2925,151 @@ class JarvisVoiceService : Service() {
         triggerHardStop(speakAck = false)
     }
 
+    private suspend fun ensureFallbackTtsReady(): Boolean {
+        if (isLocalFallbackTtsReady && localFallbackTts != null) return true
+        val existingDeferred = synchronized(fallbackTtsLock) { fallbackTtsInitDeferred }
+        if (existingDeferred != null) {
+            return withTimeoutOrNull(2500L) { existingDeferred.await() } ?: false
+        }
+
+        val deferred = CompletableDeferred<Boolean>()
+        synchronized(fallbackTtsLock) {
+            fallbackTtsInitDeferred = deferred
+        }
+
+        withContext(Dispatchers.Main) {
+            try {
+                if (localFallbackTts == null) {
+                    var createdTts: TextToSpeech? = null
+                    createdTts = TextToSpeech(applicationContext) { status ->
+                        val ok = status == TextToSpeech.SUCCESS
+                        isLocalFallbackTtsReady = ok
+                        if (ok) {
+                            runCatching {
+                                createdTts?.setAudioAttributes(
+                                    AudioAttributes.Builder()
+                                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                                        .build()
+                                )
+                            }
+                        }
+                        deferred.complete(ok)
+                    }
+                    localFallbackTts = createdTts
+                } else {
+                    isLocalFallbackTtsReady = true
+                    deferred.complete(true)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Android TextToSpeech fallback init error: ${e.message}")
+                deferred.complete(false)
+            }
+        }
+        return withTimeoutOrNull(2500L) { deferred.await() } ?: false
+    }
+
+    /**
+     * Built-in native Android TextToSpeech safety fallback ONLY when primary Male Edge-TTS (/api/tts)
+     * fails (e.g. HTTP 500 or unreachable VPS). Requests transient AudioFocus cleanly and abandons in finally.
+     */
+    private suspend fun speakWithAndroidFallbackTts(
+        text: String,
+        generationId: Long,
+        languageHint: String? = null
+    ): Boolean {
+        if (generationId != 0L && generationId != speechGenerationId.get()) return false
+        val clean = text.trim()
+        if (clean.isBlank()) return false
+
+        val reason = lastTtsErrorDiagnostic.ifBlank { "unavailable" }
+        val diagTrace = "TTS fallback: VPS /api/tts $reason"
+        Log.w(TAG, "$diagTrace — speaking via Android native TextToSpeech")
+        withContext(Dispatchers.Main) {
+            serviceListener?.onCommandTrace(diagTrace)
+            broadcastUiUpdate(commandTrace = diagTrace)
+        }
+
+        if (!ensureFallbackTtsReady()) return false
+        val tts = localFallbackTts ?: return false
+        if (generationId != 0L && generationId != speechGenerationId.get()) return false
+
+        val uttId = "jarvis_fb_${SystemClock.elapsedRealtime()}_${UUID.randomUUID().toString().take(6)}"
+        val completed = CompletableDeferred<Boolean>()
+        activeFallbackTtsCompletion = completed
+        isLocalFallbackTtsSpeaking = true
+        duckExternalAndLocalAudio(true)
+
+        return try {
+            withContext(Dispatchers.Main) {
+                val isFa = languageHint == "fa" || isPersianOrArabic(clean)
+                val targetLocale = when {
+                    isFa -> Locale("fa", "IR")
+                    languageHint == "de" -> Locale.GERMANY
+                    else -> Locale.UK
+                }
+                val res = tts.setLanguage(targetLocale)
+                if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    tts.setLanguage(if (isFa) Locale.US else Locale.US)
+                }
+                // Prefer male system voice if exposed by the device TTS engine
+                runCatching {
+                    val maleTokens = listOf("male", "iol", "iom", "rjs", "gba", "gbd", "tpd", "fard", "farid", "man")
+                    val matchingVoices = tts.voices?.filter {
+                        it.locale?.language.equals(targetLocale.language, ignoreCase = true)
+                    }.orEmpty()
+                    val preferredMale = matchingVoices.firstOrNull { v ->
+                        val low = v.name.lowercase(Locale.ROOT)
+                        maleTokens.any { low.contains(it) } && !low.contains("female")
+                    }
+                    if (preferredMale != null) {
+                        tts.voice = preferredMale
+                    }
+                }
+                tts.setPitch(0.92f)
+                tts.setSpeechRate(1.02f)
+                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId == uttId) completed.complete(true)
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId == uttId) completed.complete(false)
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId == uttId) completed.complete(false)
+                    }
+                })
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uttId)
+                }
+                startTtsWatchdog(generationId, 18_000L)
+                val queued = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, uttId)
+                if (queued != TextToSpeech.SUCCESS) {
+                    completed.complete(false)
+                }
+            }
+            withTimeoutOrNull(18_000L) { completed.await() } ?: false
+        } catch (e: Exception) {
+            Log.w(TAG, "speakWithAndroidFallbackTts error: ${e.message}")
+            false
+        } finally {
+            isLocalFallbackTtsSpeaking = false
+            if (activeFallbackTtsCompletion === completed) {
+                activeFallbackTtsCompletion = null
+            }
+            if (!isTtsSpeaking && (speechPipeline?.pendingCount() ?: 0) <= 0) {
+                duckExternalAndLocalAudio(false)
+            }
+        }
+    }
+
     private suspend fun playMp3Bytes(bytes: ByteArray, generationId: Long = 0L): Boolean = withContext(Dispatchers.Main) {
         if (generationId != 0L && generationId != speechGenerationId.get()) return@withContext false
         if (bytes.size <= 200) return@withContext false
 
+        duckExternalAndLocalAudio(true)
         val completed = CompletableDeferred<Boolean>()
         activePlaybackCompletion = completed
         try {
@@ -2919,7 +3088,7 @@ class JarvisVoiceService : Service() {
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                         .build()
                 )
                 setDataSource(InMemoryMediaDataSource(bytes))
@@ -2966,6 +3135,7 @@ class JarvisVoiceService : Service() {
                 Pair("Right away, sir.", "action_ack.mp3"),
                 Pair("All systems are online, sir.", "online_ack.mp3"),
                 Pair("Yes, sir?", "yes_sir.mp3"),
+                Pair("بله قربان؟", "yes_sir_fa_v2.mp3"),
                 Pair("بفرمایید قربان.", "yes_sir_fa.mp3"),
                 Pair("Flashlight on, sir.", "torch_on.mp3"),
                 Pair("Flashlight off, sir.", "torch_off.mp3"),
@@ -3157,6 +3327,12 @@ class JarvisVoiceService : Service() {
         } catch (_: Exception) {}
         audioRecord = null
         stopCurrentPlayback()
+        try {
+            localFallbackTts?.stop()
+            localFallbackTts?.shutdown()
+        } catch (_: Exception) {}
+        localFallbackTts = null
+        isLocalFallbackTtsReady = false
         releaseLocks()
         JarvisOverlayManager.instance?.destroy()
         super.onDestroy()

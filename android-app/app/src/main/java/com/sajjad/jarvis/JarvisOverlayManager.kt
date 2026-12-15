@@ -3,7 +3,10 @@ package com.sajjad.jarvis
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -22,6 +25,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import java.util.Locale
 
 /**
@@ -246,9 +250,11 @@ class JarvisOverlayManager(private val context: Context) {
 
     companion object {
         private const val TAG = "JarvisOverlayManager"
+        const val PREFS_NAME = "jarvis_settings"
         const val PREF_OVERLAY_ENABLED = "overlay_enabled"
         const val PREF_OVERLAY_PINNED = "overlay_pinned"
         const val PREF_PIN_HUD = "pin_floating_hud"
+        const val ACTION_OVERLAY_CONFIG_CHANGED = "com.sajjad.jarvis.OVERLAY_CONFIG_CHANGED"
 
         @Volatile
         var instance: JarvisOverlayManager? = null
@@ -256,6 +262,9 @@ class JarvisOverlayManager(private val context: Context) {
 
         @Volatile
         var isMainActivityForeground: Boolean = false
+
+        @Volatile
+        var isEnabled: Boolean = true
 
         fun init(context: Context): JarvisOverlayManager {
             val existing = instance
@@ -266,12 +275,14 @@ class JarvisOverlayManager(private val context: Context) {
         }
 
         fun readOverlayEnabled(context: Context): Boolean {
-            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            return prefs.getBoolean(PREF_OVERLAY_ENABLED, true)
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(PREF_OVERLAY_ENABLED, true)
+            isEnabled = enabled
+            return enabled
         }
 
         fun readOverlayPinned(context: Context): Boolean {
-            val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             return prefs.getBoolean(PREF_OVERLAY_PINNED, prefs.getBoolean(PREF_PIN_HUD, false))
         }
     }
@@ -294,13 +305,36 @@ class JarvisOverlayManager(private val context: Context) {
 
     private var isAttached = false
     private var currentLayoutFlags: Int = 0
+    private var configReceiverRegistered = false
 
     private val hideRunnable = Runnable {
         performAutoHide()
     }
 
+    private val configReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            val freshEnabled = readOverlayEnabled(context)
+            masterOverlayEnabled = freshEnabled
+            isEnabled = freshEnabled
+            if (!freshEnabled) {
+                detachImmediate()
+            } else {
+                syncPreferencesFromStorage()
+            }
+        }
+    }
+
     init {
         instance = this
+        isEnabled = masterOverlayEnabled
+        try {
+            val filter = IntentFilter().apply {
+                addAction(ACTION_OVERLAY_CONFIG_CHANGED)
+                addAction(JarvisVoiceService.ACTION_OVERLAY_SETTINGS_CHANGED)
+            }
+            ContextCompat.registerReceiver(context, configReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            configReceiverRegistered = true
+        } catch (_: Throwable) {}
     }
 
     private fun runOnMain(immediateIfMain: Boolean = true, block: () -> Unit) {
@@ -391,7 +425,9 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     fun isOverlayEnabled(): Boolean {
-        val enabled = readOverlayEnabled(context) && masterOverlayEnabled
+        val enabled = readOverlayEnabled(context)
+        masterOverlayEnabled = enabled
+        isEnabled = enabled
         if (enabled != stateMachine.overlayEnabled) {
             stateMachine.onOverlayEnabledChanged(enabled)
         }
@@ -560,6 +596,11 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     private fun applyAction(action: OverlayVisibilityStateMachine.OverlayAction) {
+        if (!readOverlayEnabled(context) || !isEnabled) {
+            stateMachine.onOverlayEnabledChanged(false)
+            detachWindowImmediateInternal()
+            return
+        }
         when (action) {
             OverlayVisibilityStateMachine.OverlayAction.SHOW -> showOverlayInternal()
             OverlayVisibilityStateMachine.OverlayAction.SCHEDULE_AUTO_HIDE -> scheduleAutoHideInternal(OverlayVisibilityStateMachine.STANDBY_AUTO_HIDE_MS)
@@ -572,20 +613,32 @@ class JarvisOverlayManager(private val context: Context) {
         mainHandler.removeCallbacks(hideRunnable)
         val view = overlayView
         if (view != null) {
-            view.animate().cancel()
+            runCatching { view.animate().cancel() }
             view.alpha = 0f
             view.translationY = 0f
             view.visibility = View.GONE
             if (isAttached) {
-                try {
+                val removedImmediate = runCatching {
                     windowManager?.removeViewImmediate(view)
-                } catch (_: Exception) {
-                    try {
-                        windowManager?.removeView(view)
-                    } catch (_: Exception) {}
+                }.isSuccess
+                if (!removedImmediate) {
+                    runCatching { windowManager?.removeView(view) }
                 }
-                isAttached = false
             }
+        }
+        isAttached = false
+        overlayView = null
+        orbView = null
+        subtitleText = null
+    }
+
+    fun detachImmediate() {
+        masterOverlayEnabled = false
+        isEnabled = false
+        stateMachine.onOverlayEnabledChanged(false)
+        mainHandler.removeCallbacks(hideRunnable)
+        runOnMain {
+            detachWindowImmediateInternal()
         }
     }
 
@@ -702,9 +755,17 @@ class JarvisOverlayManager(private val context: Context) {
 
     fun setMainActivityForeground(foreground: Boolean) {
         isMainActivityForeground = foreground
+        val enabledNow = readOverlayEnabled(context)
+        masterOverlayEnabled = enabledNow
+        isEnabled = enabledNow
+        if (!enabledNow) {
+            detachImmediate()
+            return
+        }
         runOnMain {
             val enabled = readOverlayEnabled(context)
             masterOverlayEnabled = enabled
+            isEnabled = enabled
             stateMachine.onOverlayEnabledChanged(enabled)
             isPinned()
             if (!enabled) {
@@ -715,9 +776,18 @@ class JarvisOverlayManager(private val context: Context) {
         }
     }
 
+    fun onBackgrounded() {
+        if (!readOverlayEnabled(context)) {
+            detachImmediate()
+            return
+        }
+        setMainActivityForeground(false)
+    }
+
     fun setOverlayEnabled(enabled: Boolean) {
         masterOverlayEnabled = enabled
-        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        isEnabled = enabled
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(PREF_OVERLAY_ENABLED, enabled).commit()
         runOnMain {
             isPinned()
@@ -731,14 +801,19 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     fun setPinned(pinned: Boolean) {
-        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
             .putBoolean(PREF_OVERLAY_PINNED, pinned)
             .putBoolean(PREF_PIN_HUD, pinned)
             .commit()
+        if (!readOverlayEnabled(context)) {
+            detachImmediate()
+            return
+        }
         runOnMain {
             val enabled = readOverlayEnabled(context)
             masterOverlayEnabled = enabled
+            isEnabled = enabled
             stateMachine.onOverlayEnabledChanged(enabled)
             if (!enabled) {
                 detachWindowImmediateInternal()
@@ -749,9 +824,17 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     fun syncPreferencesFromStorage() {
+        val enabledNow = readOverlayEnabled(context)
+        masterOverlayEnabled = enabledNow
+        isEnabled = enabledNow
+        if (!enabledNow) {
+            detachImmediate()
+            return
+        }
         runOnMain {
             val enabled = readOverlayEnabled(context)
             masterOverlayEnabled = enabled
+            isEnabled = enabled
             val pinned = readOverlayPinned(context)
             val action = stateMachine.onOverlayEnabledChanged(enabled)
             if (!enabled) {
@@ -763,14 +846,28 @@ class JarvisOverlayManager(private val context: Context) {
         }
     }
 
+    fun attach() {
+        if (!readOverlayEnabled(context)) {
+            detachImmediate()
+            return
+        }
+        showOverlay()
+    }
+
+    fun show() {
+        if (!readOverlayEnabled(context)) {
+            detachImmediate()
+            return
+        }
+        showOverlay()
+    }
+
     fun showOverlay() {
         val enabledNow = readOverlayEnabled(context)
         masterOverlayEnabled = enabledNow
+        isEnabled = enabledNow
         if (!enabledNow) {
-            runOnMain {
-                stateMachine.onOverlayEnabledChanged(false)
-                detachWindowImmediateInternal()
-            }
+            detachImmediate()
             return
         }
         runOnMain {
@@ -897,16 +994,15 @@ class JarvisOverlayManager(private val context: Context) {
     fun updateState(state: String, text: String? = null) {
         val enabledNow = readOverlayEnabled(context)
         masterOverlayEnabled = enabledNow
+        isEnabled = enabledNow
         if (!enabledNow) {
-            runOnMain {
-                stateMachine.onOverlayEnabledChanged(false)
-                detachWindowImmediateInternal()
-            }
+            detachImmediate()
             return
         }
         runOnMain {
             val freshEnabled = readOverlayEnabled(context)
             masterOverlayEnabled = freshEnabled
+            isEnabled = freshEnabled
             if (!freshEnabled) {
                 stateMachine.onOverlayEnabledChanged(false)
                 detachWindowImmediateInternal()
@@ -914,11 +1010,16 @@ class JarvisOverlayManager(private val context: Context) {
             }
             stateMachine.onOverlayEnabledChanged(true)
             isPinned()
+            val norm = state.trim().lowercase(Locale.ROOT)
             if (text != null && text.isNotBlank()) {
                 latestSubtitleText = text.trim()
                 subtitleText?.text = latestSubtitleText
+            } else if (OverlayVisibilityStateMachine.isStandbyState(norm) &&
+                (latestSubtitleText == "Listening..." || latestSubtitleText == "گوش می‌دهم...")
+            ) {
+                latestSubtitleText = "Standby"
+                subtitleText?.text = latestSubtitleText
             }
-            val norm = state.trim().lowercase(Locale.ROOT)
             val stateColor = when (norm) {
                 "listening", "listening_cmd", "active_conversation", "live_audio_listening" -> {
                     Color.parseColor("#00E5FF")
@@ -973,7 +1074,12 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     fun updateMicLevel(level: Float) {
-        if (!masterOverlayEnabled || !stateMachine.overlayEnabled) return
+        if (!readOverlayEnabled(context) || !masterOverlayEnabled || !stateMachine.overlayEnabled) {
+            if (!readOverlayEnabled(context)) {
+                detachImmediate()
+            }
+            return
+        }
         val view = overlayView ?: return
         if (view.visibility != View.VISIBLE || !stateMachine.onMicLevel()) return
         runOnMain {
@@ -988,17 +1094,12 @@ class JarvisOverlayManager(private val context: Context) {
     }
 
     fun destroy() {
+        if (configReceiverRegistered) {
+            runCatching { context.unregisterReceiver(configReceiver) }
+            configReceiverRegistered = false
+        }
         runOnMain {
-            mainHandler.removeCallbacks(hideRunnable)
-            try {
-                if (isAttached && overlayView != null) {
-                    windowManager?.removeView(overlayView)
-                    isAttached = false
-                }
-            } catch (_: Exception) {}
-            overlayView = null
-            orbView = null
-            subtitleText = null
+            detachWindowImmediateInternal()
         }
     }
 }

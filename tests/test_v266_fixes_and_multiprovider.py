@@ -298,8 +298,11 @@ def test_google_and_groq_route_to_provider_openai_compat_endpoints(isolated_v266
 
 def test_v266_static_ip_and_overlay_contracts():
     """No deprecated 104.252.175.159 references remain, new default 31.57.63.41 is wired, and HUD close X is removed."""
+    import re as _re
     gradle_text = (REPO_ROOT / "android-app" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-    assert 'versionName = "2.6.6"' in gradle_text
+    m_vc = _re.search(r"versionCode\s*=\s*(\d+)", gradle_text)
+    assert m_vc is not None and int(m_vc.group(1)) >= 38
+    assert 'versionName = "2.6.' in gradle_text
 
     server_cfg_text = (REPO_ROOT / "android-app" / "app" / "src" / "main" / "java" / "com" / "sajjad" / "jarvis" / "ServerConfig.kt").read_text(encoding="utf-8")
     assert "http://31.57.63.41:8765" in server_cfg_text

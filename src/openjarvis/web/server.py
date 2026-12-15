@@ -2127,10 +2127,12 @@ def _extract_discovery_credentials(
             bearer = auth_header[7:].strip()
             if bearer and not _is_masked_api_key(bearer):
                 key = bearer
+    prov_hint = (provider or request.headers.get("x-openjarvis-provider", "")).strip()
+    base_hint = (base_url or request.headers.get("x-openjarvis-base-url", "")).strip()
     if not key:
-        act_prov = (os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
+        act_prov = (prov_hint or os.environ.get("ACTIVE_PROVIDER") or "").strip().lower()
         if act_prov in ("google_ai_studio", "gemini"):
-            key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+            key = (os.environ.get("GEMINI_API_KEY") or "").strip()
         elif act_prov in ("groq", "xai", "openai", "custom"):
             key = (os.environ.get("OPENAI_API_KEY") or "").strip()
         else:
@@ -2140,8 +2142,6 @@ def _extract_discovery_credentials(
                 or os.environ.get("GEMINI_API_KEY")
                 or ""
             ).strip()
-    prov_hint = (provider or request.headers.get("x-openjarvis-provider", "")).strip()
-    base_hint = (base_url or request.headers.get("x-openjarvis-base-url", "")).strip()
     return key, prov_hint, base_hint
 
 

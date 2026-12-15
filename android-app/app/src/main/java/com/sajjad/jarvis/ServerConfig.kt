@@ -168,6 +168,10 @@ object ModelDiscoveryHelper {
         val payload = buildDiscoverRequestJson(cleanKey, refresh = true, verify = true)
         val headers = buildDiscoverHeaders(cleanKey)
 
+        var lastCode = 0
+        var lastOutcome: ModelDiscoveryOutcome? = null
+
+        // 1. Primary endpoint: POST /api/models/discover with X-OpenJarvis-Api-Key + JSON body
         var conn: HttpURLConnection? = null
         try {
             val u = URL("$base/api/models/discover")
@@ -182,12 +186,14 @@ object ModelDiscoveryHelper {
                 }
             }
             conn.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(payload) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            lastCode = conn.responseCode
+            val stream = if (lastCode in 200..299) conn.inputStream else conn.errorStream
             val respStr = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            return parseDiscoveryResponse(respStr, code, fallbackProv, fallbackLabel)
+            if (lastCode !in listOf(404, 405)) {
+                lastOutcome = parseDiscoveryResponse(respStr, lastCode, fallbackProv, fallbackLabel)
+            }
         } catch (e: Exception) {
-            return ModelDiscoveryOutcome(
+            lastOutcome = ModelDiscoveryOutcome(
                 ok = false,
                 provider = fallbackProv,
                 providerLabel = fallbackLabel,
@@ -195,6 +201,260 @@ object ModelDiscoveryHelper {
                 verifiedCount = 0,
                 models = emptyList(),
                 errorMessage = "Discovery failed: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+
+        // 2. Legacy VPS fallback: GET /api/models/free with X-OpenJarvis-Api-Key header + query param
+        if (lastOutcome == null && lastCode in listOf(404, 405)) {
+            var getConn: HttpURLConnection? = null
+            try {
+                val encKey = java.net.URLEncoder.encode(cleanKey, "UTF-8")
+                val encProv = java.net.URLEncoder.encode(fallbackProv, "UTF-8")
+                val qUrl = "$base/api/models/free?refresh=true&provider=$encProv" +
+                    if (cleanKey.isNotBlank()) "&api_key=$encKey" else ""
+                getConn = (URL(qUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    useCaches = false
+                    connectTimeout = 7000
+                    readTimeout = timeoutMs
+                    for ((hk, hv) in headers) {
+                        if (!hk.equals("Content-Type", ignoreCase = true)) {
+                            setRequestProperty(hk, hv)
+                        }
+                    }
+                }
+                val code = getConn.responseCode
+                val stream = if (code in 200..299) getConn.inputStream else getConn.errorStream
+                val respStr = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                lastOutcome = parseDiscoveryResponse(respStr, code, fallbackProv, fallbackLabel)
+            } catch (e: Exception) {
+                lastOutcome = ModelDiscoveryOutcome(
+                    ok = false,
+                    provider = fallbackProv,
+                    providerLabel = fallbackLabel,
+                    verified = false,
+                    verifiedCount = 0,
+                    models = emptyList(),
+                    errorMessage = "Discovery failed: ${e.message ?: e.javaClass.simpleName}"
+                )
+            } finally {
+                try { getConn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+
+        val outcome = lastOutcome ?: ModelDiscoveryOutcome(
+            ok = false,
+            provider = fallbackProv,
+            providerLabel = fallbackLabel,
+            verified = false,
+            verifiedCount = 0,
+            models = emptyList(),
+            errorMessage = "Discovery endpoint unreachable."
+        )
+
+        // 3. Strict anti-OpenRouter contamination guard:
+        // If user entered AIza... / gsk_... / xai-..., NEVER return OpenRouter ':free' lists!
+        val isExplicitNonOpenRouterKey = cleanKey.isNotBlank() && fallbackProv != "openrouter"
+        val contaminatedWithOpenRouter = isExplicitNonOpenRouterKey && (
+            outcome.provider == "openrouter" ||
+                outcome.models.any { it.id.endsWith(":free") || it.id == "openrouter/free" }
+            )
+
+        if (contaminatedWithOpenRouter || (isExplicitNonOpenRouterKey && !outcome.ok && lastCode in listOf(0, 404, 405))) {
+            return when (fallbackProv) {
+                "google_ai_studio" -> discoverGoogleAiStudioDirect(cleanKey, timeoutMs)
+                "groq" -> discoverOpenAiCompatDirect("groq", "Groq", "https://api.groq.com/openai/v1/models", cleanKey, timeoutMs)
+                else -> outcome.copy(
+                    ok = false,
+                    provider = fallbackProv,
+                    providerLabel = fallbackLabel,
+                    models = emptyList(),
+                    errorMessage = outcome.errorMessage ?: "Server returned mismatched provider ($fallbackLabel expected)."
+                )
+            }
+        }
+
+        return if (isExplicitNonOpenRouterKey) {
+            outcome.copy(provider = fallbackProv, providerLabel = fallbackLabel)
+        } else {
+            outcome
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun discoverGoogleAiStudioDirect(apiKey: String, timeoutMs: Int = 10000): ModelDiscoveryOutcome {
+        val k = apiKey.trim()
+        if (k.length < 12) {
+            return ModelDiscoveryOutcome(
+                ok = false,
+                provider = "google_ai_studio",
+                providerLabel = "Google AI Studio",
+                verified = false,
+                verifiedCount = 0,
+                models = emptyList(),
+                errorMessage = "Google AI Studio API key is too short."
+            )
+        }
+        var conn: HttpURLConnection? = null
+        try {
+            val enc = java.net.URLEncoder.encode(k, "UTF-8")
+            val u = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$enc")
+            conn = (u.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = 7000
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val respStr = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val root = try { MiniJsonParser(respStr).parseValue() as? Map<String, Any?> } catch (_: Exception) { null }
+            if (code !in 200..299) {
+                val errMap = root?.get("error") as? Map<String, Any?>
+                val msg = (errMap?.get("message") as? String)?.takeIf { it.isNotBlank() } ?: "Google API HTTP $code"
+                return ModelDiscoveryOutcome(
+                    ok = false,
+                    provider = "google_ai_studio",
+                    providerLabel = "Google AI Studio",
+                    verified = false,
+                    verifiedCount = 0,
+                    models = emptyList(),
+                    errorMessage = "Google AI Studio key error (HTTP $code): $msg"
+                )
+            }
+            val rawModels = root?.get("models") as? List<Any?> ?: emptyList()
+            val excludedTokens = listOf("embedding", "aqa", "imagen", "veo", "tts", "robotics", "computer-use", "bisheng")
+            val items = mutableListOf<DiscoveredModelItem>()
+            for (entry in rawModels) {
+                val map = entry as? Map<String, Any?> ?: continue
+                val methods = (map["supportedGenerationMethods"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList()
+                if ("generateContent" !in methods) continue
+                val rawName = (map["name"] as? String)?.trim() ?: ""
+                val mid = if (rawName.startsWith("models/")) rawName.removePrefix("models/") else rawName
+                if (mid.isBlank()) continue
+                val low = mid.lowercase()
+                if (excludedTokens.any { low.contains(it) }) continue
+                val disp = (map["displayName"] as? String)?.trim()?.ifBlank { mid } ?: mid
+                val inTok = (map["inputTokenLimit"] as? Number)?.toInt() ?: 1048576
+                val desc = (map["description"] as? String)?.trim() ?: "Google AI Studio ($mid)"
+                items.add(
+                    DiscoveredModelItem(
+                        id = mid,
+                        name = disp,
+                        contextLength = inTok,
+                        description = desc,
+                        provider = "google_ai_studio",
+                        verified = true,
+                        pricing = "free_tier"
+                    )
+                )
+            }
+            val sorted = items.sortedWith(compareBy({
+                val l = it.id.lowercase()
+                when {
+                    l == "gemini-2.5-flash" -> 0
+                    l.startsWith("gemini-2.5-flash-lite") -> 1
+                    l.startsWith("gemini-2.5-") -> 2
+                    l.startsWith("gemini-2.0-flash") -> 3
+                    l.startsWith("gemini-2.0-") -> 4
+                    else -> 5
+                }
+            }, { it.id }))
+            return ModelDiscoveryOutcome(
+                ok = sorted.isNotEmpty(),
+                provider = "google_ai_studio",
+                providerLabel = "Google AI Studio",
+                verified = sorted.isNotEmpty(),
+                verifiedCount = sorted.size,
+                models = sorted,
+                errorMessage = if (sorted.isEmpty()) "No chat-capable Gemini models found for this key." else null
+            )
+        } catch (e: Exception) {
+            return ModelDiscoveryOutcome(
+                ok = false,
+                provider = "google_ai_studio",
+                providerLabel = "Google AI Studio",
+                verified = false,
+                verifiedCount = 0,
+                models = emptyList(),
+                errorMessage = "Google AI Studio discovery error: ${e.message ?: e.javaClass.simpleName}"
+            )
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun discoverOpenAiCompatDirect(
+        provider: String,
+        providerLabel: String,
+        modelsEndpoint: String,
+        apiKey: String,
+        timeoutMs: Int
+    ): ModelDiscoveryOutcome {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(modelsEndpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = 7000
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val respStr = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            val root = try { MiniJsonParser(respStr).parseValue() as? Map<String, Any?> } catch (_: Exception) { null }
+            if (code !in 200..299) {
+                val errMap = root?.get("error") as? Map<String, Any?>
+                val msg = (errMap?.get("message") as? String)?.takeIf { it.isNotBlank() } ?: "$providerLabel HTTP $code"
+                return ModelDiscoveryOutcome(
+                    ok = false,
+                    provider = provider,
+                    providerLabel = providerLabel,
+                    verified = false,
+                    verifiedCount = 0,
+                    models = emptyList(),
+                    errorMessage = "$providerLabel key error (HTTP $code): $msg"
+                )
+            }
+            val rawData = root?.get("data") as? List<Any?> ?: emptyList()
+            val items = rawData.mapNotNull { entry ->
+                val map = entry as? Map<String, Any?> ?: return@mapNotNull null
+                val id = (map["id"] as? String)?.trim() ?: return@mapNotNull null
+                val ctx = (map["context_window"] as? Number)?.toInt() ?: 32768
+                DiscoveredModelItem(
+                    id = id,
+                    name = id,
+                    contextLength = ctx,
+                    description = "$providerLabel ($id)",
+                    provider = provider,
+                    verified = true,
+                    pricing = "free_tier"
+                )
+            }
+            return ModelDiscoveryOutcome(
+                ok = items.isNotEmpty(),
+                provider = provider,
+                providerLabel = providerLabel,
+                verified = items.isNotEmpty(),
+                verifiedCount = items.size,
+                models = items,
+                errorMessage = if (items.isEmpty()) "No models returned for $providerLabel." else null
+            )
+        } catch (e: Exception) {
+            return ModelDiscoveryOutcome(
+                ok = false,
+                provider = provider,
+                providerLabel = providerLabel,
+                verified = false,
+                verifiedCount = 0,
+                models = emptyList(),
+                errorMessage = "$providerLabel discovery error: ${e.message ?: e.javaClass.simpleName}"
             )
         } finally {
             try { conn?.disconnect() } catch (_: Exception) {}

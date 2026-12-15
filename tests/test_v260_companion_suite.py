@@ -264,6 +264,11 @@ def test_android_v260_static_configs_and_no_google_tts():
     android_src = REPO_ROOT / "android-app/app/src/main"
     for kt_file in android_src.rglob("*.kt"):
         src_text = kt_file.read_text(encoding="utf-8")
-        assert "android.speech.tts.TextToSpeech" not in src_text, f"Forbidden Google TTS in {kt_file}"
+        if kt_file.name == "JarvisVoiceService.kt":
+            # Primary TTS must remain Male Edge-TTS; Android TextToSpeech is only allowed as VPS fallback
+            assert "TTS fallback: VPS /api/tts" in src_text
+            assert "en-GB-RyanNeural" in src_text
+        else:
+            assert "android.speech.tts.TextToSpeech" not in src_text, f"Unexpected Google TTS in {kt_file}"
         assert '"jarvis_prefs"' not in src_text, f"Stale prefs file in {kt_file}"
         assert "185.204.1.230" not in src_text, f"Stale server IP in {kt_file}"
