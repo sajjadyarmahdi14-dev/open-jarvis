@@ -160,8 +160,8 @@ def test_clean_universal_payload_parity_with_test_connection(isolated_v264_env):
     assert seen_payloads[1]["max_tokens"] == 220
 
 
-def test_reasoning_content_fallback_and_deadline_rotation():
-    """Verify reasoning/reasoning_content extraction never crashes on None and timeout rotates fast within deadline."""
+def test_reasoning_content_ignored_never_leaks_internal_thoughts():
+    """Verify v2.6.9: reasoning/reasoning_content deltas are NEVER leaked to chat or TTS (only real content)."""
     assert safe_extract_message_content({"choices": [{"message": {"content": None}}]}) == ""
     assert (
         safe_extract_message_content(
@@ -176,15 +176,16 @@ def test_reasoning_content_fallback_and_deadline_rotation():
                 ]
             }
         )
-        == "The capital of France is Paris, sir."
+        == ""
     )
 
-    # Stream emits reasoning deltas only while content is None -> still recovers cleanly without rotating away
+    # Stream emits reasoning_content deltas only before real content -> internal reasoning MUST be suppressed!
     async def _run_reasoning_stream():
         def handler(request: httpx.Request) -> httpx.Response:
             sse = (
                 'data: {"choices":[{"delta":{"content":null,"reasoning":"Thinking carefully...\\n"},"finish_reason":null}]}\n\n'
-                'data: {"choices":[{"delta":{"reasoning_content":"Here is the concise answer, sir."},"finish_reason":"stop"}]}\n\n'
+                'data: {"choices":[{"delta":{"reasoning_content":"The user is asking a question. As J.A.R.V.I.S., I should answer."},"finish_reason":null}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"Here is the concise answer, sir."},"finish_reason":"stop"}]}\n\n'
                 "data: [DONE]\n\n"
             )
             return httpx.Response(200, content=sse.encode("utf-8"))

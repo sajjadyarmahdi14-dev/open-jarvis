@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import com.sajjad.jarvis.security.JarvisDeviceAdminReceiver
 import com.sajjad.jarvis.security.SecurityProtocolEngine
+import com.sajjad.jarvis.router.domains.UtilityDomain
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -890,10 +891,13 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                 val spokenSentenceList = mutableListOf<String>()
                 val chatImages = mutableListOf<ChatImage>()
 
+                val (clientTimeStr, clientTimezoneId) = UtilityDomain.formatClientClockHeaders(applicationContext)
                 val streamReqBuilder = Request.Builder()
                     .url("$server/api/chat/stream")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .addHeader("Accept", "application/x-ndjson, text/event-stream, application/json")
+                    .addHeader("X-Client-Time", clientTimeStr)
+                    .addHeader("X-Client-Timezone", clientTimezoneId)
                 if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
                     streamReqBuilder.addHeader("X-OpenJarvis-Model", currentModel)
                 }
@@ -1006,6 +1010,8 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                     .url("$server/api/chat")
                     .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .addHeader("Accept", "application/json")
+                    .addHeader("X-Client-Time", clientTimeStr)
+                    .addHeader("X-Client-Timezone", clientTimezoneId)
                 if (currentModel.isNotBlank() && currentModel != "openrouter/free") {
                     reqBuilder.addHeader("X-OpenJarvis-Model", currentModel)
                 }
@@ -1983,6 +1989,9 @@ private fun JarvisSettingsDialog(
     }
     var briefingCityText by remember {
         mutableStateOf(prefs.getString(DailyBriefingEngine.PREF_BRIEFING_CITY, "Tehran") ?: "Tehran")
+    }
+    var timezoneText by remember {
+        mutableStateOf(prefs.getString(UtilityDomain.PREF_TIMEZONE, UtilityDomain.DEFAULT_TIMEZONE_ID) ?: UtilityDomain.DEFAULT_TIMEZONE_ID)
     }
     var watchdogBatHighEnabled by remember {
         mutableStateOf(prefs.getBoolean(ProactiveWatchdog.PREF_WATCHDOG_BATTERY_HIGH, true))
@@ -3157,6 +3166,26 @@ private fun JarvisSettingsDialog(
                     )
                 }
 
+                // Preferred Clock Timezone
+                Column {
+                    Text(text = "Clock Timezone (default Asia/Tehran)", color = TextSecondary, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = timezoneText,
+                        onValueChange = { timezoneText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = { Text("Asia/Tehran", color = TextSecondary.copy(alpha = 0.5f), fontSize = 12.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = CyanNeon,
+                            unfocusedBorderColor = CyanNeon.copy(alpha = 0.4f),
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary,
+                            cursorColor = CyanNeon
+                        )
+                    )
+                }
+
                 // Proactive Watchdog Toggles
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3288,6 +3317,7 @@ private fun JarvisSettingsDialog(
                             .putString(FakeCallActivity.PREF_FAKE_CALL_CALLER, fakeCallCallerName.trim())
                             .putBoolean(DailyBriefingEngine.PREF_AUTO_MORNING_BRIEFING, autoMorningBriefingEnabled)
                             .putString(DailyBriefingEngine.PREF_BRIEFING_CITY, briefingCityText.trim().ifBlank { "Tehran" })
+                            .putString(UtilityDomain.PREF_TIMEZONE, timezoneText.trim().ifBlank { UtilityDomain.DEFAULT_TIMEZONE_ID })
                             .putBoolean(ProactiveWatchdog.PREF_WATCHDOG_BATTERY_HIGH, watchdogBatHighEnabled)
                             .putInt(ProactiveWatchdog.PREF_WATCHDOG_BATTERY_HIGH_THRESHOLD, watchdogBatHighThresh)
                             .putBoolean(ProactiveWatchdog.PREF_WATCHDOG_BATTERY_LOW, watchdogBatLowEnabled)

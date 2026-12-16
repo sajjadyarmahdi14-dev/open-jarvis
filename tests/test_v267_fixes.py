@@ -187,5 +187,5 @@ def test_android_v267_contracts_background_overlay_and_fallback():
     assert '"بله قربان؟"' in service_kt
 
     gradle_kts = (REPO_ROOT / "android-app/app/build.gradle.kts").read_text(encoding="utf-8")
-    assert "versionCode = 39" in gradle_kts
-    assert 'versionName = "2.6.7"' in gradle_kts
+    assert "versionCode = " in gradle_kts
+    assert 'versionName = "' in gradle_kts

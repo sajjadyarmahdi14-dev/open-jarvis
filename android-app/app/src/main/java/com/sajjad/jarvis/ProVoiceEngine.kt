@@ -69,11 +69,40 @@ class ProVoiceEngine(
 
         const val HARD_STALE_TTL_MS = 20000L
         const val ZERO_PCM_RECOVERY_MS = 1500L
-        const val BARGE_IN_PRE_ROLL_MS = 500
+        const val BARGE_IN_PRE_ROLL_MS = 1500
+        const val BARGE_IN_PRE_ROLL_SAMPLES = (SAMPLE_RATE * BARGE_IN_PRE_ROLL_MS) / 1000 // 24000 shorts (1.5s rolling pre-roll)
         const val BARGE_IN_MIN_CAPTURE_MS = 1100L
         const val BARGE_IN_MAX_CAPTURE_MS = 2200L
         const val BARGE_IN_TAIL_FLUSH_MS = 150L
         const val PREF_ALLOW_VOICE_BARGE_IN = "allow_voice_barge_in"
+
+        fun hasSpeechEnergy(pcmData: ByteArray, minPeak: Int = 60, minRms: Double = 10.0): Boolean {
+            if (pcmData.size < 4) return false
+            val count = pcmData.size / 2
+            var sumSq = 0.0
+            var peak = 0
+            for (i in 0 until count) {
+                val low = pcmData[i * 2].toInt() and 0xFF
+                val high = pcmData[i * 2 + 1].toInt()
+                val s = ((high shl 8) or low).toShort().toInt()
+                val absVal = Math.abs(s)
+                if (absVal > peak) peak = absVal
+                sumSq += (s * s).toDouble()
+            }
+            val rms = Math.sqrt(sumSq / count)
+            return peak >= minPeak && rms >= minRms
+        }
+
+        fun shouldEmitSttDiagnostic(error: String?, isDirectTap: Boolean): Boolean {
+            if (isDirectTap) return true
+            val cleanErr = error?.trim().orEmpty()
+            if (cleanErr.isBlank()) return false
+            val low = cleanErr.lowercase(Locale.ROOT)
+            val isNoSpeechNoise = low.contains("no speech detected") ||
+                low.contains("empty") ||
+                low == "no_speech"
+            return !isNoSpeechNoise
+        }
 
         /**
          * Peak-normalize 16-bit signed PCM audio before STT (Fix 2: 2).
@@ -349,7 +378,7 @@ class ProVoiceEngine(
         private val LEADING_WAKE_PREFIXES = listOf(
             "hey jarvis", "hi jarvis", "ok jarvis", "okay jarvis", "hello jarvis", "dear jarvis",
             "هی جارویس", "سلام جارویس", "ای جارویس", "آقای جارویس",
-            "jarvis", "jervis", "javis", "garvis", "charvis", "jarvish", "jarvez", "travis",
+            "jarvis", "jervis", "javis", "garvis", "charvis", "jarvish", "jarviz", "jarvez", "travis",
             "جارویس", "جرویس", "چارویس", "چرویس", "جارویز", "جرویز", "جاروویس", "جاربیس", "دارویس", "یارویس", "جارو بیس", "چاویس", "سرویس"
         )
         private val GREETING_ONLY_PREFIXES = setOf("hey", "hi", "ok", "okay", "hello", "dear", "هی", "سلام", "ای")
@@ -451,16 +480,16 @@ class ProVoiceEngine(
         }
 
         private val BARGE_IN_WAKE_TOKENS = setOf(
-            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarvez",
+            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarviz", "jarvez",
             "جارویس", "جارویش", "جارویز", "جرویس", "جرویز", "چارویس", "چرویس"
         )
         private val BARGE_IN_WAKE_PREFIXES = listOf(
             "hey jarvis", "hi jarvis", "ok jarvis", "okay jarvis", "hello jarvis",
             "هی جارویس", "سلام جارویس", "ای جارویس",
-            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarvez",
+            "jarvis", "jervis", "garvis", "charvis", "jarvish", "jarviz", "jarvez",
             "جارویس", "جارویش", "جارویز", "جرویس", "جرویز", "چارویس", "چرویس"
         )
-        private val SELF_ECHO_WAKE_REGEX = Regex("(?:\\b(?:jarvis|jervis|jarvish)\\b|جارویس|جارویش|جرویس|چارویس)", RegexOption.IGNORE_CASE)
+        private val SELF_ECHO_WAKE_REGEX = Regex("(?:\\b(?:jarvis|jervis|jarvish|jarviz)\\b|جارویس|جارویش|جارویز|جرویس|جرویز|چارویس)", RegexOption.IGNORE_CASE)
 
         fun containsSelfEchoWakeLiteral(spokenText: String): Boolean {
             if (spokenText.isBlank()) return false
@@ -520,7 +549,7 @@ class ProVoiceEngine(
             }
 
             // Explicit canonical Jarvis appeared anywhere in a multi-word spoken interruption
-            val explicitMatch = Regex("(?:\\bjarvis\\b|\\bjarvish\\b|جارویس|جارویش)", RegexOption.IGNORE_CASE).find(trimmed)
+            val explicitMatch = Regex("(?:\\b(?:jarvis|jarvish|jarviz|jarvez)\\b|جارویس|جارویش|جارویز|جرویز)", RegexOption.IGNORE_CASE).find(trimmed)
             if (explicitMatch != null) {
                 val after = trimmed.substring(explicitMatch.range.last + 1)
                     .trimStart(',', '.', '!', '?', ':', '،', '؛', ' ')
@@ -576,7 +605,7 @@ class ProVoiceEngine(
 
                 if (!hasHeadphones && containsSelfEchoWakeLiteral(currentlySpokenText) && !isCapturingCandidate) {
                     onsetChunks = 0
-                    playbackBaselineRms = (playbackBaselineRms * 0.85 + filteredRms * 0.15).coerceIn(60.0, 2600.0)
+                    playbackBaselineRms = (playbackBaselineRms * 0.85 + filteredRms * 0.15).coerceIn(60.0, 1400.0)
                     return StepAction.SuppressedSelfEcho
                 }
 
@@ -584,11 +613,11 @@ class ProVoiceEngine(
                     val triggerThreshold = if (hasHeadphones) {
                         maxOf(ambientNoiseFloor * 1.35 + 65.0, 140.0)
                     } else {
-                        val speakerThreshold = maxOf(playbackBaselineRms * 1.45 + 120.0, 380.0)
-                        val dipThreshold = if (playbackBaselineRms < 220.0) 260.0 else Double.MAX_VALUE
+                        val speakerThreshold = maxOf(playbackBaselineRms * 1.25 + 80.0, 260.0)
+                        val dipThreshold = if (playbackBaselineRms < 220.0) 245.0 else Double.MAX_VALUE
                         minOf(speakerThreshold, dipThreshold)
                     }
-                    val requiredChunks = if (hasHeadphones) 2 else 3 // 100ms headphones, 150ms loudspeaker (>= 120ms)
+                    val requiredChunks = 2 // 100ms fast speech onset detection in both headphone and loudspeaker modes
 
                     if (filteredRms > triggerThreshold) {
                         onsetChunks++
@@ -602,7 +631,7 @@ class ProVoiceEngine(
                     } else {
                         onsetChunks = maxOf(0, onsetChunks - 1)
                         if (!hasHeadphones) {
-                            playbackBaselineRms = (playbackBaselineRms * 0.88 + filteredRms * 0.12).coerceIn(60.0, 2600.0)
+                            playbackBaselineRms = (playbackBaselineRms * 0.88 + filteredRms * 0.12).coerceIn(60.0, 1400.0)
                         }
                     }
                     return StepAction.None
@@ -821,6 +850,7 @@ class ProVoiceEngine(
         private set
     @Volatile private var forceRebuildRequested: Boolean = false
     @Volatile private var postBargeInEchoDrainUntilMs: Long = 0L
+    @Volatile private var lastSpeakingStateAtMs: Long = 0L
     private val bargeInVerificationInFlight = AtomicBoolean(false)
 
     private var audioRecord: AudioRecord? = null
@@ -843,8 +873,9 @@ class ProVoiceEngine(
     @Volatile var isDirectTapToTalk: Boolean = false
         private set
 
-    // Ring buffer for pre-roll speech capture (never miss wake word onset)
+    // Ring buffers for pre-roll speech capture (700ms standby VAD + 1.5s barge-in pre-roll window)
     private val preRollBuffer = JarvisVoiceService.ShortRingBuffer(PRE_ROLL_SAMPLES)
+    private val bargeInPreRollBuffer = JarvisVoiceService.ShortRingBuffer(BARGE_IN_PRE_ROLL_SAMPLES)
     private val utteranceStream = ByteArrayOutputStream()
     private val bargeInCandidateStream = ByteArrayOutputStream()
     private val vadStateMachine = VadCaptureStateMachine()
@@ -921,6 +952,7 @@ class ProVoiceEngine(
         vadStateMachine.reset()
         utteranceStream.reset()
         preRollBuffer.clear()
+        bargeInPreRollBuffer.clear()
         bargeInMonitor.reset()
         bargeInCandidateStream.reset()
         isUtteranceInProgress.set(false)
@@ -1019,6 +1051,7 @@ class ProVoiceEngine(
         if (isSpeaking) {
             cooldownJob?.cancel()
             cooldownJob = null
+            lastSpeakingStateAtMs = SystemClock.elapsedRealtime()
             // Keep mic actively reading in SPEAKING_BARGE_IN mode instead of dead-muting!
             isMicGated.set(false)
             bargeInMonitor.reset()
@@ -1215,6 +1248,7 @@ class ProVoiceEngine(
                             (currentState != EngineState.SPEAKING && isUserTurnInFlight())
                         ) {
                             preRollBuffer.clear()
+                            bargeInPreRollBuffer.clear()
                             utteranceStream.reset()
                             vadStateMachine.reset()
                             bargeInMonitor.reset()
@@ -1230,6 +1264,7 @@ class ProVoiceEngine(
 
                         // Active SPEAKING_BARGE_IN monitoring: listen for "Jarvis" / "جارویس" without AEC gain squashing!
                         if (currentState == EngineState.SPEAKING) {
+                            lastSpeakingStateAtMs = now
                             utteranceStream.reset()
                             vadStateMachine.reset()
                             isUtteranceInProgress.set(false)
@@ -1247,7 +1282,7 @@ class ProVoiceEngine(
                                 when (bargeAction) {
                                     SpeakingBargeInMonitor.StepAction.SpeechSpikeOnset -> {
                                         bargeInCandidateStream.reset()
-                                        bargeInCandidateStream.write(preRollBuffer.toByteArray())
+                                        bargeInCandidateStream.write(bargeInPreRollBuffer.toByteArray())
                                         bargeInCandidateStream.write(shortsToBytes(captureSamples, readCount))
                                     }
                                     is SpeakingBargeInMonitor.StepAction.CaptureReady -> {
@@ -1262,11 +1297,13 @@ class ProVoiceEngine(
                                             bargeInCandidateStream.write(shortsToBytes(captureSamples, readCount))
                                         } else {
                                             preRollBuffer.write(captureSamples, readCount)
+                                            bargeInPreRollBuffer.write(captureSamples, readCount)
                                         }
                                     }
                                 }
                             } else {
                                 preRollBuffer.clear()
+                                bargeInPreRollBuffer.clear()
                                 bargeInCandidateStream.reset()
                             }
                             continue
@@ -1337,6 +1374,7 @@ class ProVoiceEngine(
                             VadCaptureStateMachine.StepAction.None -> {
                                 if (!vadStateMachine.isCapturing) {
                                     preRollBuffer.write(captureSamples, readCount)
+                                    bargeInPreRollBuffer.write(captureSamples, readCount)
                                 }
                             }
                         }
@@ -1370,6 +1408,10 @@ class ProVoiceEngine(
 
     private fun verifySpeakingBargeInAsync(pcmSnippet: ByteArray) {
         if (pcmSnippet.size < SAMPLE_RATE * 2 * 0.4) return
+        if (!hasSpeechEnergy(pcmSnippet, minPeak = 60, minRms = 10.0)) {
+            Log.d(TAG, "Ignoring near-zero/silent PCM snippet during SPEAKING barge-in check")
+            return
+        }
         if (!bargeInVerificationInFlight.compareAndSet(false, true)) return
 
         val createdAtMs = System.currentTimeMillis()
@@ -1388,8 +1430,10 @@ class ProVoiceEngine(
                     return@launch
                 }
 
-                // Still suppress if TTS happened to just change state unless still speaking
-                if (currentState != EngineState.SPEAKING) return@launch
+                // Allow confirmation if still SPEAKING or within 1.5s tail window (in case chunk just transitioned)
+                val withinSpeakingWindow = currentState == EngineState.SPEAKING ||
+                    (SystemClock.elapsedRealtime() - lastSpeakingStateAtMs <= 1500L)
+                if (!withinSpeakingWindow) return@launch
 
                 val isFa = transcript.any { it in '\u0600'..'\u06FF' }
                 Log.i(TAG, "LIVE WAKE BARGE-IN CONFIRMED during SPEAKING: '$transcript' (cmd='${parsed.commandText}')")
@@ -1445,14 +1489,17 @@ class ProVoiceEngine(
             val isFa = transcript.any { it in '\u0600'..'\u06FF' }
 
             if (transcript.isBlank()) {
+                val emitToUi = shouldEmitSttDiagnostic(sttRes.error, isDirectTap)
                 val diagMsg = if (!sttRes.error.isNullOrBlank()) {
                     "STT err: ${sttRes.error} ($durStr)"
                 } else {
                     "STT empty ($durStr)"
                 }
-                Log.i(TAG, "No speech transcribed from captured utterance: $diagMsg (url=$serverUrl)")
+                Log.i(TAG, "No speech transcribed from captured utterance: $diagMsg (url=$serverUrl, emitToUi=$emitToUi)")
                 scope.launch(Dispatchers.Main) {
-                    listener.onSttDiagnostic(diagMsg)
+                    if (emitToUi) {
+                        listener.onSttDiagnostic(diagMsg)
+                    }
                     listener.onSttEmpty()
                 }
                 val isConv = SystemClock.elapsedRealtime() < activeConversationUntil

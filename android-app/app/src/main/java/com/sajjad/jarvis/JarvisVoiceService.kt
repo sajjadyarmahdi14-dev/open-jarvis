@@ -141,9 +141,9 @@ object JarvisHttpClient {
             .connectionPool(ttsPool)
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(6500, TimeUnit.MILLISECONDS)
             .writeTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(7500, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -844,6 +844,11 @@ class JarvisVoiceService : Service() {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
         val activeModel = getActiveModel()
+        val (clientTimeStr, clientTimezoneId) = com.sajjad.jarvis.router.domains.UtilityDomain.formatClientClockHeaders(applicationContext)
+        reqBuilder.addHeader("X-Client-Time", clientTimeStr)
+        reqBuilder.addHeader("X-Client-Timezone", clientTimezoneId)
+        bodyJson.put("client_time", clientTimeStr)
+        bodyJson.put("client_timezone", clientTimezoneId)
         if (activeModel.isNotBlank()) {
             bodyJson.put("model", activeModel)
             reqBuilder.addHeader("X-OpenJarvis-Model", activeModel)
@@ -859,6 +864,11 @@ class JarvisVoiceService : Service() {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
         val activeModel = getActiveModel()
+        val (clientTimeStr, clientTimezoneId) = com.sajjad.jarvis.router.domains.UtilityDomain.formatClientClockHeaders(applicationContext)
+        conn.setRequestProperty("X-Client-Time", clientTimeStr)
+        conn.setRequestProperty("X-Client-Timezone", clientTimezoneId)
+        bodyJson.put("client_time", clientTimeStr)
+        bodyJson.put("client_timezone", clientTimezoneId)
         if (activeModel.isNotBlank()) {
             bodyJson.put("model", activeModel)
             conn.setRequestProperty("X-OpenJarvis-Model", activeModel)
@@ -2683,7 +2693,7 @@ class JarvisVoiceService : Service() {
             maxConcurrentPrefetch = 2,
             bufferCapacity = 4,
             finalCooldownMs = ProVoiceEngine.POST_SPEECH_COOLDOWN_MS,
-            fetchTimeoutMs = 8_500L,
+            fetchTimeoutMs = 15_500L,
             fallbackPlayer = { text, generationId, languageHint ->
                 speakWithAndroidFallbackTts(text, generationId, languageHint)
             },
@@ -2721,8 +2731,9 @@ class JarvisVoiceService : Service() {
     }
 
     private fun cleanTextForSpeech(text: String): String {
-        var clean = text.replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-        clean = clean.replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+        var clean = text.replace(Regex("<think(?:ing)?\\b[^>]*>[\\s\\S]*?</think(?:ing)?>", RegexOption.IGNORE_CASE), "")
+        clean = clean.replace(Regex("<thought\\b[^>]*>[\\s\\S]*?</thought>", RegexOption.IGNORE_CASE), "")
+        clean = clean.replace(Regex("<(?:think(?:ing)?|thought)\\b[^>]*>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
         clean = clean.replace(Regex("```[\\s\\S]*?```"), "")
         clean = clean.replace(Regex("`[^`]+`"), "")
         // Replace markdown links: [label](https://...) -> label (or empty if photo/image label)
@@ -2827,7 +2838,7 @@ class JarvisVoiceService : Service() {
             } catch (_: Exception) {}
         }
 
-        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient (strict 8s callTimeout)
+        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient (6.5s read timeout + 1 automatic fast retry)
         lastTtsErrorDiagnostic = ""
         val rate = if (voice == "fa-IR-FaridNeural" || voice == "de-DE-ConradNeural") "+0%" else "+5%"
         val pitch = "-2Hz"
@@ -2835,58 +2846,70 @@ class JarvisVoiceService : Service() {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
         val apiKey = prefs.getString("api_key", "") ?: ""
 
-        var activeCall: Call? = null
-        try {
-            val reqObj = JSONObject().apply {
-                put("text", clean)
-                put("voice", voice)
-                put("rate", rate)
-                put("pitch", pitch)
-                if (!languageHint.isNullOrBlank()) {
-                    put("language", languageHint)
-                }
-            }
-            val reqBuilder = Request.Builder()
-                .url("$server/api/tts")
-                .post(reqObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .addHeader("Accept", "audio/mpeg")
-            if (apiKey.isNotBlank()) {
-                reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-            }
-
-            val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
-            activeCall = call
-            activeTtsPrefetchCalls.add(call)
-
-            call.execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val bytes = resp.body?.bytes()
-                    if (bytes != null && bytes.size > 200) {
-                        lastTtsErrorDiagnostic = ""
-                        scope.launch(Dispatchers.IO) {
-                            try {
-                                cachedFile.writeBytes(bytes)
-                                pruneTtsCache(ttsDir, maxFiles = 100)
-                            } catch (_: Exception) {}
+        val fetchedBytes = TtsRetryHelper.fetchWithRetry(
+            maxAttempts = 2,
+            retryDelayMs = 400L,
+            isCancelled = { generationId != 0L && generationId != speechGenerationId.get() },
+            attemptBlock = { _ ->
+                var activeCall: Call? = null
+                try {
+                    val reqObj = JSONObject().apply {
+                        put("text", clean)
+                        put("voice", voice)
+                        put("rate", rate)
+                        put("pitch", pitch)
+                        if (!languageHint.isNullOrBlank()) {
+                            put("language", languageHint)
                         }
-                        return@withContext bytes
-                    } else {
-                        lastTtsErrorDiagnostic = "Empty audio payload"
                     }
-                } else {
-                    lastTtsErrorDiagnostic = "HTTP ${resp.code}"
-                    Log.w(TAG, "POST $server/api/tts returned HTTP ${resp.code}")
+                    val reqBuilder = Request.Builder()
+                        .url("$server/api/tts")
+                        .post(reqObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .addHeader("Accept", "audio/mpeg")
+                    if (apiKey.isNotBlank()) {
+                        reqBuilder.addHeader("Authorization", "Bearer $apiKey")
+                    }
+
+                    val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
+                    activeCall = call
+                    activeTtsPrefetchCalls.add(call)
+
+                    call.execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes()
+                            if (bytes != null && bytes.size > 200) {
+                                lastTtsErrorDiagnostic = ""
+                                return@fetchWithRetry bytes
+                            } else {
+                                lastTtsErrorDiagnostic = "Empty audio payload"
+                            }
+                        } else {
+                            lastTtsErrorDiagnostic = "HTTP ${resp.code}"
+                            Log.w(TAG, "POST $server/api/tts returned HTTP ${resp.code}")
+                        }
+                        null
+                    }
+                } catch (e: Exception) {
+                    if (activeCall?.isCanceled() == true) {
+                        throw CancellationException("TTS prefetch canceled")
+                    }
+                    lastTtsErrorDiagnostic = e.message?.take(36) ?: e.javaClass.simpleName
+                    Log.w(TAG, "POST $server/api/tts error: ${e.message}")
+                    null
+                } finally {
+                    activeCall?.let { activeTtsPrefetchCalls.remove(it) }
                 }
-                Unit
             }
-        } catch (e: Exception) {
-            if (activeCall?.isCanceled() == true) {
-                return@withContext null
+        )
+
+        if (fetchedBytes != null && fetchedBytes.size > 200) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    cachedFile.writeBytes(fetchedBytes)
+                    pruneTtsCache(ttsDir, maxFiles = 100)
+                } catch (_: Exception) {}
             }
-            lastTtsErrorDiagnostic = e.message?.take(36) ?: e.javaClass.simpleName
-            Log.w(TAG, "POST $server/api/tts error: ${e.message}")
-        } finally {
-            activeCall?.let { activeTtsPrefetchCalls.remove(it) }
+            return@withContext fetchedBytes
         }
 
         Log.e(TAG, "Failed to fetch Edge-TTS audio for '$clean' ($lastTtsErrorDiagnostic)")
@@ -3132,6 +3155,7 @@ class JarvisVoiceService : Service() {
         scope.launch(Dispatchers.IO) {
             val phrases = listOf(
                 Pair("At your service, sir. I'm listening.", "wake_ack.mp3"),
+                Pair("At your service, sir.", "wake_ack_short.mp3"),
                 Pair("Right away, sir.", "action_ack.mp3"),
                 Pair("All systems are online, sir.", "online_ack.mp3"),
                 Pair("Yes, sir?", "yes_sir.mp3"),

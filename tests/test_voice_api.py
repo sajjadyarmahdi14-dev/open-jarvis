@@ -322,14 +322,14 @@ def test_conversational_greetings_and_time_fast_path():
         assert d.get("fast_path") is True
         assert "در خدمت شما هستم قربان" in d["response"]
 
-    # 3. Time queries
+    # 3. Time queries (Tehran timezone default in v2.6.9)
     r_time_en = client.post("/api/chat", json={"message": "what time is it"})
     assert r_time_en.status_code == 200
-    assert "It is currently" in r_time_en.json()["response"]
+    assert "Tehran time" in r_time_en.json()["response"]
 
     r_time_fa = client.post("/api/chat", json={"message": "ساعت چنده"})
     assert r_time_fa.status_code == 200
-    assert "ساعت هم‌اکنون" in r_time_fa.json()["response"]
+    assert "به وقت تهران" in r_time_fa.json()["response"]
 
     # 4. Date queries
     r_date_en = client.post("/api/chat", json={"message": "what date is today"})
@@ -417,7 +417,7 @@ def test_vad_utterance_wake_word_and_commands(monkeypatch):
         assert r4.status_code == 200
         d4 = r4.json()
         assert d4["status"] == "executed"
-        assert "It is currently" in d4["response"]
+        assert "Tehran time" in d4["response"]
 
     # 5. Phonetic wake word ("javis") -> triggers wake
     _voice_session["state"] = "STANDBY"
@@ -542,11 +542,10 @@ def test_torch_wake_word_stripping_and_clean_tts():
     text1 = "<think>Let me reason about this.</think>The weather is sunny, sir."
     assert _clean_tts_response(text1) == "The weather is sunny, sir."
 
-    # 3. _clean_tts_response handles unclosed think tag (token exhaustion)
+    # 3. _clean_tts_response suppresses unclosed think/thought tags completely (zero reasoning leak!)
     text2 = "<think>I am continuing to think deeply about physics"
-    # Should fall back to the last sentence in think block
     clean2 = _clean_tts_response(text2)
-    assert len(clean2) > 0
+    assert clean2 == ""
     assert "<think>" not in clean2
 
 

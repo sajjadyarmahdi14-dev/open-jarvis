@@ -32,6 +32,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.regex.Pattern
 import kotlin.math.roundToInt
 
@@ -54,7 +55,111 @@ import kotlin.math.roundToInt
 object UtilityDomain {
 
     private const val TAG = "UtilityDomain"
+    const val PREF_TIMEZONE = "timezone"
+    const val DEFAULT_TIMEZONE_ID = "Asia/Tehran"
     private val scope = CoroutineScope(Dispatchers.IO)
+
+    fun resolveTimeZoneFromPrefs(tzPref: String?, cityPref: String?): TimeZone {
+        val tzTrim = tzPref?.trim().orEmpty()
+        if (tzTrim.isNotEmpty()) {
+            return if (tzTrim.equals("device", ignoreCase = true) ||
+                tzTrim.equals("local", ignoreCase = true) ||
+                tzTrim.equals("auto", ignoreCase = true)
+            ) {
+                TimeZone.getDefault()
+            } else {
+                TimeZone.getTimeZone(tzTrim)
+            }
+        }
+        val cityTrim = cityPref?.trim().orEmpty()
+        if (cityTrim.isEmpty() || cityTrim.equals("Tehran", ignoreCase = true) || cityTrim.contains("تهران")) {
+            return TimeZone.getTimeZone(DEFAULT_TIMEZONE_ID)
+        }
+        return TimeZone.getDefault()
+    }
+
+    fun resolveConfiguredTimeZone(context: Context): TimeZone {
+        val prefs = runCatching {
+            context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        }.getOrNull()
+        val tzPref = prefs?.getString(PREF_TIMEZONE, null)
+        val cityPref = prefs?.getString("briefing_city", "Tehran")
+        return resolveTimeZoneFromPrefs(tzPref, cityPref)
+    }
+
+    fun formatClientClockHeaders(context: Context): Pair<String, String> {
+        val tz = resolveConfiguredTimeZone(context)
+        val sdf = SimpleDateFormat("EEEE, yyyy-MM-dd HH:mm:ss z", Locale.US).apply {
+            timeZone = tz
+        }
+        return Pair(sdf.format(Date()), tz.id)
+    }
+
+    internal fun toPersianDigits(value: Int): String {
+        val persianDigits = charArrayOf('۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹')
+        return value.toString().map { ch ->
+            if (ch in '0'..'9') persianDigits[ch - '0'] else ch
+        }.joinToString("")
+    }
+
+    internal fun isTimeQuery(lower: String, norm: String): Boolean {
+        val isAlarmOrTimer = lower.contains("alarm") || lower.contains("timer") ||
+            norm.contains("آلارم") || norm.contains("زنگ") || norm.contains("تایمر")
+        if (isAlarmOrTimer && !lower.contains("what time")) return false
+
+        val timeWords = listOf(
+            "what time is it", "what time it is", "what time it", "what time",
+            "what's the time", "whats the time", "tell me the time", "tell me what time",
+            "current time", "time now", "time in tehran",
+            "ساعت چنده", "ساعت چیه", "الان ساعت چنده", "الان ساعت چیه",
+            "ساعت الان چنده", "ساعت الان چیه", "ساعت رو بگو", "ساعت چند است", "ساعت به وقت تهران"
+        )
+        if (norm == "time" || norm == "ساعت" || timeWords.any { norm.contains(it) || lower.contains(it) }) {
+            return true
+        }
+        return Regex("(?:\\bwhat(?:'s|\\s+is)?\\s+(?:the\\s+)?time\\b|\\bcurrent\\s+time\\b|\\btime\\s+in\\s+tehran\\b)").containsMatchIn(lower)
+    }
+
+    internal fun isDateQuery(lower: String, norm: String): Boolean {
+        val dateWords = listOf(
+            "what's the date", "whats the date", "what is today's date", "what date is today",
+            "what date", "today's date", "todays date", "what day is today", "what day is it",
+            "current date", "تاریخ امروز", "امروز چندمه", "تاریخ امروز چیه",
+            "امروز چه روزیه", "امروز چند شنبه", "امروز چندشنب"
+        )
+        return norm == "date" || norm == "تاریخ امروز" || dateWords.any { norm.contains(it) || lower.contains(it) }
+    }
+
+    internal fun formatClockReply(
+        tz: TimeZone,
+        nowMillis: Long,
+        isFa: Boolean,
+        explicitTehranRequested: Boolean = false
+    ): String {
+        val effectiveTz = if (explicitTehranRequested) TimeZone.getTimeZone(DEFAULT_TIMEZONE_ID) else tz
+        val cal = Calendar.getInstance(effectiveTz).apply { timeInMillis = nowMillis }
+        val hour12Raw = cal.get(Calendar.HOUR)
+        val hour12 = if (hour12Raw == 0) 12 else hour12Raw
+        val hour24 = cal.get(Calendar.HOUR_OF_DAY)
+        val min = cal.get(Calendar.MINUTE)
+        val isAm = cal.get(Calendar.AM_PM) == Calendar.AM
+        val isTehran = effectiveTz.id == DEFAULT_TIMEZONE_ID
+
+        return if (isFa) {
+            val periodFa = if (isAm) "صبح" else if (hour24 < 18) "بعدازظهر" else "شب"
+            val tehranSuffix = if (isTehran) " به وقت تهران" else ""
+            if (min == 0) {
+                "ساعت ${toPersianDigits(hour12)} $periodFa$tehranSuffix است قربان."
+            } else {
+                "ساعت ${toPersianDigits(hour12)} و ${toPersianDigits(min)} دقیقه $periodFa$tehranSuffix است قربان."
+            }
+        } else {
+            val minPadded = String.format(Locale.US, "%02d", min)
+            val amPm = if (isAm) "AM" else "PM"
+            val tzLabel = if (isTehran) " Tehran time" else ""
+            "It's $hour12:$minPadded $amPm$tzLabel, sir."
+        }
+    }
 
     fun handle(context: Context, rawText: String, clean: String, lower: String, isFa: Boolean): LocalRouteResult {
         val norm = NlpNormalizer.cleanLower(rawText)
@@ -410,26 +515,24 @@ object UtilityDomain {
     // Clock & Jalali/Gregorian Date
     // =========================================================================
     private fun handleClockAndTime(context: Context, clean: String, lower: String, norm: String, isFa: Boolean): LocalRouteResult {
-        // Current Time
-        val timeWords = listOf("what time is it", "what's the time", "tell me the time", "current time", "ساعت چنده", "الان ساعت چنده", "ساعت رو بگو", "ساعت چند است")
-        if (timeWords.any { norm.contains(it) || lower.contains(it) }) {
-            val cal = Calendar.getInstance()
-            val hour = cal.get(Calendar.HOUR)
-            val hour12 = if (hour == 0) 12 else hour
-            val min = cal.get(Calendar.MINUTE)
-            val amPm = if (cal.get(Calendar.AM_PM) == Calendar.AM) (if (isFa) "صبح" else "AM") else (if (isFa) "بعد از ظهر" else "PM")
-            val reply = if (isFa) {
-                if (min == 0) "ساعت $hour12 $amPm است قربان." else "ساعت $hour12 و $min دقیقه $amPm است قربان."
-            } else {
-                if (min == 0) "It is $hour12 o'clock $amPm, sir." else "It is $hour12:$min $amPm, sir."
-            }
+        val configuredTz = resolveConfiguredTimeZone(context)
+        val explicitTehran = lower.contains("tehran") || norm.contains("تهران")
+        val effectiveTz = if (explicitTehran) TimeZone.getTimeZone(DEFAULT_TIMEZONE_ID) else configuredTz
+
+        // Current Time (<5ms, never triggers LLM or screen capture)
+        if (isTimeQuery(lower, norm)) {
+            val reply = formatClockReply(
+                tz = effectiveTz,
+                nowMillis = System.currentTimeMillis(),
+                isFa = isFa,
+                explicitTehranRequested = explicitTehran
+            )
             return LocalRouteResult(handled = true, spokenFeedback = reply, category = "clock_time")
         }
 
-        // Current Date (Jalali for Persian, Gregorian for English)
-        val dateWords = listOf("what's the date", "what is today's date", "today's date", "what day is today", "امروز چندمه", "تاریخ امروز چیه", "امروز چه روزیه", "تاریخ امروز")
-        if (dateWords.any { norm.contains(it) || lower.contains(it) }) {
-            val cal = Calendar.getInstance()
+        // Current Date (Jalali for Persian, Gregorian for English in configured timezone)
+        if (isDateQuery(lower, norm)) {
+            val cal = Calendar.getInstance(effectiveTz)
             val reply = if (isFa) {
                 val gy = cal.get(Calendar.YEAR)
                 val gm = cal.get(Calendar.MONTH) + 1
@@ -440,7 +543,9 @@ object UtilityDomain {
                 val dayOfWeek = dayNamesFa[cal.get(Calendar.DAY_OF_WEEK)]
                 "امروز $dayOfWeek $jd ${monthNamesFa[jm]} سال $jy است قربان."
             } else {
-                val df = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.ENGLISH)
+                val df = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.ENGLISH).apply {
+                    timeZone = effectiveTz
+                }
                 "Today is ${df.format(Date())}, sir."
             }
             return LocalRouteResult(handled = true, spokenFeedback = reply, category = "clock_date")

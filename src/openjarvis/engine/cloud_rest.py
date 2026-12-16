@@ -162,14 +162,18 @@ def build_gemini_payload(
     max_tokens: int,
     tools: Optional[List[Dict[str, Any]]] = None,
     response_format: Optional[Any] = None,
+    thinking_budget: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Construct JSON payload for Gemini generateContent / streamGenerateContent."""
+    gen_cfg: Dict[str, Any] = {
+        "temperature": temperature,
+        "maxOutputTokens": max_tokens,
+    }
+    if thinking_budget is not None:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": int(thinking_budget)}
     payload: Dict[str, Any] = {
         "contents": contents,
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens,
-        },
+        "generationConfig": gen_cfg,
     }
     if system_text:
         payload["systemInstruction"] = {"parts": [{"text": system_text}]}
@@ -200,6 +204,10 @@ def generate_gemini_rest(
     system_text, contents = build_gemini_contents(messages, thought_sigs)
     raw_tools = kwargs.pop("tools", None)
     response_format = kwargs.pop("response_format", None)
+    thinking_budget = kwargs.pop("thinking_budget", None)
+    voice_fast = bool(kwargs.pop("voice_fast", False))
+    if thinking_budget is None and voice_fast:
+        thinking_budget = 0
     payload = build_gemini_payload(
         system_text=system_text,
         contents=contents,
@@ -207,6 +215,7 @@ def generate_gemini_rest(
         max_tokens=max_tokens,
         tools=raw_tools,
         response_format=response_format,
+        thinking_budget=thinking_budget,
     )
 
     url = f"{GEMINI_API_BASE}/{model}:generateContent?key={api_key}"
@@ -236,6 +245,8 @@ def generate_gemini_rest(
         parts = first.get("content", {}).get("parts", [])
         tool_idx = 0
         for part in parts:
+            if not isinstance(part, dict) or part.get("thought") is True:
+                continue
             if "text" in part and part["text"]:
                 text_parts.append(part["text"])
             fc = part.get("functionCall") or part.get("function_call")
@@ -262,7 +273,7 @@ def generate_gemini_rest(
     total_tokens = usage_meta.get("totalTokenCount", prompt_tokens + completion_tokens)
 
     res: Dict[str, Any] = {
-        "content": "\n".join(text_parts) if text_parts else "",
+        "content": sanitize_model_output("\n".join(text_parts)) if text_parts else "",
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -292,6 +303,10 @@ async def stream_full_gemini_rest(
     system_text, contents = build_gemini_contents(messages, thought_sigs)
     raw_tools = kwargs.pop("tools", None)
     response_format = kwargs.pop("response_format", None)
+    thinking_budget = kwargs.pop("thinking_budget", None)
+    voice_fast = bool(kwargs.pop("voice_fast", False))
+    if thinking_budget is None and voice_fast:
+        thinking_budget = 0
     payload = build_gemini_payload(
         system_text=system_text,
         contents=contents,
@@ -299,6 +314,7 @@ async def stream_full_gemini_rest(
         max_tokens=max_tokens,
         tools=raw_tools,
         response_format=response_format,
+        thinking_budget=thinking_budget,
     )
 
     url = f"{GEMINI_API_BASE}/{model}:streamGenerateContent?alt=sse&key={api_key}"
@@ -349,6 +365,8 @@ async def stream_full_gemini_rest(
                 calls: List[Dict[str, Any]] = []
 
                 for part in parts:
+                    if not isinstance(part, dict) or part.get("thought") is True:
+                        continue
                     text = part.get("text")
                     if text:
                         yield StreamChunk(content=text)
@@ -413,26 +431,61 @@ def safe_get_list(obj: Any, key: str) -> List[Any]:
     return val if isinstance(val, list) else []
 
 
-def _clean_reasoning_fallback_text(raw: Any) -> str:
-    """Safely extract usable text from reasoning / reasoning_content without crashing on None."""
+_META_MONOLOGUE_LINE_RE = (
+    r"^(?:"
+    r"The user is (?:asking|saying|requesting|trying to|wondering|looking for|inquiring)\b|"
+    r"As (?:J\.?A\.?R\.?V\.?I\.?S\.?|an AI(?: assistant)?),?\s+I (?:should|need to|must|will|have to|ought to)\b|"
+    r"(?:Thinking Process|Thought Process|Internal Thought|Chain of Thought)\s*:|"
+    r"Let me think(?:\s+about|\s+through)?\b|"
+    r"I should (?:provide|check|respond|answer)\b|"
+    r"First,?\s+the user\b"
+    r")"
+)
+
+
+def sanitize_model_output(raw: Any) -> str:
+    """Strip <think>/<thought> blocks and leading untagged chain-of-thought monologue."""
     if raw is None:
         return ""
-    text = str(raw).strip()
-    if not text:
-        return ""
     import re
-    text = re.sub(r"</?think\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+    text = str(raw)
+    if not text.strip():
+        return ""
+    # Strip closed and unclosed <think>, <thinking>, and <thought> blocks
+    text = re.sub(r"<(?:think(?:ing)?|thought)\b[^>]*>[\s\S]*?</(?:think(?:ing)?|thought)>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<(?:think(?:ing)?|thought)\b[^>]*>[\s\S]*$", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:think(?:ing)?|thought)>", "", text, flags=re.IGNORECASE).strip()
     if not text:
         return ""
-    # Prefer the final concise sentences if reasoning rambled through internal thoughts
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if lines:
-        return lines[-1] if len(lines[-1]) >= 12 else " ".join(lines[-2:]).strip()
-    return text
+
+    # Strip explicit leading thinking-process paragraphs or meta-monologue sentences
+    meta_hdr = re.compile(
+        r"^\s*(?:Thinking Process|Thought Process|Internal Thought|Chain of Thought)\s*:[\s\S]*?(?:\n\s*\n|$)",
+        flags=re.IGNORECASE,
+    )
+    text = meta_hdr.sub("", text).strip()
+    sentence_prefix_re = re.compile(_META_MONOLOGUE_LINE_RE, flags=re.IGNORECASE)
+    for _ in range(10):
+        stripped = text.lstrip()
+        if not stripped or not sentence_prefix_re.match(stripped):
+            break
+        # Drop up to first newline or sentence terminator
+        m_end = re.search(r"(?:[.!?؟؛](?=\s|$)|\n+)", stripped)
+        if not m_end:
+            text = ""
+            break
+        text = stripped[m_end.end():].strip()
+
+    return text.strip()
+
+
+def _clean_reasoning_fallback_text(raw: Any) -> str:
+    """Internal reasoning must NEVER leak as assistant output."""
+    return ""
 
 
 def safe_extract_message_content(data: Any) -> str:
-    """Never-throw safe extractor for LLM message content string (with reasoning fallback)."""
+    """Never-throw safe extractor for LLM assistant content ONLY (never leaks reasoning/thought)."""
     if not isinstance(data, dict):
         return ""
     choices = safe_get_list(data, "choices")
@@ -441,14 +494,23 @@ def safe_extract_message_content(data: Any) -> str:
     first = choices[0] if isinstance(choices[0], dict) else {}
     msg = safe_get_dict(first, "message")
     content = msg.get("content")
+    if isinstance(content, list):
+        parts_text: List[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("thought") is True:
+                continue
+            ptype = str(part.get("type") or "").lower()
+            if ptype in ("thinking", "thought", "reasoning"):
+                continue
+            ptxt = part.get("text")
+            if ptxt:
+                parts_text.append(str(ptxt))
+        return sanitize_model_output("".join(parts_text))
     if content is not None:
-        s_content = str(content)
-        if s_content.strip():
-            return s_content
-    reasoning_raw = msg.get("reasoning_content")
-    if not reasoning_raw:
-        reasoning_raw = msg.get("reasoning")
-    return _clean_reasoning_fallback_text(reasoning_raw)
+        return sanitize_model_output(str(content))
+    return ""
 
 
 def safe_extract_tool_calls(data: Any) -> List[Dict[str, Any]]:
@@ -1930,7 +1992,11 @@ def generate_openai_compat_rest(
         cand_payload["model"] = candidate
         if is_openrouter and _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
-                cand_payload["reasoning"] = {"effort": "low", "exclude": True}
+                cand_payload["reasoning"] = {"effort": "none" if voice_fast else "low", "exclude": True}
+        elif prov == "google_ai_studio" and voice_fast:
+            cand_payload.pop("reasoning", None)
+            if "reasoning_effort" not in cand_payload:
+                cand_payload["reasoning_effort"] = "none"
         else:
             cand_payload.pop("reasoning", None)
 
@@ -2341,15 +2407,26 @@ async def stream_full_openai_compat_rest(
         finish = choice.get("finish_reason")
 
         chunks_out: List[StreamChunk] = []
-        content = delta.get("content")
-        if content is not None and str(content):
-            chunks_out.append(StreamChunk(content=str(content)))
+        if delta.get("thought") is True:
+            content = None
         else:
-            r_delta = delta.get("reasoning_content")
-            if r_delta is None:
-                r_delta = delta.get("reasoning")
-            if r_delta is not None and str(r_delta):
-                reasoning_delta_buf.append(str(r_delta))
+            content = delta.get("content")
+        if isinstance(content, list):
+            parts_text = []
+            for part in content:
+                if not isinstance(part, dict) or part.get("thought") is True:
+                    continue
+                if str(part.get("type") or "").lower() in ("thinking", "thought", "reasoning"):
+                    continue
+                ptxt = part.get("text")
+                if ptxt:
+                    parts_text.append(str(ptxt))
+            joined_parts = "".join(parts_text)
+            if joined_parts:
+                chunks_out.append(StreamChunk(content=joined_parts))
+        elif content is not None and str(content):
+            chunks_out.append(StreamChunk(content=str(content)))
+        # Ignore delta.reasoning_content / delta.reasoning completely — NEVER stream internal reasoning!
 
         delta_tc = safe_get_list(delta, "tool_calls")
         if delta_tc:
@@ -2395,7 +2472,11 @@ async def stream_full_openai_compat_rest(
         cand_payload["model"] = candidate
         if is_openrouter and _should_send_openrouter_reasoning(candidate):
             if "reasoning" not in cand_payload:
-                cand_payload["reasoning"] = {"effort": "low", "exclude": True}
+                cand_payload["reasoning"] = {"effort": "none" if voice_fast else "low", "exclude": True}
+        elif prov == "google_ai_studio" and voice_fast:
+            cand_payload.pop("reasoning", None)
+            if "reasoning_effort" not in cand_payload:
+                cand_payload["reasoning_effort"] = "none"
         else:
             cand_payload.pop("reasoning", None)
 
@@ -2501,12 +2582,6 @@ async def stream_full_openai_compat_rest(
 
             if stream_started:
                 return
-            if reasoning_delta_buf:
-                r_fallback = _clean_reasoning_fallback_text("".join(reasoning_delta_buf))
-                if r_fallback:
-                    stream_started = True
-                    yield StreamChunk(content=r_fallback, finish_reason="stop")
-                    return
             if _is_dead_model_error(inline_stream_error_code, inline_stream_error or ""):
                 _log_upstream_failure("stream-inline-dead-404", candidate, inline_stream_error_code or 404, inline_stream_error or "")
                 mark_model_dead(candidate, inline_stream_error or "")

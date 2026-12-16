@@ -71,6 +71,8 @@ class ChatRequest(BaseModel):
     api_key: Optional[str] = None
     mode: Optional[str] = None
     is_voice: Optional[bool] = None
+    client_time: Optional[str] = None
+    client_timezone: Optional[str] = None
 
 
 class TTSRequest(BaseModel):
@@ -222,8 +224,8 @@ async def run_creator_lore_engine(prompt: str, is_persian: bool) -> str:
                 temperature=0.92,
                 max_tokens=850,
             )
-            content = res.get("content", "").strip()
-            content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.IGNORECASE).strip()
+            from openjarvis.engine.cloud_rest import sanitize_model_output
+            content = sanitize_model_output(res.get("content", "")).strip()
             if content and len(content) > 120:
                 return content
     except Exception as exc:
@@ -486,17 +488,18 @@ def _get_or_create_agent():
 
 
 def _clean_tts_response(text: str) -> str:
-    """Strip reasoning tokens, raw URLs, markdown links, and syntax for clean spoken voice.
+    """Strip reasoning/thought tokens, raw URLs, markdown links, and syntax for clean spoken voice.
 
-    Edge-TTS MUST NEVER speak 'https', 'forward slash', 'dot com', or raw URLs aloud.
+    Edge-TTS MUST NEVER speak 'https', 'forward slash', 'dot com', internal thoughts, or raw URLs aloud.
     """
     import re
+    from openjarvis.engine.cloud_rest import sanitize_model_output
     if not text:
         return ""
-    # Strip closed think tags
-    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
-    # Strip unclosed think tag at the end if tokens were exhausted
-    cleaned = re.sub(r"<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+    # Strip <think>/<thinking>/<thought> (closed & unclosed) and leading untagged meta-monologue
+    cleaned = sanitize_model_output(text)
+    if not cleaned:
+        return ""
     # Strip code blocks and inline code
     cleaned = re.sub(r"```[\s\S]*?```", "", cleaned)
     cleaned = re.sub(r"`[^`]+`", "", cleaned)
@@ -514,15 +517,6 @@ def _clean_tts_response(text: str) -> str:
     cleaned = re.sub(r"www\.\S+", "", cleaned)
     # Strip markdown formatting (*, #, `, ~, _)
     cleaned = re.sub(r"[*#~_]", "", cleaned)
-    cleaned = cleaned.strip()
-    if not cleaned and "<think>" in text:
-        # If everything was inside <think>, extract the last complete sentence from the thinking block as a fallback
-        think_content = re.sub(r"</?think>", "", text, flags=re.IGNORECASE).strip()
-        think_content = re.sub(r"https?://\S+", "", think_content)
-        think_content = re.sub(r"www\.\S+", "", think_content)
-        sentences = [s.strip() for s in re.split(r"[.!?؛؟\n]+", think_content) if s.strip()]
-        if sentences:
-            cleaned = sentences[-1]
     return cleaned.strip()
 
 
@@ -818,10 +812,47 @@ def parse_camera_intent(message: str, is_persian: Optional[bool] = None) -> Opti
     }
 
 
+def _resolve_clock_context(client_time: str = "", client_timezone: str = "") -> Dict[str, Any]:
+    """Resolve live current date & time in client timezone (default Asia/Tehran)."""
+    from datetime import datetime, timezone
+    tz_name = (client_timezone or "").strip() or "Asia/Tehran"
+    tz_obj = None
+    try:
+        from zoneinfo import ZoneInfo
+        tz_obj = ZoneInfo(tz_name)
+    except Exception:
+        try:
+            from zoneinfo import ZoneInfo
+            tz_name = "Asia/Tehran"
+            tz_obj = ZoneInfo(tz_name)
+        except Exception:
+            tz_name = "UTC"
+            tz_obj = timezone.utc
+
+    now_dt = datetime.now(tz_obj)
+    tehran_dt = now_dt
+    if tz_name != "Asia/Tehran":
+        try:
+            from zoneinfo import ZoneInfo
+            tehran_dt = datetime.now(ZoneInfo("Asia/Tehran"))
+        except Exception:
+            pass
+
+    return {
+        "timezone": tz_name,
+        "now_dt": now_dt,
+        "tehran_dt": tehran_dt,
+        "formatted_local": now_dt.strftime("%A, %Y-%m-%d %I:%M %p (%H:%M) %Z"),
+        "formatted_tehran": tehran_dt.strftime("%A, %Y-%m-%d %I:%M %p (%H:%M) %Z"),
+        "client_time": (client_time or "").strip(),
+    }
+
+
 def _handle_fast_path(
     message: str,
     device_battery: Optional[int] = None,
     device_charging: Optional[bool] = None,
+    client_timezone: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Instant local fast-path (<50ms) for high-frequency direct Android commands and greetings."""
     import re
@@ -1250,14 +1281,41 @@ def _handle_fast_path(
             "fast_path": True,
         }
 
-    # 1. Time and Date queries (<5ms)
-    if re.search(r"\b(?:what(?:\s+is|\s*'s)?\s+the\s+time|what\s+time\s+is\s+it|current\s+time|time\s+now|ساعت\s*چنده|ساعت\s*چند\s*است|ساعت\s*الان|زمان\s*الان)\b", norm) or cleaned in {"time", "ساعت", "زمان"}:
-        now_dt = datetime.now()
-        reply = (
-            f"قربان، ساعت هم‌اکنون {now_dt.strftime('%H:%M')} است."
-            if is_persian
-            else f"It is currently {now_dt.strftime('%I:%M %p')}, sir."
+    # 1. Time and Date queries (<5ms, always resolved in Tehran / configured timezone)
+    has_alarm_or_timer = bool(re.search(r"\b(?:alarm|timer)\b|آلارم|تایمر|زنگ", norm))
+    is_time_query = (
+        not (has_alarm_or_timer and "what time" not in norm)
+        and (
+            bool(re.search(
+                r"\b(?:what(?:\s+is|\s*'s)?\s+(?:the\s+)?time(?:\s+is\s+it|\s+it\s+is|\s+it)?|"
+                r"tell\s+me\s+(?:the\s+|what\s+)?time|current\s+time|time\s+now|time\s+in\s+tehran)\b|"
+                r"(?:ساعت\s*(?:چنده|چیه|چند\s*است|الان|به\s*وقت\s*تهران)|الان\s+ساعت|زمان\s+الان)",
+                norm,
+            ))
+            or cleaned in {"time", "ساعت", "زمان", "ساعت الان"}
         )
+    )
+    if is_time_query:
+        eff_tz = "Asia/Tehran" if ("tehran" in msg_lower or "تهران" in msg) else client_timezone
+        clock_ctx = _resolve_clock_context(client_timezone=eff_tz)
+        now_dt = clock_ctx["now_dt"]
+        tz_id = clock_ctx["timezone"]
+        is_tehran = tz_id == "Asia/Tehran"
+        if is_persian:
+            h12 = int(now_dt.strftime("%I"))
+            min_val = now_dt.minute
+            h24 = now_dt.hour
+            period_fa = "صبح" if h24 < 12 else ("بعدازظهر" if h24 < 18 else "شب")
+            tehran_suffix = " به وقت تهران" if is_tehran else ""
+            reply = (
+                f"ساعت {h12} {period_fa}{tehran_suffix} است قربان."
+                if min_val == 0
+                else f"ساعت {h12} و {min_val:02d} دقیقه {period_fa}{tehran_suffix} است قربان."
+            )
+        else:
+            time_12 = now_dt.strftime("%I:%M %p").lstrip("0")
+            tz_suffix = " Tehran time" if is_tehran else ""
+            reply = f"It's {time_12}{tz_suffix}, sir."
         return {
             "response": reply,
             "tool_calls": [],
@@ -1265,8 +1323,9 @@ def _handle_fast_path(
             "client_actions": [],
             "fast_path": True,
         }
-    if re.search(r"\b(?:what(?:\s+is|\s*'s)?\s+the\s+date|what\s+date\s+is\s+today|today(?:\s*'s)?\s+date|current\s+date|تاریخ\s*امروز|امروز\s*چندمه|امروز\s*چه\s*روزیه)\b", norm) or cleaned in {"date", "today", "امروز", "تاریخ"}:
-        now_dt = datetime.now()
+    if re.search(r"\b(?:what(?:\s+is|\s*'s)?\s+(?:the\s+)?date|what\s+date\s+is\s+today|what\s+day\s+is\s+(?:it|today)|today(?:\s*'s)?\s+date|current\s+date)\b|(?:تاریخ\s*امروز|امروز\s*چندمه|امروز\s*چه\s*روزیه)", norm) or cleaned in {"date", "today", "امروز", "تاریخ", "تاریخ امروز"}:
+        clock_ctx = _resolve_clock_context(client_timezone=client_timezone)
+        now_dt = clock_ctx["now_dt"]
         reply = (
             f"قربان، امروز {now_dt.strftime('%A, %d %B %Y')} است."
             if is_persian
@@ -2599,8 +2658,8 @@ async def agent_step_endpoint(req: AgentStepRequest):
                 temperature=0.1,
                 max_tokens=150,
             )
-            raw_c = str((llm_res or {}).get("content") or "").strip()
-            raw_c = re.sub(r"<think>[\s\S]*?</think>", "", raw_c, flags=re.IGNORECASE)
+            from openjarvis.engine.cloud_rest import sanitize_model_output
+            raw_c = sanitize_model_output(str((llm_res or {}).get("content") or ""))
             raw_c = re.sub(r"```(?:json)?\s*([\s\S]*?)\s*```", r"\1", raw_c).strip()
             match = re.search(r"\{[\s\S]*\}", raw_c)
             if match:
@@ -2914,19 +2973,30 @@ def _build_bounded_history(
     return bounded
 
 
-def _build_slim_system_prompt(*, is_voice: bool = False, include_action_hint: bool = True) -> str:
-    """Compact universal system prompt compatible with all models and Android Accessibility automation."""
+def _build_slim_system_prompt(
+    *,
+    is_voice: bool = False,
+    include_action_hint: bool = True,
+    client_time: str = "",
+    client_timezone: str = "",
+) -> str:
+    """Compact universal system prompt compatible with all models, live Tehran clock, and Android automation."""
+    clock_ctx = _resolve_clock_context(client_time=client_time, client_timezone=client_timezone)
+    clock_line = f"CLOCK: Live time ({clock_ctx['timezone']}): {clock_ctx['formatted_local']}"
+    if clock_ctx["client_time"]:
+        clock_line += f" [device: {clock_ctx['client_time']}]"
+    clock_line += ". You HAVE real-time clock access; answer time/date queries directly from this timestamp."
     parts = [
         "You are J.A.R.V.I.S., running natively inside the user's Android smartphone with full Accessibility & UI automation tools (send_messenger, telegram_send, send_sms, operate_device_ui, type_text, tap, launch_app).",
-        "STYLE: Reply conversationally in 1 to 3 concise sentences by default unless asked for detailed tutorials or code. Avoid numbered lists ('1.', 'One.', 'Step 1:').",
+        clock_line,
+        "STYLE: Reply concisely in 1-3 sentences. Never emit <think>/<thought> tags or meta-monologue ('The user is asking...'). Avoid numbered lists.",
         "LANGUAGE: Reply in the user's exact language (Persian->Persian, English->English, German->German).",
     ]
     if is_voice:
         parts.append("VOICE: Avoid markdown formatting, raw URLs, or bullet symbols so TTS reads smoothly.")
     if include_action_hint:
         parts.append(
-            "DEVICE CONTROL: NEVER say 'I cannot type', 'I cannot send messages on your phone', or read manual step-by-step instructions when the user asks you to act on their phone. "
-            "Emit structured action markers (or client_actions) so Android executes directly: "
+            "DEVICE CONTROL: NEVER say 'I cannot type' or 'I cannot send messages on your phone'; emit action markers directly: "
             "[ACTION:launch_app|target=App], [ACTION:send_messenger|app=telegram|contact=Name|message=Text], "
             "[ACTION:operate_device_ui|goal=Task], [ACTION:type_text|text=Text|auto_send=true], [ACTION:tap|target=Label], [ACTION:torch|state=on]."
         )
@@ -3086,11 +3156,15 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
             "fast_path": True,
         }
 
+    req_client_time = ((request.headers.get("x-client-time") if request is not None else None) or req.client_time or "").strip()
+    req_client_tz = ((request.headers.get("x-client-timezone") if request is not None else None) or req.client_timezone or "").strip()
+
     # 0. Instant Local Fast-Path (<100ms) with device telemetry
     fast_res = _handle_fast_path(
         req.message,
         device_battery=req.device_battery,
         device_charging=req.device_charging,
+        client_timezone=req_client_tz,
     )
     if fast_res is not None:
         if req.tts and fast_res.get("response"):
@@ -3175,7 +3249,12 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
         turns_count = 1
 
         if use_universal_clean_call:
-            sys_prompt = _build_slim_system_prompt(is_voice=is_voice, include_action_hint=True)
+            sys_prompt = _build_slim_system_prompt(
+                is_voice=is_voice,
+                include_action_hint=True,
+                client_time=req_client_time,
+                client_timezone=req_client_tz,
+            )
             llm_messages: List[Message] = [Message(role=Role.SYSTEM, content=sys_prompt)]
             llm_messages.extend(bounded_history_msgs)
             llm_messages.append(Message(role=Role.USER, content=input_text))
@@ -3256,19 +3335,23 @@ async def chat_endpoint(req: ChatRequest, request: Request = None):
             if not any(a.get("type") in ("camera_control", "take_photo", "record_video") for a in client_actions):
                 client_actions.extend(cam_intent.get("client_actions", []))
 
+        from openjarvis.engine.cloud_rest import sanitize_model_output
+        sanitized_text = sanitize_model_output(raw_content) if raw_content else ""
         has_verified_launch = any(a.get("type") == "launch_app" and a.get("verify_and_speak") for a in client_actions)
-        clean_content = _clean_tts_response(raw_content) if raw_content else ""
+        clean_content = _clean_tts_response(sanitized_text) if sanitized_text else ""
         if has_verified_launch:
             clean_content = ""
+            sanitized_text = ""
 
         if req.tts and clean_content:
             _speak_async(clean_content)
 
+        final_reply_text = clean_content or sanitized_text
         record_chat_turn("user", req.message)
-        record_chat_turn("assistant", clean_content or raw_content or "")
+        record_chat_turn("assistant", final_reply_text)
 
         return {
-            "response": clean_content if has_verified_launch else (clean_content or raw_content),
+            "response": final_reply_text,
             "tool_calls": tool_calls,
             "turns": turns_count,
             "client_actions": client_actions,
@@ -3325,11 +3408,15 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             _conversation_history.append({"role": "assistant", "content": clean_reply})
             return
 
+        req_client_time = ((request.headers.get("x-client-time") if request is not None else None) or req.client_time or "").strip()
+        req_client_tz = ((request.headers.get("x-client-timezone") if request is not None else None) or req.client_timezone or "").strip()
+
         # 2. Instant Local Fast-Path (<100ms) with device telemetry
         fast_res = _handle_fast_path(
             req.message,
             device_battery=req.device_battery,
             device_charging=req.device_charging,
+            client_timezone=req_client_tz,
         )
         if fast_res is not None:
             resp = fast_res.get("response", "")
@@ -3426,15 +3513,29 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
             if web_prefix:
                 input_text = f"{web_prefix}{input_text}"
 
-        system_prompt = _build_slim_system_prompt(is_voice=is_voice, include_action_hint=True)
+        system_prompt = _build_slim_system_prompt(
+            is_voice=is_voice,
+            include_action_hint=True,
+            client_time=req_client_time,
+            client_timezone=req_client_tz,
+        )
 
         messages: List[Message] = [Message(role=Role.SYSTEM, content=system_prompt)]
         raw_hist = req.history if req.history else list(_conversation_history)
         messages.extend(_build_bounded_history(raw_hist, max_messages=6, max_chars=500))
         messages.append(Message(role=Role.USER, content=input_text))
 
+        from openjarvis.engine.cloud_rest import sanitize_model_output, _META_MONOLOGUE_LINE_RE
+        _stream_meta_prefix_re = re.compile(_META_MONOLOGUE_LINE_RE, re.IGNORECASE)
+        _META_LEADERS = (
+            "the user is ", "as jarvis", "as j.a.r.v.i.s", "as an ai",
+            "thinking process", "thought process", "internal thought",
+            "chain of thought", "let me think", "i should ", "first, the user", "first the user",
+        )
         raw_token_buffer = ""
         in_think = False
+        prefix_filter_done = False
+        prefix_hold_buf = ""
         token_action_buf = ""
         sentence_buffer = ""
         emitted_sentences: List[str] = []
@@ -3474,41 +3575,78 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                         continue
 
                     raw_token_buffer += delta
-                    visible_delta_parts: List[str] = []
+                    tag_free_parts: List[str] = []
 
-                    # Stateful <think> tag filter
+                    # Stateful <think>/<thinking>/<thought> tag filter
                     while raw_token_buffer:
                         if not in_think:
-                            think_match = re.search(r"<think\b[^>]*>", raw_token_buffer, re.IGNORECASE)
+                            think_match = re.search(r"<(?:think(?:ing)?|thought)\b[^>]*>", raw_token_buffer, re.IGNORECASE)
                             if think_match:
                                 pre_tag = raw_token_buffer[:think_match.start()]
                                 if pre_tag:
-                                    sentence_buffer += pre_tag
-                                    visible_delta_parts.append(pre_tag)
+                                    tag_free_parts.append(pre_tag)
                                 in_think = True
                                 raw_token_buffer = raw_token_buffer[think_match.end():]
                                 continue
-                            elif re.search(r"<t(?:h(?:i(?:n(?:k)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
+                            elif re.search(r"<(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?|o(?:u(?:g(?:h(?:t)?)?)?)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
                                 break
                             else:
-                                sentence_buffer += raw_token_buffer
-                                visible_delta_parts.append(raw_token_buffer)
+                                tag_free_parts.append(raw_token_buffer)
                                 raw_token_buffer = ""
                                 break
                         else:
-                            end_match = re.search(r"</think>", raw_token_buffer, re.IGNORECASE)
+                            end_match = re.search(r"</(?:think(?:ing)?|thought)\b[^>]*>", raw_token_buffer, re.IGNORECASE)
                             if end_match:
                                 in_think = False
                                 raw_token_buffer = raw_token_buffer[end_match.end():]
                                 continue
-                            elif re.search(r"</(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
+                            elif re.search(r"</(?:t(?:h(?:i(?:n(?:k(?:i(?:n(?:g)?)?)?)?)?|o(?:u(?:g(?:h(?:t)?)?)?)?)?)?)?$", raw_token_buffer, re.IGNORECASE):
                                 break
                             else:
                                 raw_token_buffer = ""
                                 break
 
+                    visible_delta_parts: List[str] = []
+                    if tag_free_parts:
+                        if prefix_filter_done:
+                            visible_delta_parts.extend(tag_free_parts)
+                        else:
+                            prefix_hold_buf += "".join(tag_free_parts)
+                            while prefix_hold_buf and not prefix_filter_done:
+                                lead_trimmed = prefix_hold_buf.lstrip()
+                                if not lead_trimmed:
+                                    break
+                                low_lead = lead_trimmed.lower()
+                                could_be_leader = any(
+                                    ldr.startswith(low_lead) or low_lead.startswith(ldr)
+                                    for ldr in _META_LEADERS
+                                )
+                                if not could_be_leader and len(lead_trimmed) >= 16:
+                                    visible_delta_parts.append(prefix_hold_buf)
+                                    prefix_hold_buf = ""
+                                    prefix_filter_done = True
+                                    break
+                                if _stream_meta_prefix_re.match(lead_trimmed):
+                                    m_end = re.search(r"(?:[.!?؟؛](?=\s|$)|\n+)", lead_trimmed)
+                                    if m_end:
+                                        prefix_hold_buf = lead_trimmed[m_end.end():]
+                                        continue
+                                    # Still mid-sentence inside meta-monologue; wait for sentence end (cap 600 chars)
+                                    if len(lead_trimmed) > 600:
+                                        prefix_hold_buf = ""
+                                    break
+                                if len(lead_trimmed) < 18 and any(ldr.startswith(low_lead) for ldr in _META_LEADERS):
+                                    # Wait a few chars to be sure whether prefix is a meta leader
+                                    break
+                                visible_delta_parts.append(prefix_hold_buf)
+                                prefix_hold_buf = ""
+                                prefix_filter_done = True
+                                break
+
                     if visible_delta_parts:
-                        token_action_buf += "".join(visible_delta_parts)
+                        chunk_vis = "".join(visible_delta_parts)
+                        sentence_buffer += chunk_vis
+                        token_action_buf += chunk_vis
                         # Hold back complete/partial [ACTION:... markers across chunk boundaries
                         while token_action_buf:
                             start_idx = token_action_buf.find("[")
@@ -3554,11 +3692,18 @@ async def chat_stream_endpoint(req: ChatRequest, request: Request = None):
                 stream_exc = inner_exc
                 logger.warning("Streaming failed for model=%s (%s); attempting non-streaming generate fallback", model, inner_exc)
 
-            # Flush remaining buffer (handling unclosed think/action tags at EOF)
-            if in_think and not sentence_buffer.strip():
-                clean_think = _clean_tts_response(raw_token_buffer)
-                if clean_think:
-                    sentence_buffer = clean_think
+            # Flush remaining buffers (NEVER flush unclosed <think>/<thought> blocks or meta-monologue!)
+            if not in_think and raw_token_buffer:
+                trailing_raw = sanitize_model_output(raw_token_buffer)
+                raw_token_buffer = ""
+                if trailing_raw:
+                    prefix_hold_buf += trailing_raw
+            if prefix_hold_buf:
+                cleaned_prefix_rem = sanitize_model_output(prefix_hold_buf)
+                prefix_hold_buf = ""
+                if cleaned_prefix_rem:
+                    sentence_buffer += cleaned_prefix_rem
+                    token_action_buf += cleaned_prefix_rem
 
             if token_action_buf:
                 rem_tok, rem_tok_acts = _extract_inline_actions(token_action_buf)

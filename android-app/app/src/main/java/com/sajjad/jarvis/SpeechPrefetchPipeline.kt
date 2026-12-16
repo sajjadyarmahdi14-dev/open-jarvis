@@ -387,3 +387,51 @@ class VoiceAudioFocusCoordinator(
         }
     }
 }
+
+/**
+ * Resilient TTS fetch helper performing 1 automatic fast retry (with configurable backoff)
+ * before allowing caller to fall back to local Android TTS.
+ */
+object TtsRetryHelper {
+    suspend fun <T> fetchWithRetry(
+        maxAttempts: Int = 2,
+        retryDelayMs: Long = 400L,
+        isCancelled: () -> Boolean = { false },
+        attemptBlock: suspend (attempt: Int) -> T?
+    ): T? {
+        val attempts = maxAttempts.coerceAtLeast(1)
+        for (attempt in 1..attempts) {
+            if (isCancelled()) return null
+            val res = attemptBlock(attempt)
+            if (res != null) return res
+            if (attempt < attempts && !isCancelled() && retryDelayMs > 0L) {
+                kotlinx.coroutines.delay(retryDelayMs)
+            }
+        }
+        return null
+    }
+}
+
+/**
+ * Pure-Kotlin live wake barge-in coordinator proving atomic bump of speechGenerationId,
+ * MediaPlayer stop, local TextToSpeech stop, active stream cancellation, queue clear,
+ * and immediate transition into ACTIVE_CONVERSATION (LISTENING).
+ */
+class LiveWakeBargeInController(
+    private val bumpGenerationId: () -> Long,
+    private val stopMediaPlayer: () -> Unit,
+    private val stopLocalTts: () -> Unit,
+    private val cancelActiveStream: () -> Unit,
+    private val clearQueuedChunks: () -> Unit,
+    private val enterActiveListening: () -> Unit
+) {
+    fun executeWakeInterrupt(): Long {
+        val nextGen = bumpGenerationId()
+        runCatching { cancelActiveStream() }
+        runCatching { clearQueuedChunks() }
+        runCatching { stopMediaPlayer() }
+        runCatching { stopLocalTts() }
+        runCatching { enterActiveListening() }
+        return nextGen
+    }
+}
