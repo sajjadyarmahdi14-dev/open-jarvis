@@ -5,13 +5,13 @@ import android.app.PendingIntent
 import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -102,23 +102,80 @@ class JarvisNotificationListener : NotificationListenerService() {
         }
 
         /**
+         * Pure helper: resolves app aliases (WhatsApp, Telegram, Instagram, SMS, etc.)
+         * for clean headless RemoteInput matching against package names and app labels.
+         */
+        fun matchesAppFilter(packageName: String, appLabel: String, appFilter: String): Boolean {
+            val cleanFilter = appFilter.trim().lowercase(Locale.ROOT)
+            if (cleanFilter.isBlank()) return true
+            val pkg = packageName.lowercase(Locale.ROOT)
+            val label = appLabel.lowercase(Locale.ROOT)
+            if (pkg.contains(cleanFilter) || label.contains(cleanFilter)) return true
+            return when (cleanFilter) {
+                "whatsapp", "واتساپ" -> pkg.contains("whatsapp")
+                "telegram", "تلگرام" -> pkg.contains("telegram") || pkg.contains("nekox") || pkg.contains("challegram")
+                "instagram", "اینستاگرام", "اینستا" -> pkg.contains("instagram")
+                "sms", "messages", "پیامک", "پیام" -> pkg.contains("messaging") || pkg.contains("mms") || pkg.contains("sms")
+                "gmail", "email", "mail", "ایمیل", "جیمیل" -> pkg.contains("gm") || pkg.contains("mail")
+                "discord", "دیسکورد" -> pkg.contains("discord")
+                "signal", "سیگنال" -> pkg.contains("securesms") || pkg.contains("signal")
+                "bale", "بله" -> pkg.contains("bale")
+                "eitaa", "ایتا" -> pkg.contains("eitaa")
+                "rubika", "روبیکا" -> pkg.contains("rubika")
+                else -> false
+            }
+        }
+
+        /**
+         * Pure helper: selects the best matching replyable notification.
+         * Never falls back to a random unrelated sender when a specific target or appFilter was requested.
+         */
+        fun findReplyCandidate(
+            notifications: List<CachedNotification>,
+            targetQuery: String,
+            appFilter: String = ""
+        ): CachedNotification? {
+            val query = targetQuery.trim().lowercase(Locale.ROOT)
+            val cleanApp = appFilter.trim().lowercase(Locale.ROOT)
+            val replyable = notifications.filter { it.remoteInput != null && it.replyPendingIntent != null }
+            if (replyable.isEmpty()) return null
+
+            val appFiltered = if (cleanApp.isNotBlank()) {
+                replyable.filter { matchesAppFilter(it.packageName, it.appLabel, cleanApp) }
+            } else {
+                replyable
+            }
+            if (appFiltered.isEmpty()) return null
+
+            if (query.isBlank()) {
+                return appFiltered.firstOrNull()
+            }
+
+            // 1. Exact sender match
+            appFiltered.firstOrNull { it.senderTitle.lowercase(Locale.ROOT) == query }?.let { return it }
+            // 2. Partial sender or app match
+            return appFiltered.firstOrNull { n ->
+                n.senderTitle.lowercase(Locale.ROOT).contains(query) ||
+                    n.appLabel.lowercase(Locale.ROOT).contains(query) ||
+                    matchesAppFilter(n.packageName, n.appLabel, query)
+            }
+        }
+
+        /**
          * Part A3: Zero-App-Open Direct Reply using RemoteInput
          */
-        fun replyToNotification(context: Context, targetQuery: String, messageText: String): Pair<Boolean, String?> {
+        fun replyToNotification(
+            context: Context,
+            targetQuery: String,
+            messageText: String,
+            appFilter: String = ""
+        ): Pair<Boolean, String?> {
             val cleanMsg = UtteranceStitcher.sanitizeLiteralText(messageText)
             if (cleanMsg.isBlank()) return Pair(false, null)
 
-            val query = targetQuery.trim().lowercase()
-            val notifications = getCachedNotifications()
-
-            // Find matching notification by sender name or app name
-            val match = notifications.firstOrNull { n ->
-                n.remoteInput != null && n.replyPendingIntent != null &&
-                        (query.isBlank() || n.senderTitle.lowercase().contains(query) || n.appLabel.lowercase().contains(query))
-            } ?: notifications.firstOrNull { it.remoteInput != null && it.replyPendingIntent != null }
-
+            val match = findReplyCandidate(getCachedNotifications(), targetQuery, appFilter)
             if (match == null || match.remoteInput == null || match.replyPendingIntent == null) {
-                Log.w(TAG, "No RemoteInput action found for target '$targetQuery'")
+                Log.w(TAG, "No matching RemoteInput action found for target='$targetQuery' app='$appFilter'")
                 return Pair(false, null)
             }
 

@@ -59,6 +59,14 @@ data class LocalVideoTrack(
  * 5. Complete media key dispatch (ACTION_DOWN + ACTION_UP)
  * 6. Active playback verification loop & Accessibility auto-play
  */
+enum class MediaPlaybackStrategy {
+    HEADLESS_MEDIA_KEY,
+    HEADLESS_LOCAL_PLAYER,
+    HEADLESS_SESSION_SEARCH,
+    HEADLESS_UNAVAILABLE,
+    LAUNCH_STREAMING_APP
+}
+
 object MediaEngine {
 
     private const val TAG = "MediaEngine"
@@ -401,6 +409,42 @@ object MediaEngine {
     // 5. Smart App Routing (Local First vs Explicit Streaming)
     // -------------------------------------------------------------------------
 
+    fun chooseMediaPlaybackStrategy(
+        query: String?,
+        hasLocalTrack: Boolean,
+        hasActiveSession: Boolean,
+        allowLaunchUi: Boolean = false
+    ): MediaPlaybackStrategy {
+        val clean = query?.trim()?.lowercase(Locale.ROOT) ?: ""
+        val isGeneric = clean.isBlank() || clean in setOf(
+            "music", "play music", "play", "song", "a song", "some music", "play song", "songs",
+            "اهنگ", "آهنگ", "موزیک", "یه آهنگ", "یک آهنگ", "موزیک بزار", "آهنگ بزار", "پخش آهنگ", "پخش موزیک"
+        )
+        if (isGeneric) {
+            return if (hasLocalTrack) MediaPlaybackStrategy.HEADLESS_LOCAL_PLAYER
+            else MediaPlaybackStrategy.HEADLESS_MEDIA_KEY
+        }
+        if (hasLocalTrack) return MediaPlaybackStrategy.HEADLESS_LOCAL_PLAYER
+        if (hasActiveSession) return MediaPlaybackStrategy.HEADLESS_SESSION_SEARCH
+        return if (allowLaunchUi) MediaPlaybackStrategy.LAUNCH_STREAMING_APP
+        else MediaPlaybackStrategy.HEADLESS_UNAVAILABLE
+    }
+
+    private fun getActiveMediaController(context: Context): MediaController? {
+        return try {
+            val sessionManager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+            val component = ComponentName(context, JarvisNotificationListener::class.java)
+            if (JarvisNotificationListener.isConnected()) {
+                val sessions = sessionManager?.getActiveSessions(component)
+                sessions?.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                    ?: sessions?.firstOrNull()
+            } else null
+        } catch (e: Exception) {
+            Log.w(TAG, "getActiveMediaController error: ${e.message}")
+            null
+        }
+    }
+
     fun handleMediaPlay(
         context: Context,
         mediaType: String = "audio",
@@ -408,6 +452,7 @@ object MediaEngine {
         artist: String? = null,
         targetApp: String? = null,
         shuffle: Boolean = false,
+        allowLaunchUi: Boolean = false,
         onVerification: ((Boolean, String) -> Unit)? = null
     ) {
         val cleanQuery = query?.trim() ?: ""
@@ -423,8 +468,12 @@ object MediaEngine {
                 cleanQuery.contains("video", ignoreCase = true) ||
                 cleanQuery.contains("ویدیو")
 
-        // 1. Video Playback
+        // 1. Video Playback (only launches external video UI when allowLaunchUi == true)
         if (isVideo) {
+            if (!allowLaunchUi) {
+                onVerification?.invoke(false, "Video playback requires opening a video app, sir. Say 'open YouTube' or 'open video' if you'd like me to launch it.")
+                return
+            }
             if (isExplicitStreaming || cleanApp.contains("youtube") || cleanApp.contains("netflix")) {
                 playStreamingVideo(context, cleanQuery, cleanApp, onVerification)
             } else {
@@ -448,25 +497,71 @@ object MediaEngine {
             return
         }
 
-        // 2. Audio Playback: Explicit Streaming
-        if (isExplicitStreaming) {
+        // 2. Audio Playback: Explicit Streaming (only launches app when allowLaunchUi == true)
+        if (isExplicitStreaming && allowLaunchUi) {
             playStreamingMusic(context, cleanQuery, artist, cleanApp, onVerification)
             return
         }
 
-        // 3. Audio Playback: Strict Local First Routing
+        // 3. Audio Playback: Strict Silent Headless Background Execution
         val localTracks = findLocalAudio(context, cleanQuery, artist, shuffleAll = shuffle)
-        if (localTracks.isNotEmpty()) {
-            val chosenTrack = localTracks.first()
-            val oemPlayer = "com.miui.player"
-            playLocalAudioInApp(context, chosenTrack, oemPlayer)
-            scope.launch {
-                verifyAndForcePlayback(context, chosenTrack, "Music", onVerification)
+        val activeController = getActiveMediaController(context)
+        val strategy = chooseMediaPlaybackStrategy(
+            query = cleanQuery,
+            hasLocalTrack = localTracks.isNotEmpty(),
+            hasActiveSession = activeController != null,
+            allowLaunchUi = allowLaunchUi
+        )
+
+        when (strategy) {
+            MediaPlaybackStrategy.HEADLESS_MEDIA_KEY -> {
+                if (activeController != null) {
+                    activeController.transportControls.play()
+                    Log.i(TAG, "Silent play dispatched via active MediaController (${activeController.packageName})")
+                } else {
+                    dispatchMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY)
+                    Log.i(TAG, "Silent play dispatched via AudioManager KEYCODE_MEDIA_PLAY")
+                }
+                onVerification?.invoke(true, "Resumed playback silently in the background.")
             }
-        } else {
-            // ONLY if no matching song exists on local storage -> automatically fall back to YouTube Music
-            Log.i(TAG, "No local tracks found for '$cleanQuery'. Falling back to YouTube Music / YouTube.")
-            playStreamingMusic(context, cleanQuery, artist, "yt_music", onVerification)
+            MediaPlaybackStrategy.HEADLESS_LOCAL_PLAYER -> {
+                val chosenTrack = localTracks.first()
+                if (allowLaunchUi && cleanApp.isNotBlank() && cleanApp != "local") {
+                    playLocalAudioInApp(context, chosenTrack, null)
+                    scope.launch {
+                        verifyAndForcePlayback(context, chosenTrack, "Music", onVerification)
+                    }
+                } else {
+                    // ZERO startActivity(): play directly inside JarvisLocalAudioPlayer (MediaPlayer + MediaSessionCompat)
+                    JarvisLocalAudioPlayer.playQueue(context, localTracks, 0)
+                    Log.i(TAG, "Playing '${chosenTrack.title}' silently via JarvisLocalAudioPlayer (no app launched)")
+                    onVerification?.invoke(true, "Playing ${chosenTrack.title} silently in the background, sir.")
+                }
+            }
+            MediaPlaybackStrategy.HEADLESS_SESSION_SEARCH -> {
+                try {
+                    val extras = android.os.Bundle().apply {
+                        if (!artist.isNullOrBlank()) putString(MediaStore.EXTRA_MEDIA_ARTIST, artist)
+                    }
+                    activeController?.transportControls?.playFromSearch(cleanQuery, extras)
+                    Log.i(TAG, "Dispatched silent playFromSearch('$cleanQuery') to ${activeController?.packageName}")
+                    onVerification?.invoke(true, "Searching and playing $cleanQuery in the background, sir.")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Silent playFromSearch failed: ${e.message}")
+                    onVerification?.invoke(false, "I couldn't find '$cleanQuery' locally or start it silently in the background, sir.")
+                }
+            }
+            MediaPlaybackStrategy.LAUNCH_STREAMING_APP -> {
+                Log.i(TAG, "allowLaunchUi=true and no local match for '$cleanQuery'; launching streaming app.")
+                playStreamingMusic(context, cleanQuery, artist, cleanApp.ifBlank { "yt_music" }, onVerification)
+            }
+            MediaPlaybackStrategy.HEADLESS_UNAVAILABLE -> {
+                Log.i(TAG, "No local track or active session for '$cleanQuery'; refusing to hijack foreground UI.")
+                onVerification?.invoke(
+                    false,
+                    "I couldn't find '$cleanQuery' on your device and no active music session is running, sir. Say 'open music app' if you want me to open a player."
+                )
+            }
         }
     }
 

@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -36,27 +37,94 @@ object ActionDispatcher {
     private const val TAG = "ActionDispatcher"
     private val scope = CoroutineScope(Dispatchers.Main)
 
+    // Action types that inherently represent explicit user UI open requests
+    private val EXPLICIT_UI_LAUNCH_TYPES = setOf(
+        "android_launch_app", "launch_app", "open_app", "start_app", "open_url"
+    )
+
     // Health Telemetry
     @Volatile var lastDispatchedAction: String = "None"
     @Volatile var lastActionResult: String = "None"
     @Volatile var lastActionTimestamp: Long = 0L
+    @Volatile var lastAllowLaunchUi: Boolean = false
+
+    /**
+     * Global "No Unwanted Foreground Hijack" rule:
+     * Returns true ONLY when the user explicitly asks to open/launch/show an app.
+     * Commands like "email to X and say hi", "reply to X in Y and say hi",
+     * "play a song", "send a message", "call X" ALWAYS return false.
+     */
+    fun isExplicitUiLaunchCommand(rawCommand: String): Boolean {
+        val clean = rawCommand.trim().lowercase(Locale.ROOT)
+        if (clean.isBlank()) return false
+
+        val nonLaunchPrefixes = listOf(
+            "email ", "send ", "reply ", "text ", "message ", "sms ", "play ", "call ",
+            "pause ", "stop ", "next ", "previous ", "set ", "turn ", "mute ", "volume ",
+            "battery", "remind", "timer", "alarm", "flashlight", "torch",
+            "ایمیل", "پیام", "پیامک", "جواب", "پاسخ", "آهنگ", "موزیک", "زنگ", "تماس", "تایمر", "آلارم"
+        )
+        if (nonLaunchPrefixes.any { clean.startsWith(it) }) return false
+
+        val enLaunch = Regex("^(?:open|launch|show|start)\s+\S+").containsMatchIn(clean)
+        val faLaunch = Regex("^(?:باز کن|اجرا کن|نشون بده|برو تو|برو توی)\s+\S+").containsMatchIn(clean) ||
+            Regex("^.+?\s+(?:رو|را)?\s*(?:باز کن|اجرا کن|نشون بده|بالا بیار|بیار بالا)$").containsMatchIn(clean)
+        return enLaunch || faLaunch
+    }
+
+    /**
+     * Resolves whether an action is permitted to launch/hijack foreground UI.
+     * Defaults strictly to false for every background-capable command.
+     */
+    fun resolveAllowLaunchUi(
+        actionType: String,
+        explicitFlag: Boolean = false,
+        allowLaunchUiInPayload: Boolean = false
+    ): Boolean {
+        if (explicitFlag || allowLaunchUiInPayload) return true
+        return actionType.lowercase(Locale.ROOT) in EXPLICIT_UI_LAUNCH_TYPES
+    }
+
+    /**
+     * Pure route decision helper used by dispatch & unit tests.
+     */
+    fun resolveHeadlessRoute(actionType: String, allowLaunchUi: Boolean = false): String {
+        return when (actionType.lowercase(Locale.ROOT)) {
+            "android_launch_app", "launch_app", "open_app", "start_app" ->
+                if (allowLaunchUi) "launch_app_ui" else "blocked_headless_policy"
+            "media_play", "play_music", "play_song" ->
+                if (allowLaunchUi) "media_play_may_launch" else "media_headless_player"
+            "media_control", "pause_music", "next_track", "previous_track" -> "media_headless_key"
+            "android_sms", "android_send_sms", "send_sms", "sms" ->
+                if (allowLaunchUi) "sms_may_launch_ui" else "sms_headless_manager"
+            "android_send_email", "send_email", "email" ->
+                if (allowLaunchUi) "email_launch_compose_ui" else "email_headless_backend"
+            "android_telegram_action", "send_messenger", "send_message", "send_whatsapp_action", "telegram_send", "whatsapp_send" ->
+                if (allowLaunchUi) "messenger_launch_ui" else "messenger_headless_remote_input"
+            "reply_notification" -> "notification_headless_remote_input"
+            "android_call", "call", "phone_call" -> "call_direct_telecom"
+            else -> if (allowLaunchUi) "default_ui_allowed" else "default_headless"
+        }
+    }
 
     fun dispatchActions(
         context: Context,
         actions: JSONArray?,
-        onFeedback: ((String) -> Unit)? = null
+        onFeedback: ((String) -> Unit)? = null,
+        allowLaunchUi: Boolean = false
     ) {
         if (actions == null || actions.length() == 0) return
         for (i in 0 until actions.length()) {
             val act = actions.optJSONObject(i) ?: continue
-            dispatchAction(context, act, onFeedback)
+            dispatchAction(context, act, onFeedback, allowLaunchUi = allowLaunchUi)
         }
     }
 
     fun dispatchAction(
         context: Context,
         rawAct: JSONObject,
-        onFeedback: ((String) -> Unit)? = null
+        onFeedback: ((String) -> Unit)? = null,
+        allowLaunchUi: Boolean = false
     ): Boolean {
         // Unpack nested "args" if present (from LLM tool calls)
         val act = JSONObject()
@@ -95,9 +163,15 @@ object ActionDispatcher {
             return false
         }
 
+        val effectiveAllowLaunchUi = resolveAllowLaunchUi(
+            actionType = rawType,
+            explicitFlag = allowLaunchUi,
+            allowLaunchUiInPayload = act.optBoolean("allow_launch_ui", false)
+        )
         lastDispatchedAction = rawType
         lastActionTimestamp = System.currentTimeMillis()
-        Log.i(TAG, "Dispatching action: '$rawType' with payload: $act")
+        lastAllowLaunchUi = effectiveAllowLaunchUi
+        Log.i(TAG, "Dispatching action: '$rawType' (allowLaunchUi=$effectiveAllowLaunchUi) payload: $act")
 
         val isFa = JarvisVoiceService.isPersianOrArabic(act.toString()) ||
                 (Locale.getDefault().language == "fa")
@@ -139,7 +213,7 @@ object ActionDispatcher {
                     val artist = act.optString("artist", "")
                     val app = act.optString("app", "")
                     val shuffle = act.optBoolean("shuffle", false)
-                    MediaEngine.handleMediaPlay(context, mediaType, query, artist, app, shuffle) { verified, msg ->
+                    MediaEngine.handleMediaPlay(context, mediaType, query, artist, app, shuffle, allowLaunchUi = effectiveAllowLaunchUi) { verified, msg ->
                         lastActionResult = msg
                         if (!verified && onFeedback != null) onFeedback(msg)
                     }
@@ -153,7 +227,7 @@ object ActionDispatcher {
                     true
                 }
                 "play_music" -> {
-                    MediaEngine.handleMediaPlay(context, "audio", "", null, "local", false)
+                    MediaEngine.handleMediaPlay(context, "audio", "", null, "local", false, allowLaunchUi = effectiveAllowLaunchUi) { _, msg -> onFeedback?.invoke(msg) }
                     lastActionResult = "Local music playback initiated"
                     true
                 }
@@ -174,7 +248,7 @@ object ActionDispatcher {
                 }
                 "play_song" -> {
                     val query = act.optString("query", act.optString("song", ""))
-                    MediaEngine.handleMediaPlay(context, "audio", query, null, null, false)
+                    MediaEngine.handleMediaPlay(context, "audio", query, null, null, false, allowLaunchUi = effectiveAllowLaunchUi) { _, msg -> onFeedback?.invoke(msg) }
                     lastActionResult = "Playing song: $query"
                     true
                 }
@@ -201,15 +275,31 @@ object ActionDispatcher {
                 // -----------------------------------------------------------------
                 "android_call", "call", "phone_call" -> {
                     val target = act.optString("number", act.optString("name", act.optString("target", "")))
-                    DeviceController.makeCall(context, target)
-                    lastActionResult = "Call initiated for $target"
+                    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    val speakerOn = act.optBoolean("speaker", !(pm?.isInteractive ?: true))
+                    DeviceController.makeCall(
+                        context = context,
+                        target = target,
+                        allowLaunchUi = effectiveAllowLaunchUi,
+                        speakerOn = speakerOn
+                    ) { ok, msg ->
+                        lastActionResult = msg
+                        if (!ok) onFeedback?.invoke(msg)
+                    }
                     true
                 }
                 "android_sms", "android_send_sms", "send_sms", "sms" -> {
                     val target = act.optString("contact_or_number", act.optString("number", act.optString("contact", "")))
                     val msg = act.optString("message", act.optString("text", ""))
-                    DeviceController.sendSms(context, target, msg)
-                    lastActionResult = "SMS sent to $target"
+                    DeviceController.sendSms(
+                        context = context,
+                        contactOrNumber = target,
+                        message = msg,
+                        allowLaunchUi = effectiveAllowLaunchUi
+                    ) { ok, feedbackMsg ->
+                        lastActionResult = feedbackMsg
+                        if (!ok) onFeedback?.invoke(feedbackMsg)
+                    }
                     true
                 }
                 "android_send_email", "send_email", "email" -> {
@@ -217,22 +307,47 @@ object ActionDispatcher {
                     val subject = act.optString("subject", "Jarvis Message")
                     val body = act.optString("body", act.optString("message", ""))
                     val autoSend = act.optBoolean("auto_send", act.optBoolean("send", false))
-                    DeviceController.sendEmail(context, recipient, subject, body, autoSend = autoSend)
-                    val reply = if (autoSend && JarvisAccessibilityService.instance != null) {
-                        if (isFa) "در حال ارسال ایمیل به $recipient قربان." else "Sending email to $recipient, sir."
-                    } else {
-                        if (isFa) "پیش‌نویس ایمیل با پیام شما آماده شد قربان—روی ارسال بزنید." else "Email draft with your message is ready, sir—tap Send."
+                    DeviceController.sendEmail(
+                        context = context,
+                        recipient = recipient,
+                        subject = subject,
+                        body = body,
+                        autoSend = autoSend,
+                        allowLaunchUi = effectiveAllowLaunchUi
+                    ) { ok, feedbackMsg ->
+                        lastActionResult = feedbackMsg
+                        onFeedback?.invoke(feedbackMsg)
+                        if (!ok) JarvisVoiceService.instance?.speakBritish(feedbackMsg)
                     }
-                    onFeedback?.invoke(reply)
-                    lastActionResult = "Email processed for $recipient"
+                    lastActionResult = if (effectiveAllowLaunchUi) "Email compose opened for $recipient" else "Headless email dispatched for $recipient"
                     true
                 }
                 "android_telegram_action", "send_messenger", "send_message", "send_whatsapp_action", "telegram_send", "whatsapp_send" -> {
-                    val app = act.optString("app", "telegram")
+                    val app = act.optString("app", if (rawType.contains("whatsapp")) "whatsapp" else "telegram")
                     val contact = act.optString("contact", act.optString("recipient", ""))
                     val msg = act.optString("message", act.optString("body", ""))
 
-                    // Fix 4: Ironclad Anti-Fake-Confirmation Rule
+                    if (!effectiveAllowLaunchUi) {
+                        DeviceController.sendMessenger(
+                            context = context,
+                            app = app,
+                            contact = contact,
+                            message = msg,
+                            allowLaunchUi = false
+                        ) { success, details ->
+                            val reply = if (success) {
+                                if (isFa) "پاسخ به $contact در $app ارسال شد قربان." else "Replied to $contact in $app, sir."
+                            } else {
+                                if (isFa) "پاسخ بی‌صدا به $contact در $app انجام نشد: $details" else details
+                            }
+                            lastActionResult = reply
+                            onFeedback?.invoke(reply)
+                            JarvisVoiceService.instance?.speakBritish(reply)
+                        }
+                        return true
+                    }
+
+                    // Explicit UI launch fallback (allowLaunchUi == true)
                     if (JarvisAccessibilityService.instance == null) {
                         val noAccessMsg = if (isFa) {
                             "سرویس دسترسی‌پذیری (Accessibility) خاموش است؛ برای ارسال پیام داخل برنامه‌ها ابتدا آن را روشن کنید."
@@ -245,7 +360,7 @@ object ActionDispatcher {
                         return false
                     }
 
-                    DeviceController.sendMessenger(context, app, contact, msg) { success, details ->
+                    DeviceController.sendMessenger(context, app, contact, msg, allowLaunchUi = true) { success, details ->
                         val reply = if (success) {
                             if (isFa) "پیام با موفقیت به $contact ارسال شد قربان." else "Message sent to $contact, sir."
                         } else {
@@ -357,7 +472,7 @@ object ActionDispatcher {
                         return false
                     }
 
-                    if (targetApp.isNotBlank()) {
+                    if (effectiveAllowLaunchUi && targetApp.isNotBlank()) {
                         AppLauncher.launchApp(context, targetApp)
                     }
 
@@ -476,15 +591,16 @@ object ActionDispatcher {
                 // 10. Proactive Notifications & Silent RemoteInput Reply
                 // -----------------------------------------------------------------
                 "reply_notification" -> {
-                    val target = act.optString("target", "")
-                    val message = act.optString("message", "")
+                    val target = act.optString("target", act.optString("contact", ""))
+                    val appFilter = act.optString("app", "")
+                    val message = act.optString("message", act.optString("text", ""))
                     if (!JarvisNotificationListener.isConnected()) {
                         val missingMsg = if (isFa) "دسترسی به اعلان‌ها برای جارویس فعال نیست." else "Notification Listener access is disabled."
                         onFeedback?.invoke(missingMsg)
                         lastActionResult = "Notification Listener disabled"
                         return false
                     }
-                    val (ok, sender) = JarvisNotificationListener.replyToNotification(context, target, message)
+                    val (ok, sender) = JarvisNotificationListener.replyToNotification(context, target, message, appFilter)
                     val ack = if (ok) {
                         if (isFa) "پاسخ به ${sender ?: target} ارسال شد." else "Replied to ${sender ?: target}."
                     } else {
@@ -545,8 +661,12 @@ object ActionDispatcher {
                             lastActionResult = "Brightness set to $level"
                         }
                         "connectivity_panel" -> {
-                            DeviceController.openConnectivityPanel(context)
-                            lastActionResult = "Connectivity panel opened"
+                            if (effectiveAllowLaunchUi) {
+                                DeviceController.openConnectivityPanel(context)
+                                lastActionResult = "Connectivity panel opened"
+                            } else {
+                                lastActionResult = "Blocked connectivity panel UI (headless mode)"
+                            }
                         }
                         "clipboard_set" -> {
                             DeviceController.setClipboard(context, act.optString("text", ""))
@@ -562,7 +682,7 @@ object ActionDispatcher {
                 }
                 "open_url" -> {
                     val urlStr = act.optString("url", "").trim()
-                    if (urlStr.isNotBlank()) {
+                    if (urlStr.isNotBlank() && effectiveAllowLaunchUi) {
                         val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }

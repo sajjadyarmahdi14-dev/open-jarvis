@@ -153,23 +153,22 @@ object MediaDomain {
             val localTracks = MediaEngine.findLocalAudio(context, cleanQuery)
             if (localTracks.isNotEmpty()) {
                 val topTrack = localTracks.first()
-                MediaEngine.playLocalAudioInApp(context, topTrack)
-                val reply = if (isFa) "در حال پخش آهنگ ${topTrack.title} قربان." else "Playing ${topTrack.title}, sir."
-                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "media_play_song")
+                // ZERO startActivity(): play silently via internal JarvisLocalAudioPlayer
+                MediaEngine.handleMediaPlay(context, "audio", cleanQuery, null, "local", false, allowLaunchUi = false)
+                val reply = if (isFa) "در حال پخش بی‌صدای آهنگ ${topTrack.title} قربان." else "Playing ${topTrack.title}, sir."
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "media_play_song_headless")
             } else {
-                // NEVER replay old song! Launch YouTube search intent cleanly
-                val searchUri = Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(cleanQuery)}")
-                val ytIntent = Intent(Intent.ACTION_VIEW, searchUri).apply {
-                    setPackage("com.google.android.youtube")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                // Silent fallback via active MediaController.playFromSearch; NEVER launch YouTube UI!
+                var fallbackReply: String? = null
+                MediaEngine.handleMediaPlay(context, "audio", cleanQuery, null, null, false, allowLaunchUi = false) { verified, msg ->
+                    if (!verified) fallbackReply = msg
                 }
-                val launched = AppLauncher.launchWithOverlayFallback(context, ytIntent)
-                val reply = if (isFa) {
-                    "آهنگ $cleanQuery روی گوشی شما پیدا نشد قربان؛ در حال جستجو در یوتیوب..."
+                val reply = fallbackReply ?: if (isFa) {
+                    "آهنگ $cleanQuery روی گوشی پیدا نشد قربان؛ در حال تلاش برای پخش در پس‌زمینه..."
                 } else {
-                    "Could not find $cleanQuery locally, sir. Searching YouTube..."
+                    "Could not find $cleanQuery locally, sir. Trying silent background playback..."
                 }
-                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "media_play_external")
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "media_play_headless_fallback")
             }
         }
 
@@ -181,7 +180,7 @@ object MediaDomain {
             "آهنگ پخش کن", "موزیک بزار", "موسیقی پخش کن", "آهنگ بزار", "یه آهنگ پخش کن", "موزیک پخش کن"
         )
         if (generalPlayWords.any { norm == it || norm.contains(it) }) {
-            MediaEngine.handleMediaPlay(context, "audio", "", null, "local", false)
+            MediaEngine.handleMediaPlay(context, "audio", "", null, "local", false, allowLaunchUi = false)
             val reply = if (isFa) "در حال پخش موسیقی قربان." else "Playing music, sir."
             return LocalRouteResult(handled = true, spokenFeedback = reply, category = "media_play_general")
         }

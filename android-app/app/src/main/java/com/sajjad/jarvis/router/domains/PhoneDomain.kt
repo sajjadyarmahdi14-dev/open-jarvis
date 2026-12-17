@@ -3,6 +3,7 @@ package com.sajjad.jarvis.router.domains
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.os.PowerManager
 import android.provider.CallLog
 import android.util.Log
 import com.sajjad.jarvis.AppLauncher
@@ -82,7 +83,8 @@ object PhoneDomain {
         // Check explicit emergency keywords first
         val emergencyNumber = DeviceController.resolveEmergencyNumber(norm)
         if (emergencyNumber != null) {
-            DeviceController.makeCall(context, emergencyNumber)
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            DeviceController.makeCall(context, emergencyNumber, allowLaunchUi = false, speakerOn = !(pm?.isInteractive ?: true))
             val reply = if (isFa) "در حال برقراری تماس با $clean ($emergencyNumber) قربان." else "Calling emergency service $emergencyNumber, sir."
             return LocalRouteResult(handled = true, spokenFeedback = reply, category = "phone_emergency")
         }
@@ -106,7 +108,8 @@ object PhoneDomain {
         if (!callTarget.isNullOrBlank()) {
             val targetClean = callTarget.removePrefix("to ").trim()
             if (targetClean.isNotBlank()) {
-                DeviceController.makeCall(context, targetClean)
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                DeviceController.makeCall(context, targetClean, allowLaunchUi = false, speakerOn = !(pm?.isInteractive ?: true))
                 val reply = if (isFa) "در حال برقراری تماس با $targetClean قربان." else "Calling $targetClean, sir."
                 return LocalRouteResult(handled = true, spokenFeedback = reply, category = "phone_call")
             }
