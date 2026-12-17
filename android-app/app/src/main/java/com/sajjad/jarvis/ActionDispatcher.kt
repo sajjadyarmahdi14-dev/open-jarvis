@@ -66,9 +66,9 @@ object ActionDispatcher {
         )
         if (nonLaunchPrefixes.any { clean.startsWith(it) }) return false
 
-        val enLaunch = Regex("^(?:open|launch|show|start)\s+\S+").containsMatchIn(clean)
-        val faLaunch = Regex("^(?:باز کن|اجرا کن|نشون بده|برو تو|برو توی)\s+\S+").containsMatchIn(clean) ||
-            Regex("^.+?\s+(?:رو|را)?\s*(?:باز کن|اجرا کن|نشون بده|بالا بیار|بیار بالا)$").containsMatchIn(clean)
+        val enLaunch = Regex("""^(?:open|launch|show|start)\s+\S+""").containsMatchIn(clean)
+        val faLaunch = Regex("""^(?:باز کن|اجرا کن|نشون بده|برو تو|برو توی)\s+\S+""").containsMatchIn(clean) ||
+            Regex("""^.+?\s+(?:رو|را)?\s*(?:باز کن|اجرا کن|نشون بده|بالا بیار|بیار بالا)$""").containsMatchIn(clean)
         return enLaunch || faLaunch
     }
 
@@ -110,21 +110,21 @@ object ActionDispatcher {
     fun dispatchActions(
         context: Context,
         actions: JSONArray?,
-        onFeedback: ((String) -> Unit)? = null,
-        allowLaunchUi: Boolean = false
+        allowLaunchUi: Boolean = false,
+        onFeedback: ((String) -> Unit)? = null
     ) {
         if (actions == null || actions.length() == 0) return
         for (i in 0 until actions.length()) {
             val act = actions.optJSONObject(i) ?: continue
-            dispatchAction(context, act, onFeedback, allowLaunchUi = allowLaunchUi)
+            dispatchAction(context, act, allowLaunchUi = allowLaunchUi, onFeedback = onFeedback)
         }
     }
 
     fun dispatchAction(
         context: Context,
         rawAct: JSONObject,
-        onFeedback: ((String) -> Unit)? = null,
-        allowLaunchUi: Boolean = false
+        allowLaunchUi: Boolean = false,
+        onFeedback: ((String) -> Unit)? = null
     ): Boolean {
         // Unpack nested "args" if present (from LLM tool calls)
         val act = JSONObject()
