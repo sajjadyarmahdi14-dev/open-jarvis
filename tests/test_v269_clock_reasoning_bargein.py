@@ -271,3 +271,77 @@ def test_chain_of_thought_thought_tags_and_monologue_stripped_everywhere(isolate
     assert "Systems are green, sir." in emitted_tokens
     assert emitted_sentences == "Systems are green, sir."
     assert captured_google_bodies[0].get("reasoning_effort") == "none"
+
+
+def test_stt_barge_in_fast_path_wake_priority_and_timeout(isolated_v269_env):
+    """Verify /api/stt?barge_in=1 uses fast timeout and prioritizes Jarvis wake variants."""
+    import io
+    import struct
+    import wave
+
+    assert server._select_bilingual_transcript("جارویش", "hello", "auto") == "جارویش"
+    assert server._select_bilingual_transcript("یا رویس بس کن", "yeah reese", "auto") == "یا رویس بس کن"
+    assert server._select_bilingual_transcript("سلام", "jarves stop", "auto") == "jarves stop"
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<1600h", *([500] * 1600)))
+    wav_bytes = buf.getvalue()
+
+    seen_timeouts = []
+
+    async def fake_transcribe_async(data: bytes, requested_lang: str = "auto", timeout_s: float = 4.5) -> str:
+        seen_timeouts.append(timeout_s)
+        return "جارویس"
+
+    client = TestClient(server.app)
+    with patch.object(server, "_do_transcribe_async", side_effect=fake_transcribe_async):
+        r_barge = client.post(
+            "/api/stt?barge_in=1",
+            content=wav_bytes,
+            headers={"Content-Type": "audio/wav", "X-Barge-In": "true"},
+        )
+        r_norm = client.post(
+            "/api/stt",
+            content=wav_bytes,
+            headers={"Content-Type": "audio/wav"},
+        )
+
+    assert r_barge.status_code == 200
+    assert r_barge.json()["transcript"] == "جارویس"
+    assert r_norm.status_code == 200
+    assert seen_timeouts == [1.8, 4.5]
+
+
+def test_v269_android_barge_in_architecture_contracts():
+    """Verify v2.6.9-android dedicated live voice & manual barge-in contracts."""
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    pve = (repo / "android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt").read_text(encoding="utf-8")
+    svc = (repo / "android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt").read_text(encoding="utf-8")
+    main = (repo / "android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt").read_text(encoding="utf-8")
+    hud = (repo / "android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt").read_text(encoding="utf-8")
+    gradle = (repo / "android-app/app/build.gradle.kts").read_text(encoding="utf-8")
+
+    assert 'versionName = "2.6.9"' in gradle
+    assert "LockFreePcmRingBuffer" in pve
+    assert "BARGE_IN_SLIDE_INTERVAL_MS = 350L" in pve
+    assert "BARGE_IN_SNAPSHOT_MS = BARGE_IN_PRE_SPIKE_MS + BARGE_IN_POST_SPIKE_MS" in pve
+    assert "BARGE_IN_TAIL_FLUSH_MS = 120L" in pve
+    assert "BARGE_IN_STT_TIMEOUT_MS = 2000L" in pve
+    assert "AudioSource.VOICE_COMMUNICATION" in pve
+    assert "AcousticEchoCanceler" in pve
+    assert "shouldUseSpeakingEchoCanceler" in pve
+    assert "extractWavDataSize" in pve
+    assert "fun isJarvisWakeWord" in pve
+    assert "bargeInSttClient" in pve
+
+    assert "fun executeAtomicBargeIn" in svc
+    assert "VibrationEffect.createOneShot(35L" in svc
+    assert "bargeInSttClient" in svc
+    assert "service.executeAtomicBargeIn()" in main
+    assert "service.executeAtomicBargeIn()" in hud

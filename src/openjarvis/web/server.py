@@ -4935,12 +4935,12 @@ def _normalize_audio(wav_bytes: bytes) -> tuple[bytes, float, float]:
 
 
 _STT_WAKE_WORDS_FA = (
-    "جارویس", "جرویس", "جارویز", "جرویز", "چارویس", "چرویس",
-    "جاروویس", "جاربیس", "دارویس", "یارویس", "جارو بیس",
+    "جارویس", "جارویش", "جرویس", "جارویز", "جرویز", "چارویس", "چرویس",
+    "جاروویس", "جاربیس", "دارویس", "یارویس", "یا رویس", "جا رویس", "جارو بیس",
 )
 _STT_WAKE_WORDS_EN = (
     "jarvis", "hey jarvis", "hi jarvis", "ok jarvis", "jervis",
-    "javis", "garvis", "charvis", "jarvish", "jarvez", "travis",
+    "javis", "garvis", "charvis", "jarvish", "jarviz", "jarvez", "jarves", "travis",
 )
 
 
@@ -4950,7 +4950,8 @@ def _select_bilingual_transcript(txt_fa: str, txt_en: str, requested_lang: str) 
         return txt_fa or txt_en
     if req_clean in ("en", "en-us"):
         return txt_en or txt_fa
-    fa_has_wake = any(w in txt_fa.lower() for w in _STT_WAKE_WORDS_FA)
+    fa_norm = txt_fa.replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک").lower()
+    fa_has_wake = any(w in fa_norm for w in _STT_WAKE_WORDS_FA)
     en_has_wake = any(w in txt_en.lower() for w in _STT_WAKE_WORDS_EN)
     has_fa_chars = any("\u0600" <= c <= "\u06FF" for c in txt_fa)
     if fa_has_wake:
@@ -4962,8 +4963,8 @@ def _select_bilingual_transcript(txt_fa: str, txt_en: str, requested_lang: str) 
     return txt_en or txt_fa
 
 
-async def _do_transcribe_async(data: bytes, requested_lang: str = "auto") -> str:
-    """Single concurrent fa-IR + en-US Google STT pass via asyncio.gather with a 4.5s hard timeout."""
+async def _do_transcribe_async(data: bytes, requested_lang: str = "auto", timeout_s: float = 4.5) -> str:
+    """Single concurrent fa-IR + en-US Google STT pass via asyncio.gather with bounded hard timeout."""
     norm_data, duration, rms = _normalize_audio(data)
     try:
         import speech_recognition as sr
@@ -4979,16 +4980,17 @@ async def _do_transcribe_async(data: bytes, requested_lang: str = "auto") -> str
             except Exception:
                 return ""
 
+        capped_timeout = max(1.0, min(4.5, float(timeout_s)))
         try:
             txt_fa, txt_en = await asyncio.wait_for(
                 asyncio.gather(
                     asyncio.to_thread(_recognize, "fa-IR"),
                     asyncio.to_thread(_recognize, "en-US"),
                 ),
-                timeout=4.5,
+                timeout=capped_timeout,
             )
         except asyncio.TimeoutError:
-            logger.warning("STT timed out after 4.5s (bytes=%d, dur=%.2fs)", len(data), duration)
+            logger.warning("STT timed out after %.1fs (bytes=%d, dur=%.2fs)", capped_timeout, len(data), duration)
             return ""
 
         result = _select_bilingual_transcript(txt_fa, txt_en, requested_lang)
@@ -5071,8 +5073,14 @@ async def stt_endpoint(request: Request):
     if not audio_bytes or len(audio_bytes) < 4:
         return {"success": False, "transcript": "", "text": "", "language": "en", "error": "Received empty or invalid audio data"}
 
+    is_barge_in = (
+        request.query_params.get("barge_in", "").lower() in ("1", "true", "yes")
+        or request.headers.get("x-barge-in", "").lower() in ("1", "true", "yes")
+    )
+    stt_timeout = 1.8 if is_barge_in else 4.5
+
     if _do_transcribe is _ORIGINAL_DO_TRANSCRIBE:
-        transcript = await _do_transcribe_async(audio_bytes, req_lang)
+        transcript = await _do_transcribe_async(audio_bytes, req_lang, timeout_s=stt_timeout)
     else:
         try:
             transcript = await asyncio.to_thread(_do_transcribe, audio_bytes, req_lang)

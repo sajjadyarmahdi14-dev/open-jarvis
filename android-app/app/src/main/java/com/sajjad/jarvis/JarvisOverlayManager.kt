@@ -470,9 +470,9 @@ class JarvisOverlayManager(private val context: Context) {
 
             setOnClickListener {
                 val service = JarvisVoiceService.instance
-                if (service?.isTtsSpeaking == true || service?.acousticState == JarvisVoiceService.AcousticState.SPEAKING) {
-                    Log.i(TAG, "HUD pill tapped during speaking: Triggering Hard Stop!")
-                    service.triggerHardStop(speakAck = true, isFa = false)
+                if (service?.isSpeakingActive() == true) {
+                    Log.i(TAG, "HUD pill tapped during speaking: Triggering executeAtomicBargeIn!")
+                    service.executeAtomicBargeIn()
                 } else if (com.sajjad.jarvis.VoiceRecorderEngine.isRecording) {
                     Log.i(TAG, "HUD pill tapped during voice memo: Stopping voice recorder!")
                     com.sajjad.jarvis.VoiceRecorderEngine.stopRecording(context)

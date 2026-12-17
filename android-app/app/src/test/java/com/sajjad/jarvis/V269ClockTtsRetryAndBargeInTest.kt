@@ -15,11 +15,14 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.TimeZone
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class V269ClockTtsRetryAndBargeInTest {
 
@@ -232,5 +235,251 @@ class V269ClockTtsRetryAndBargeInTest {
         assertTrue("Active /api/chat/stream MUST be cancelled immediately", activeStreamCancelled.get())
         assertTrue("Queued TTS chunks MUST be cleared immediately", queueCleared.get())
         assertEquals("LISTENING", currentState.get())
+    }
+
+    @Test
+    fun testExecuteAtomicBargeInWakeOnlyStopsPlayersCancelsStreamDrainsPrefetchQueueAndEntersListening() = runBlocking {
+        val wakeOnlyInputs = listOf(
+            "Jarvis",
+            "jarvis!",
+            "jarvish",
+            "jarviz",
+            "jarves",
+            "جارویس",
+            "جارویش",
+            "جارویز",
+            "یا رویس",
+            "سلام، جارویش!"
+        )
+        for (wake in wakeOnlyInputs) {
+            assertTrue("Expected '$wake' to match isJarvisWakeWord", ProVoiceEngine.isJarvisWakeWord(wake))
+            val parsed = ProVoiceEngine.parseBargeInWakeTranscript(wake)
+            assertTrue(parsed.isWake)
+            assertEquals("Expected wake-only '$wake' to yield empty inline command", "", parsed.commandText)
+        }
+
+        val generationId = AtomicLong(10L)
+        val mediaPlayerStopped = AtomicBoolean(false)
+        val localTtsStopped = AtomicBoolean(false)
+        val activeStreamCancelled = AtomicBoolean(false)
+        val hapticTicked = AtomicBoolean(false)
+        val echoTailFlushed = AtomicBoolean(false)
+        val state = AtomicReference("SPEAKING")
+        val playedChunks = CopyOnWriteArrayList<String>()
+        val scope = CoroutineScope(Dispatchers.Default + Job())
+
+        val pipeline = SpeechPrefetchPipeline(
+            scope = scope,
+            generationProvider = { generationId.get() },
+            fetcher = { text, g, _ ->
+                delay(70)
+                if (g != generationId.get()) null else text.toByteArray()
+            },
+            player = { text, _, g, _ ->
+                if (g == generationId.get()) playedChunks.add(text)
+                true
+            },
+            maxConcurrentPrefetch = 2,
+            bufferCapacity = 4,
+            finalCooldownMs = 0L
+        )
+        pipeline.start()
+        pipeline.enqueue(
+            listOf(
+                "First sentence interrupted mid-stream by live Jarvis barge-in.",
+                "Second queued sentence that must be drained immediately.",
+                "Third queued sentence that must never play."
+            ),
+            generationId = 10L
+        )
+        delay(20)
+
+        val controller = LiveWakeBargeInController(
+            bumpGenerationId = { generationId.incrementAndGet() },
+            stopMediaPlayer = { mediaPlayerStopped.set(true) },
+            stopLocalTts = { localTtsStopped.set(true) },
+            cancelActiveStream = { activeStreamCancelled.set(true) },
+            clearQueuedChunks = { pipeline.cancelAll() },
+            enterActiveListening = { state.set("ACTIVE_CONVERSATION") },
+            triggerHapticTick = { hapticTicked.set(true) },
+            flushEchoTail = { echoTailFlushed.set(true) }
+        )
+
+        val parsed = ProVoiceEngine.parseBargeInWakeTranscript("جارویش")
+        assertTrue(ProVoiceEngine.isJarvisWakeWord("جارویش"))
+        val newGen = controller.executeAtomicBargeIn(parsed.commandText)
+
+        delay(160)
+        assertEquals(11L, newGen)
+        assertEquals(11L, generationId.get())
+        assertTrue(mediaPlayerStopped.get())
+        assertTrue(localTtsStopped.get())
+        assertTrue(activeStreamCancelled.get())
+        assertTrue(hapticTicked.get())
+        assertTrue(echoTailFlushed.get())
+        assertEquals(0, pipeline.pendingCount())
+        assertTrue("Drained prefetch queue must play zero queued chunks", playedChunks.isEmpty())
+        assertEquals("ACTIVE_CONVERSATION", state.get())
+        pipeline.stop()
+    }
+
+    @Test
+    fun testExecuteAtomicBargeInWithInlineCommandStopsPlaybackAndDispatchesCommand() {
+        val cases = listOf(
+            "Jarvis stop" to "stop",
+            "جارویس بس کن" to "بس کن",
+            "Jarvis what time is it" to "what time is it",
+            "یا رویس ساعت چنده" to "ساعت چنده"
+        )
+        for ((transcript, expectedCmd) in cases) {
+            assertTrue(ProVoiceEngine.isJarvisWakeWord(transcript))
+            val parsed = ProVoiceEngine.parseBargeInWakeTranscript(transcript)
+            assertTrue(parsed.isWake)
+            assertEquals(expectedCmd, parsed.commandText)
+
+            val gen = AtomicLong(2L)
+            val mediaStopped = AtomicBoolean(false)
+            val ttsStopped = AtomicBoolean(false)
+            val streamCancelled = AtomicBoolean(false)
+            val queueCleared = AtomicBoolean(false)
+            val dispatched = AtomicReference("")
+            val enteredListening = AtomicBoolean(false)
+
+            val controller = LiveWakeBargeInController(
+                bumpGenerationId = { gen.incrementAndGet() },
+                stopMediaPlayer = { mediaStopped.set(true) },
+                stopLocalTts = { ttsStopped.set(true) },
+                cancelActiveStream = { streamCancelled.set(true) },
+                clearQueuedChunks = { queueCleared.set(true) },
+                enterActiveListening = { enteredListening.set(true) },
+                dispatchCommand = { cmd -> dispatched.set(cmd) }
+            )
+
+            val newGen = controller.executeAtomicBargeIn(parsed.commandText)
+            assertEquals(3L, newGen)
+            assertTrue(mediaStopped.get())
+            assertTrue(ttsStopped.get())
+            assertTrue(streamCancelled.get())
+            assertTrue(queueCleared.get())
+            assertFalse("Inline command must dispatch immediately instead of waiting in passive listening", enteredListening.get())
+            assertEquals(expectedCmd, dispatched.get())
+        }
+    }
+
+    @Test
+    fun testSelfEchoGuardBlocksLoudspeakerWhileAllowingHeadphoneBargeIn() {
+        val monitor = ProVoiceEngine.Companion.SpeakingBargeInMonitor()
+        val selfEchoChunks = listOf(
+            "You can just say Jarvis whenever you want.",
+            "هر وقت خواستید بگویید جارویس در خدمت شماست.",
+            "J.A.R.V.I.S. diagnostics nominal."
+        )
+
+        for (chunk in selfEchoChunks) {
+            monitor.reset()
+            val speakerStep = monitor.step(
+                nowMs = 100L,
+                filteredRms = 1100.0,
+                hasHeadphones = false,
+                currentlySpokenText = chunk,
+                allowBargeIn = true,
+                currentSampleIndex = 1600L
+            )
+            assertTrue("Loudspeaker must suppress self-echo for '$chunk'", speakerStep is ProVoiceEngine.Companion.SpeakingBargeInMonitor.StepAction.SuppressedSelfEcho)
+
+            // With headphones connected, user speaking above 180f RMS triggers 1.1s snapshot cleanly
+            monitor.reset()
+            var spikeAtMs = -1L
+            var readyDurationMs = -1L
+            for (i in 0..20) {
+                val now = i * 50L
+                val act = monitor.step(
+                    nowMs = now,
+                    filteredRms = 260.0,
+                    hasHeadphones = true,
+                    currentlySpokenText = chunk,
+                    allowBargeIn = true,
+                    ambientNoiseFloor = 80.0,
+                    currentSampleIndex = (i + 1) * 800L
+                )
+                if (act is ProVoiceEngine.Companion.SpeakingBargeInMonitor.StepAction.SpeechSpikeOnset) {
+                    spikeAtMs = now
+                }
+                if (act is ProVoiceEngine.Companion.SpeakingBargeInMonitor.StepAction.CaptureReady) {
+                    readyDurationMs = act.durationMs
+                    break
+                }
+            }
+            assertTrue("Headphones must allow barge-in spike onset for '$chunk'", spikeAtMs >= 0L)
+            assertEquals(ProVoiceEngine.BARGE_IN_SNAPSHOT_MS, readyDurationMs)
+        }
+
+        // AEC allowed ONLY during SPEAKING with allowBargeIn=true, detached in STANDBY/ACTIVE_CONVERSATION
+        assertTrue(ProVoiceEngine.shouldUseSpeakingEchoCanceler(ProVoiceEngine.EngineState.SPEAKING, true))
+        assertFalse(ProVoiceEngine.shouldUseSpeakingEchoCanceler(ProVoiceEngine.EngineState.SPEAKING, false))
+        assertFalse(ProVoiceEngine.shouldUseSpeakingEchoCanceler(ProVoiceEngine.EngineState.STANDBY, true))
+        assertFalse(ProVoiceEngine.shouldUseSpeakingEchoCanceler(ProVoiceEngine.EngineState.ACTIVE_CONVERSATION, true))
+    }
+
+    @Test
+    fun testNonWakeBackgroundSpeechDoesNotInterruptAndRingBufferExtractsSlidingSnapshot() {
+        val nonWakeTranscripts = listOf(
+            "",
+            "hello world",
+            "what is the temperature outside",
+            "customer service desk is open",
+            "سلام امروز هوا چطوره"
+        )
+        val gen = AtomicLong(7L)
+        val stopped = AtomicBoolean(false)
+        val controller = LiveWakeBargeInController(
+            bumpGenerationId = { gen.incrementAndGet() },
+            stopMediaPlayer = { stopped.set(true) },
+            stopLocalTts = { stopped.set(true) },
+            cancelActiveStream = { stopped.set(true) },
+            clearQueuedChunks = { stopped.set(true) },
+            enterActiveListening = { stopped.set(true) }
+        )
+
+        for (noise in nonWakeTranscripts) {
+            assertFalse("Non-wake '$noise' must NOT match isJarvisWakeWord", ProVoiceEngine.isJarvisWakeWord(noise))
+            if (ProVoiceEngine.isJarvisWakeWord(noise)) {
+                controller.executeAtomicBargeIn(noise)
+            }
+        }
+        assertEquals(7L, gen.get())
+        assertFalse("Non-wake speech during SPEAKING must NOT interrupt active playback", stopped.get())
+
+        // Verify 2.0s LockFreePcmRingBuffer extracts exact 1.1s (600ms pre + 500ms post) snapshot
+        val ring = ProVoiceEngine.Companion.LockFreePcmRingBuffer()
+        assertEquals(32000, ring.capacitySamples)
+        repeat(30) { chunkIdx -> // 1.5s = 24000 shorts
+            val frame = ShortArray(ProVoiceEngine.CHUNK_SAMPLES) { (chunkIdx + 1).toShort() }
+            ring.write(frame, frame.size)
+        }
+        val spikeSample = 16000L // at 1.0s
+        val pcm = ring.snapshotRangeSamples(
+            spikeSample - ProVoiceEngine.BARGE_IN_PRE_SPIKE_SAMPLES,
+            spikeSample + ProVoiceEngine.BARGE_IN_POST_SPIKE_SAMPLES
+        )
+        assertEquals(ProVoiceEngine.BARGE_IN_SNAPSHOT_SAMPLES * 2, pcm.size)
+
+        // Verify WAV header validation rejects empty/broken headers and accepts non-empty PCM
+        assertEquals(0, ProVoiceEngine.extractWavDataSize(ByteArray(44)))
+        val wavHeader = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
+        wavHeader.put("RIFF".toByteArray(Charsets.US_ASCII))
+        wavHeader.putInt(36 + pcm.size)
+        wavHeader.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+        wavHeader.putInt(16)
+        wavHeader.putShort(1)
+        wavHeader.putShort(1)
+        wavHeader.putInt(16000)
+        wavHeader.putInt(32000)
+        wavHeader.putShort(2)
+        wavHeader.putShort(16)
+        wavHeader.put("data".toByteArray(Charsets.US_ASCII))
+        wavHeader.putInt(pcm.size)
+        wavHeader.put(pcm)
+        assertEquals(pcm.size, ProVoiceEngine.extractWavDataSize(wavHeader.array()))
     }
 }

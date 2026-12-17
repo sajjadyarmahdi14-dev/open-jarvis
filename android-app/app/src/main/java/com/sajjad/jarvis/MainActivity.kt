@@ -728,9 +728,9 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
 
     fun triggerVoiceListen() {
         val service = JarvisVoiceService.instance
-        if (service?.isTtsSpeaking == true || service?.acousticState == JarvisVoiceService.AcousticState.SPEAKING) {
-            service.triggerBargeInAbort()
-            voiceStateText.value = "INTERRUPTED: Say \"Jarvis\""
+        if (service?.isSpeakingActive() == true) {
+            service.executeAtomicBargeIn()
+            voiceStateText.value = "LISTENING (Tap to Stop)..."
         } else if (service?.isListeningOrRecording() == true) {
             service.toggleTapToTalk()
             voiceStateText.value = "TRANSCRIBING..."

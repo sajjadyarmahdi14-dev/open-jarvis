@@ -415,7 +415,7 @@ object TtsRetryHelper {
 /**
  * Pure-Kotlin live wake barge-in coordinator proving atomic bump of speechGenerationId,
  * MediaPlayer stop, local TextToSpeech stop, active stream cancellation, queue clear,
- * and immediate transition into ACTIVE_CONVERSATION (LISTENING).
+ * 35ms haptic confirmation, 120ms tail flush, and smart continuation (listening vs inline command).
  */
 class LiveWakeBargeInController(
     private val bumpGenerationId: () -> Long,
@@ -423,15 +423,27 @@ class LiveWakeBargeInController(
     private val stopLocalTts: () -> Unit,
     private val cancelActiveStream: () -> Unit,
     private val clearQueuedChunks: () -> Unit,
-    private val enterActiveListening: () -> Unit
+    private val enterActiveListening: () -> Unit,
+    private val triggerHapticTick: () -> Unit = {},
+    private val flushEchoTail: () -> Unit = {},
+    private val dispatchCommand: (String) -> Unit = {}
 ) {
-    fun executeWakeInterrupt(): Long {
+    fun executeAtomicBargeIn(commandText: String = ""): Long {
         val nextGen = bumpGenerationId()
-        runCatching { cancelActiveStream() }
-        runCatching { clearQueuedChunks() }
         runCatching { stopMediaPlayer() }
         runCatching { stopLocalTts() }
-        runCatching { enterActiveListening() }
+        runCatching { cancelActiveStream() }
+        runCatching { clearQueuedChunks() }
+        runCatching { triggerHapticTick() }
+        runCatching { flushEchoTail() }
+        val stripped = commandText.trim()
+        if (stripped.isBlank()) {
+            runCatching { enterActiveListening() }
+        } else {
+            runCatching { dispatchCommand(stripped) }
+        }
         return nextGen
     }
+
+    fun executeWakeInterrupt(): Long = executeAtomicBargeIn("")
 }
