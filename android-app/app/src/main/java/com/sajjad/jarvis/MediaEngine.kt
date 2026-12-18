@@ -417,8 +417,10 @@ object MediaEngine {
     ): MediaPlaybackStrategy {
         val clean = query?.trim()?.lowercase(Locale.ROOT) ?: ""
         val isGeneric = clean.isBlank() || clean in setOf(
-            "music", "play music", "play", "song", "a song", "some music", "play song", "songs",
-            "اهنگ", "آهنگ", "موزیک", "یه آهنگ", "یک آهنگ", "موزیک بزار", "آهنگ بزار", "پخش آهنگ", "پخش موزیک"
+            "music", "play music", "play", "song", "a song", "play a song", "some music",
+            "play some music", "play song", "songs", "track", "a track", "play track", "play a track",
+            "اهنگ", "آهنگ", "موزیک", "موسیقی", "یه آهنگ", "یک آهنگ", "یه موزیک",
+            "موزیک بزار", "آهنگ بزار", "پخش آهنگ", "پخش موزیک", "آهنگ پخش کن", "یه آهنگ پخش کن", "موسیقی پخش کن"
         )
         if (isGeneric) {
             return if (hasLocalTrack) MediaPlaybackStrategy.HEADLESS_LOCAL_PLAYER
@@ -716,6 +718,7 @@ object MediaEngine {
         } catch (e: Exception) {
             Log.w(TAG, "MediaSession transport control error: ${e.message}")
         }
+        if (handledBySession) return
 
         // Layer 3: Fallback to Universal AudioManager Media Key Event (DOWN + UP)
         when (cmd) {
