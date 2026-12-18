@@ -337,8 +337,8 @@ class JarvisVoiceService : Service() {
                     }
                 }
                 if (wakeLock?.isHeld != true) {
-                    wakeLock?.acquire()
-                    Log.i(TAG, "PARTIAL_WAKE_LOCK OpenJarvis::VoiceEngineWakeLock acquired")
+                    wakeLock?.acquire(10L * 60L * 1000L) // Bounded 10-minute wake lock for battery safety
+                    Log.i(TAG, "PARTIAL_WAKE_LOCK OpenJarvis::VoiceEngineWakeLock acquired (10m timeout)")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "WakeLock acquire error: ${e.message}")
@@ -1357,8 +1357,6 @@ class JarvisVoiceService : Service() {
                     val utteranceStream = ByteArrayOutputStream()
 
                     var ambientNoiseFloor = 180.0
-                    var ttsEchoBaseline = 150.0
-                    var bargeInSustainedMs = 0L
                     var lastSpeechTimestamp = 0L
                     var utteranceStartTime = 0L
                     var consecutiveZeroReads = 0
@@ -1657,6 +1655,7 @@ class JarvisVoiceService : Service() {
         } catch (_: Exception) {}
 
         speechPipeline?.cancelAll()
+        StreamGuard.shared.clearAll() // Ensure next command after barge-in is never falsely suppressed
         pendingSpeechCount.set(0)
         currentlySpokenText = ""
         proVoiceEngine?.setSpeakingContext("")
@@ -1710,6 +1709,9 @@ class JarvisVoiceService : Service() {
         val strippedCmd = commandText.trim()
         val hasInlineCmd = strippedCmd.isNotBlank()
         val newGen = abortAudioAndQueueState()
+        val hasHeadphones = PocketAudioHelper.isHeadphonesConnected(this)
+        val threshold = BargeInController.thresholdForOutput(hasHeadphones)
+        Log.i(TAG, "Atomic barge-in (headphones=$hasHeadphones, lockedOrOff=${PocketAudioHelper.isLockedOrScreenOff(this)}, rmsThreshold=${threshold.rmsThreshold})")
         triggerBargeInHapticTick()
         proVoiceEngine?.prepareForBargeInHandoff(hasInlineCommand = hasInlineCmd)
 

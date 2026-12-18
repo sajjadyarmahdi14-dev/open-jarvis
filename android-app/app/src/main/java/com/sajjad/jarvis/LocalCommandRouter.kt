@@ -64,6 +64,36 @@ object LocalCommandRouter {
             val liveRes = handleLiveMultimodalControls(context, rawText, clean, lower, isFa)
             if (liveRes.handled) return liveRes
 
+            // 0.8 v2.8.0 Readiness, Undo & Close-App Symmetry
+            if (ReadinessChecker.isReadinessQuery(clean)) {
+                val report = ReadinessChecker.check(context)
+                return LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = ReadinessChecker.formatSpoken(report, isFa),
+                    category = "readiness_check"
+                )
+            }
+            if (ActionSymmetryRegistry.isUndoCommand(clean)) {
+                var spoken: String? = null
+                ActionDispatcher.dispatchAction(context, JSONObject().put("type", "undo_last_action")) { spoken = it }
+                return LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = spoken ?: (if (isFa) "درخواست بازگشت انجام شد." else "Undo processed, sir."),
+                    category = "undo_last_action"
+                )
+            }
+            val closeTarget = ActionSymmetryRegistry.parseCloseAppTarget(clean)
+            if (closeTarget != null) {
+                val payload = JSONObject().put("type", "close_app")
+                if (closeTarget.isNotBlank()) payload.put("target", closeTarget)
+                ActionDispatcher.dispatchAction(context, payload)
+                return LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = if (isFa) "در حال بستن برنامه هستم قربان." else "Closing the app, sir.",
+                    category = "symmetry_close_app"
+                )
+            }
+
             // 1. Media Domain (Next, Prev, Pause, Stop, Resume, Seek, Info, Live Device Search)
             val mediaRes = MediaDomain.handle(context, rawText, clean, lower, isFa)
             if (mediaRes.handled) return mediaRes

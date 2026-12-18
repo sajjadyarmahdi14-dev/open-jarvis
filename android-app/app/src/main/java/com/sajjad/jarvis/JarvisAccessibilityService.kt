@@ -1586,4 +1586,49 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // v2.8.0 Universal Invisible On-Screen Control Engine Bridge
+    // -------------------------------------------------------------------------
+    fun captureCompactSnapshotJson(maxNodes: Int = 180): JSONArray {
+        return ScreenControlEngine.captureSnapshotJson(this, maxNodes)
+    }
+
+    fun tapNodeFuzzy(query: String): Boolean {
+        return ScreenControlEngine.tapNode(this, query)
+    }
+
+    fun longPressNodeFuzzy(query: String): Boolean {
+        return ScreenControlEngine.longPressNode(this, query)
+    }
+
+    fun dismissCurrentAppFromRecentsAsync(
+        targetLabelOrPackage: String? = null,
+        onDone: ((Boolean, String) -> Unit)? = null
+    ) {
+        serviceScope.launch(Dispatchers.Main) {
+            val (ok, mode) = ScreenControlEngine.dismissCurrentAppFromRecents(this@JarvisAccessibilityService, targetLabelOrPackage)
+            onDone?.invoke(ok, mode)
+        }
+    }
+
+    fun executeUniversalScreenStepsAsync(
+        sessionId: String,
+        steps: List<ScreenControlEngine.ScreenStep>,
+        isFa: Boolean = false,
+        onComplete: ((ScreenControlEngine.MultiStepResult) -> Unit)? = null
+    ) {
+        serviceScope.launch(Dispatchers.Main) {
+            val result = ScreenControlEngine.executeScreenSteps(
+                service = this@JarvisAccessibilityService,
+                sessionId = sessionId,
+                steps = steps,
+                isFa = isFa,
+                visionFallback = ScreenControlEngine.VisionFallbackProvider {
+                    captureScreenBase64Suspend()
+                }
+            )
+            onComplete?.invoke(result)
+        }
+    }
 }

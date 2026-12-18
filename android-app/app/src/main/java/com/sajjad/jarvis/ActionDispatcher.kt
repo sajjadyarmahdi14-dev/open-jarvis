@@ -103,8 +103,31 @@ object ActionDispatcher {
                 if (allowLaunchUi) "messenger_launch_ui" else "messenger_headless_remote_input"
             "reply_notification" -> "notification_headless_remote_input"
             "android_call", "call", "phone_call" -> "call_direct_telecom"
+            "close_app", "dismiss_app", "minimize_app" -> "symmetry_close_app"
+            "undo", "undo_last_action" -> "symmetry_undo_last"
+            "check_readiness", "readiness_check" -> "diagnostic_readiness"
+            "screen_tap", "screen_long_press", "screen_swipe", "screen_scroll_to_find", "screen_type", "screen_snapshot" -> "screen_control_invisible"
             else -> if (allowLaunchUi) "default_ui_allowed" else "default_headless"
         }
+    }
+
+    /**
+     * Pure v2.8.0 routing decision helper for unit tests and dispatch transparency.
+     */
+    fun resolveV280CommandRoute(rawCommand: String): String {
+        val clean = rawCommand.trim()
+        if (ReadinessChecker.isReadinessQuery(clean)) return "readiness_checker"
+        if (ActionSymmetryRegistry.isUndoCommand(clean)) return "undo_stack"
+        if (ActionSymmetryRegistry.parseCloseAppTarget(clean) != null) return "symmetry_close_app"
+        val norm = ScreenControlEngine.normalizeText(clean)
+        if (Regex("""^(?:swipe|سوایپ)\s+(?:left|right|up|down|چپ|راست|بالا|پایین)$""").containsMatchIn(norm)) {
+            return "screen_swipe"
+        }
+        if (Regex("""^(?:scroll|اسکرول)\s+(?:up|down|بالا|پایین)$""").containsMatchIn(norm)) {
+            return "screen_scroll"
+        }
+        if (isExplicitUiLaunchCommand(clean)) return "launch_app_ui"
+        return "headless_default"
     }
 
     fun dispatchActions(
@@ -163,11 +186,16 @@ object ActionDispatcher {
             return false
         }
 
-        val effectiveAllowLaunchUi = resolveAllowLaunchUi(
-            actionType = rawType,
-            explicitFlag = allowLaunchUi,
-            allowLaunchUiInPayload = act.optBoolean("allow_launch_ui", false)
-        )
+        val isPocketLocked = PocketAudioHelper.isLockedOrScreenOff(context)
+        val effectiveAllowLaunchUi = if (isPocketLocked && rawType !in EXPLICIT_UI_LAUNCH_TYPES) {
+            false
+        } else {
+            resolveAllowLaunchUi(
+                actionType = rawType,
+                explicitFlag = allowLaunchUi,
+                allowLaunchUiInPayload = act.optBoolean("allow_launch_ui", false)
+            )
+        }
         lastDispatchedAction = rawType
         lastActionTimestamp = System.currentTimeMillis()
         lastAllowLaunchUi = effectiveAllowLaunchUi
@@ -175,6 +203,38 @@ object ActionDispatcher {
 
         val isFa = JarvisVoiceService.isPersianOrArabic(act.toString()) ||
                 (Locale.getDefault().language == "fa")
+
+        // v2.8.0 Freefall-inspired SafetyGate (un-overridable Risk Floor)
+        val safetyTarget = listOf(
+            act.optString("target", ""),
+            act.optString("app", ""),
+            act.optString("message", ""),
+            act.optString("text", ""),
+            act.optString("phone", ""),
+            act.optString("query", "")
+        ).filter { it.isNotBlank() }.joinToString(" ")
+        val llmRisk = act.optDouble("risk_score", 0.0).toFloat()
+        val userConfirmed = act.optBoolean("user_confirmed", false)
+        val safetyDecision = SafetyGate.evaluate(rawType, safetyTarget, llmRisk, userConfirmed)
+        if (safetyDecision.requiresConfirmation) {
+            val prompt = SafetyGate.spokenConfirmationPrompt(safetyDecision, isFa)
+            lastActionResult = "Blocked by SafetyGate (${safetyDecision.matchedRule})"
+            onFeedback?.invoke(prompt)
+            return false
+        }
+
+        // v2.8.0 StreamGuard (optional session_id + chunk_offset idempotency guard)
+        val streamSessionId = act.optString("session_id", "")
+        if (streamSessionId.isNotBlank()) {
+            val chunkOffset = act.optInt("chunk_offset", 0)
+            val fp = StreamGuard.shared.fingerprint(rawType, safetyTarget, act.optString("direction", ""))
+            val guardDecision = StreamGuard.shared.checkAndRecord(streamSessionId, chunkOffset, fp)
+            if (!guardDecision.allowed) {
+                lastActionResult = guardDecision.reason
+                Log.w(TAG, "StreamGuard suppressed action '$rawType': ${guardDecision.reason}")
+                return false
+            }
+        }
 
         return try {
             when (rawType) {
@@ -199,7 +259,15 @@ object ActionDispatcher {
                         "off" -> false
                         else -> !DeviceController.isTorchOn
                     }
+                    val prevTorch = DeviceController.isTorchOn
                     val ok = DeviceController.setTorchState(context, turnOn)
+                    if (ok) {
+                        ActionUndoStack.shared.record(
+                            actionType = if (turnOn) "torch_on" else "torch_off",
+                            previousState = mapOf("torch" to prevTorch.toString()),
+                            label = if (turnOn) "Torch ON" else "Torch OFF"
+                        )
+                    }
                     lastActionResult = if (ok) "Torch set to $turnOn" else "Torch failed (No flash unit or camera busy)"
                     ok
                 }
@@ -694,6 +762,123 @@ object ActionDispatcher {
                 "battery_status" -> {
                     lastActionResult = "Battery query completed"
                     true
+                }
+
+                // -----------------------------------------------------------------
+                // 13. v2.8.0 Universal Screen Control, Symmetry, Undo & Readiness
+                // -----------------------------------------------------------------
+                "close_app", "dismiss_app", "minimize_app" -> {
+                    val target = act.optString("target", act.optString("app", "")).ifBlank { null }
+                    val acc = JarvisAccessibilityService.instance
+                    if (acc == null) {
+                        val msg = if (isFa) {
+                            "سرویس دسترسی‌پذیری فعال نیست، بنابراین نتوانستم برنامه را ببندم یا کمینه کنم."
+                        } else {
+                            "Accessibility service is disabled, so I could not close or minimize the app."
+                        }
+                        lastActionResult = "Accessibility disabled for close_app"
+                        onFeedback?.invoke(msg)
+                        false
+                    } else {
+                        acc.dismissCurrentAppFromRecentsAsync(target) { ok, mode ->
+                            val msg = when {
+                                ok && mode == "dismissed_from_recents" ->
+                                    if (isFa) "برنامه از لیست برنامه‌های اخیر بسته شد." else "Dismissed from Recents."
+                                ok && mode == "minimized" ->
+                                    if (isFa) "برنامه کمینه شد و به صفحه اصلی رفتم." else "App minimized to Home."
+                                else ->
+                                    if (isFa) "نتوانستم برنامه را ببندم." else "Could not close or minimize the app."
+                            }
+                            lastActionResult = "close_app: $mode"
+                            onFeedback?.invoke(msg)
+                        }
+                        true
+                    }
+                }
+                "undo", "undo_last_action" -> {
+                    val entry = ActionUndoStack.shared.popLast()
+                    if (entry == null) {
+                        val msg = if (isFa) "عملیات قابل بازگشتی در حافظه نیست." else "Nothing to undo, sir."
+                        lastActionResult = "Undo stack empty"
+                        onFeedback?.invoke(msg)
+                        false
+                    } else {
+                        when (entry.inverseActionType) {
+                            "torch_on" -> DeviceController.setTorchState(context, true)
+                            "torch_off" -> DeviceController.setTorchState(context, false)
+                            "pause_music" -> MediaEngine.handleMediaControl(context, "pause")
+                            "play_music" -> MediaEngine.handleMediaControl(context, "play")
+                            "next_track" -> MediaEngine.handleMediaControl(context, "next")
+                            "previous_track" -> MediaEngine.handleMediaControl(context, "previous")
+                            "scroll_up" -> JarvisAccessibilityService.instance?.scrollUp()
+                            "scroll_down" -> JarvisAccessibilityService.instance?.scrollDown()
+                            "swipe_left" -> JarvisAccessibilityService.instance?.swipe("left")
+                            "swipe_right" -> JarvisAccessibilityService.instance?.swipe("right")
+                            "swipe_up" -> JarvisAccessibilityService.instance?.swipe("up")
+                            "swipe_down" -> JarvisAccessibilityService.instance?.swipe("down")
+                            "close_app" -> JarvisAccessibilityService.instance?.goHome()
+                            "volume_restore" -> {
+                                val prevVol = entry.previousState["volume"]?.toIntOrNull()
+                                if (prevVol != null) {
+                                    DeviceController.setVolume(context, "set", prevVol)
+                                }
+                            }
+                            else -> Unit
+                        }
+                        val msg = if (isFa) "عملیات قبلی (${entry.label}) برگردانده شد." else "Undid ${entry.label}."
+                        lastActionResult = "Undid ${entry.actionType} -> ${entry.inverseActionType}"
+                        onFeedback?.invoke(msg)
+                        true
+                    }
+                }
+                "check_readiness", "readiness_check" -> {
+                    val report = ReadinessChecker.check(context)
+                    val msg = ReadinessChecker.formatSpoken(report, isFa)
+                    lastActionResult = msg
+                    onFeedback?.invoke(msg)
+                    report.allReady
+                }
+                "screen_tap" -> {
+                    val target = act.optString("target", act.optString("query", ""))
+                    val ok = JarvisAccessibilityService.instance?.tapNodeFuzzy(target) == true
+                    lastActionResult = if (ok) "Tapped '$target'" else "Could not find '$target'"
+                    ok
+                }
+                "screen_long_press" -> {
+                    val target = act.optString("target", act.optString("query", ""))
+                    val ok = JarvisAccessibilityService.instance?.longPressNodeFuzzy(target) == true
+                    lastActionResult = if (ok) "Long-pressed '$target'" else "Could not find '$target'"
+                    ok
+                }
+                "screen_swipe" -> {
+                    val dir = act.optString("direction", "left")
+                    val acc = JarvisAccessibilityService.instance
+                    val ok = if (acc != null) {
+                        ScreenControlEngine.swipe(acc, ScreenControlEngine.SwipeDirection.parse(dir))
+                    } else false
+                    if (ok) {
+                        ActionUndoStack.shared.record("swipe_${dir.lowercase(Locale.ROOT)}", label = "swipe $dir")
+                    }
+                    lastActionResult = if (ok) "Swiped $dir" else "Swipe failed"
+                    ok
+                }
+                "screen_type" -> {
+                    val target = act.optString("target", "").ifBlank { null }
+                    val text = act.optString("text", "")
+                    val submit = act.optBoolean("submit", false)
+                    val clearFirst = act.optBoolean("clear_first", true)
+                    val acc = JarvisAccessibilityService.instance
+                    val ok = if (acc != null) {
+                        ScreenControlEngine.typeText(acc, target, text, submit, clearFirst)
+                    } else false
+                    lastActionResult = if (ok) "Typed text invisibly" else "Type text failed"
+                    ok
+                }
+                "screen_snapshot" -> {
+                    val arr = JarvisAccessibilityService.instance?.captureCompactSnapshotJson()
+                    val count = arr?.length() ?: 0
+                    lastActionResult = "Captured $count UI node(s)"
+                    arr != null
                 }
 
                 else -> {
