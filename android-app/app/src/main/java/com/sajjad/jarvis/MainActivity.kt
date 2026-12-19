@@ -376,6 +376,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         JarvisOverlayManager.init(applicationContext).setMainActivityForeground(true)
         JarvisVoiceService.serviceListener = this
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        ServerConfig.runV291StandaloneMigration(applicationContext)
         serverUrlState.value = ServerConfig.getServerUrl(applicationContext)
         startHealthCheckLoop()
         val bgListening = prefs.getBoolean("bg_listening_enabled", true)
@@ -1298,7 +1299,7 @@ private fun JarvisTopBar(
                             .background(if (isConnected) GreenActive else RedOffline)
                     )
                 }
-                val host = serverUrl.removePrefix("http://").removePrefix("https://").trimEnd('/')
+                val host = ServerConfig.formatHeaderHostLabel(ServerConfig.isStandaloneMode(LocalContext.current), ServerConfig.isLegacyVpsEnabled(LocalContext.current), serverUrl)
                 val statusText = if (isServiceActive) "● Listening" else "● Ready"
                 Text(
                     text = "$host  $statusText",
@@ -2102,16 +2103,7 @@ private fun JarvisSettingsDialog(
                                 }
                             }
                         }
-                        OutlinedTextField(
-                            value = byokApiKey,
-                            onValueChange = {
-                                byokApiKey = it
-                                prefs.edit().putString(ServerConfig.PREF_BYOK_API_KEY, it.trim()).apply()
-                            },
-                            label = { Text("API Key (AIza... / sk-or-...)") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true
-                        )
+
                         if (byokProvider == DirectLlmClient.PROVIDER_CUSTOM_OPENAI) {
                             OutlinedTextField(
                                 value = byokBaseUrl,
@@ -2124,16 +2116,7 @@ private fun JarvisSettingsDialog(
                                 singleLine = true
                             )
                         }
-                        OutlinedTextField(
-                            value = byokModel,
-                            onValueChange = {
-                                byokModel = it
-                                prefs.edit().putString(ServerConfig.PREF_BYOK_MODEL, it.trim()).apply()
-                            },
-                            label = { Text("Model ID") },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true
-                        )
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = byokTz,
@@ -2587,7 +2570,7 @@ private fun JarvisSettingsDialog(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Recording 3s & Testing VPS STT...", color = CyanNeon, fontSize = 13.sp)
                     } else {
-                        Text("🎙 Test Mic & VPS STT (3s)", color = CyanDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (standaloneEnabled && !legacyVpsEnabled) "🎙 Test Local Mic (SpeechRecognizer)" else "🎙 Test Mic & VPS STT (3s)", color = CyanDim, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 

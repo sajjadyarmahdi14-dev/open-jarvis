@@ -27,6 +27,91 @@ object ServerConfig {
     const val PREF_TIMEZONE_ID = "standalone_timezone_id"
     const val PREF_STT_LANGUAGE = "standalone_stt_language"
     const val PREF_STT_PREFER_OFFLINE = "standalone_stt_prefer_offline"
+    const val PREF_V291_STANDALONE_MIGRATED = "v291_standalone_migrated"
+
+    data class StandaloneMigrationState(
+        val standaloneMode: Boolean,
+        val legacyVpsEnabled: Boolean,
+        val customEdgeTtsVpsEnabled: Boolean,
+        val markMigrated: Boolean
+    )
+
+    /**
+     * Pure-JVM testable one-time v2.9.1 migration:
+     * Force-sets Pure Standalone Mode ON and both VPS toggles OFF once on upgrade.
+     */
+    fun computeV291StandaloneMigration(
+        alreadyMigrated: Boolean,
+        currentStandalone: Boolean,
+        currentLegacyVps: Boolean,
+        currentCustomEdgeTts: Boolean
+    ): StandaloneMigrationState {
+        return if (!alreadyMigrated) {
+            StandaloneMigrationState(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                markMigrated = true
+            )
+        } else {
+            StandaloneMigrationState(
+                standaloneMode = currentStandalone,
+                legacyVpsEnabled = currentLegacyVps,
+                customEdgeTtsVpsEnabled = currentCustomEdgeTts,
+                markMigrated = true
+            )
+        }
+    }
+
+    fun runV291StandaloneMigration(context: Context) {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val already = prefs.getBoolean(PREF_V291_STANDALONE_MIGRATED, false)
+        if (already) return
+        val target = computeV291StandaloneMigration(
+            alreadyMigrated = false,
+            currentStandalone = prefs.getBoolean(PREF_STANDALONE_MODE, true),
+            currentLegacyVps = prefs.getBoolean(PREF_LEGACY_VPS_ENABLED, false),
+            currentCustomEdgeTts = prefs.getBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, false)
+        )
+        prefs.edit()
+            .putBoolean(PREF_STANDALONE_MODE, target.standaloneMode)
+            .putBoolean(PREF_LEGACY_VPS_ENABLED, target.legacyVpsEnabled)
+            .putBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, target.customEdgeTtsVpsEnabled)
+            .putBoolean(PREF_V291_STANDALONE_MIGRATED, true)
+            .commit()
+    }
+
+    /**
+     * Formats the top status bar host text — shows STANDALONE • LOCAL when Legacy VPS is OFF.
+     */
+    fun formatHeaderHostLabel(
+        standaloneMode: Boolean,
+        legacyVpsEnabled: Boolean,
+        serverUrl: String
+    ): String {
+        return if (standaloneMode && !legacyVpsEnabled) {
+            "STANDALONE • LOCAL"
+        } else {
+            serverUrl.removePrefix("http://").removePrefix("https://").trimEnd('/')
+                .ifBlank { "STANDALONE • LOCAL" }
+        }
+    }
+
+    fun saveUnifiedApiKey(context: Context, apiKey: String) {
+        val clean = apiKey.trim()
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_BYOK_API_KEY, clean)
+            .apply()
+    }
+
+    fun saveUnifiedModel(context: Context, model: String) {
+        val clean = model.trim()
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_BYOK_MODEL, clean)
+            .apply()
+    }
 
     @Volatile
     private var liveServerUrl: String? = null

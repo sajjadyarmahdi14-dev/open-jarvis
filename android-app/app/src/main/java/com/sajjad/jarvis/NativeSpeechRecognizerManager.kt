@@ -2,6 +2,8 @@ package com.sajjad.jarvis
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -32,6 +34,48 @@ class NativeSpeechRecognizerManager(
     private val onInterruptCue: ((String) -> Unit)? = null,
     private val onStateChange: ((String) -> Unit)? = null
 ) {
+    /**
+     * Pure-JVM testable mute/restore guard for SpeechRecognizer beep suppression.
+     * Mutes ONLY STREAM_NOTIFICATION and STREAM_SYSTEM (never STREAM_MUSIC),
+     * respects streams that are already muted, and restores exact prior state.
+     */
+    class SilentStreamMuteGuard(
+        private val isStreamMutedProvider: (Int) -> Boolean,
+        private val setStreamMutedAction: (Int, Boolean) -> Unit
+    ) {
+        val targetStreams: List<Int> = listOf(
+            AudioManager.STREAM_NOTIFICATION,
+            AudioManager.STREAM_SYSTEM
+        )
+        private val mutedByUs = mutableSetOf<Int>()
+
+        @Synchronized
+        fun muteForRecognizer() {
+            for (stream in targetStreams) {
+                try {
+                    val alreadyMuted = isStreamMutedProvider(stream)
+                    if (!alreadyMuted && mutedByUs.add(stream)) {
+                        setStreamMutedAction(stream, true)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        @Synchronized
+        fun restoreStreams() {
+            val toRestore = mutedByUs.toList()
+            mutedByUs.clear()
+            for (stream in toRestore) {
+                try {
+                    setStreamMutedAction(stream, false)
+                } catch (_: Exception) {}
+            }
+        }
+
+        @Synchronized
+        fun activeMutedStreams(): Set<Int> = mutedByUs.toSet()
+    }
+
     companion object {
         private const val TAG = "NativeSpeechRecognizer"
         const val ACTIVE_CONVERSATION_WINDOW_MS = 8_000L
@@ -109,6 +153,22 @@ class NativeSpeechRecognizerManager(
     @Volatile private var consecutiveErrors = 0
     @Volatile private var languageCode = "en-US"
     @Volatile private var preferOffline = false
+    private val audioManager: AudioManager? =
+        runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
+    private val muteGuard = SilentStreamMuteGuard(
+        isStreamMutedProvider = { stream ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                audioManager?.isStreamMute(stream) == true
+            } else {
+                (audioManager?.getStreamVolume(stream) ?: 1) == 0
+            }
+        },
+        setStreamMutedAction = { stream, mute ->
+            val dir = if (mute) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+            audioManager?.adjustStreamVolume(stream, dir, 0)
+        }
+    )
+    private val restoreMuteRunnable = Runnable { muteGuard.restoreStreams() }
 
     private val restartRunnable = Runnable {
         if (shouldListen) startListeningInternal()
@@ -155,12 +215,16 @@ class NativeSpeechRecognizerManager(
     fun stopAndDestroy() {
         shouldListen = false
         mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.removeCallbacks(restoreMuteRunnable)
         mainHandler.post {
             try {
                 recognizer?.stopListening()
                 recognizer?.cancel()
                 recognizer?.destroy()
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            } finally {
+                muteGuard.restoreStreams()
+            }
             recognizer = null
         }
     }
@@ -187,11 +251,17 @@ class NativeSpeechRecognizerManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageCode)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
         try {
+            mainHandler.removeCallbacks(restoreMuteRunnable)
+            muteGuard.muteForRecognizer()
             r.startListening(intent)
+            mainHandler.postDelayed(restoreMuteRunnable, 320L)
             onStateChange?.invoke(if (isInActiveConversation() || bypassWakeOnce) "listening_cmd" else "listening_wake")
         } catch (e: Exception) {
+            muteGuard.restoreStreams()
             Log.w(TAG, "startListening error: ${e.message}")
             scheduleRestart()
         }
