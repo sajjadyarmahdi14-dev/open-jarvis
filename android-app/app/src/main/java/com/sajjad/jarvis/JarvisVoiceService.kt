@@ -496,6 +496,7 @@ class JarvisVoiceService : Service() {
     @Volatile var currentlySpokenText: String = ""
     val speechGenerationId = java.util.concurrent.atomic.AtomicLong(1L)
     private var speechPipeline: SpeechPrefetchPipeline? = null
+    private var nativeSpeechRecognizer: NativeSpeechRecognizerManager? = null
     private val activeTtsPrefetchCalls = java.util.concurrent.CopyOnWriteArraySet<Call>()
     private var transientDuckFocusRequest: AudioFocusRequest? = null
 
@@ -613,7 +614,13 @@ class JarvisVoiceService : Service() {
         acquireLocks(this)
         createNotificationChannel()
         initSpeechQueue()
-        preCacheCommonAudio()
+        // v2.9.0: Pre-initialize native Android TextToSpeech for zero cold-start delay
+        serviceScope.launch { ensureFallbackTtsReady() }
+        if (ServerConfig.isStandaloneMode(applicationContext)) {
+            initAndStartNativeStt()
+        } else {
+            preCacheCommonAudio()
+        }
         JarvisOverlayManager.init(applicationContext).syncPreferencesFromStorage()
 
         // Ensure PARTIAL_WAKE_LOCK & WifiLock are active for screen-off listening
@@ -1645,6 +1652,7 @@ class JarvisVoiceService : Service() {
         val oldStreamCall = activeStreamCall
         activeStreamCall = null
         try { oldStreamCall?.cancel() } catch (_: Exception) {}
+        DirectLlmClient.cancelActiveCall() // v2.9.0 instant barge-in cancellation for BYOK LLM
         try { fillerJob?.cancel(); fillerJob = null } catch (_: Exception) {}
 
         try {
@@ -2898,6 +2906,16 @@ class JarvisVoiceService : Service() {
         val clean = text.trim()
         if (clean.isBlank()) return@withContext null
 
+        // v2.9.0 Standalone Mode: NEVER hit /api/tts unless Custom Edge-TTS VPS toggle is explicitly ON
+        val allowTtsVps = ServerConfig.shouldHitVpsEndpoint(
+            standaloneMode = ServerConfig.isStandaloneMode(applicationContext),
+            legacyVpsEnabled = ServerConfig.isLegacyVpsEnabled(applicationContext),
+            customEdgeTtsVpsEnabled = ServerConfig.isCustomEdgeTtsVpsEnabled(applicationContext),
+            endpointPath = "/api/tts",
+            serverUrl = getServerUrl()
+        )
+        if (!allowTtsVps) return@withContext null
+
         // 1. Check fast static phrase cache (<5ms)
         val cacheFolder = File(cacheDir, "jarvis_voice_cache")
         val trimmed = clean.trimEnd('.', '!', '?')
@@ -3106,9 +3124,14 @@ class JarvisVoiceService : Service() {
         val clean = text.trim()
         if (clean.isBlank()) return false
 
-        val reason = lastTtsErrorDiagnostic.ifBlank { "unavailable" }
-        val diagTrace = "TTS fallback: VPS /api/tts $reason"
-        Log.w(TAG, "$diagTrace — speaking via Android native TextToSpeech")
+        val isStandalonePrimary = ServerConfig.isStandaloneMode(applicationContext) &&
+            !ServerConfig.isCustomEdgeTtsVpsEnabled(applicationContext)
+        val diagTrace = if (isStandalonePrimary) {
+            "TTS: Native Android TextToSpeech (Standalone Mode)"
+        } else {
+            "TTS fallback: VPS /api/tts ${lastTtsErrorDiagnostic.ifBlank { "unavailable" }}"
+        }
+        Log.i(TAG, diagTrace)
         withContext(Dispatchers.Main) {
             serviceListener?.onCommandTrace(diagTrace)
             broadcastUiUpdate(commandTrace = diagTrace)
@@ -3481,6 +3504,9 @@ class JarvisVoiceService : Service() {
         audioRecord = null
         stopCurrentPlayback()
         try {
+            nativeSpeechRecognizer?.stopAndDestroy()
+            nativeSpeechRecognizer = null
+            DirectLlmClient.cancelActiveCall()
             localFallbackTts?.stop()
             localFallbackTts?.shutdown()
         } catch (_: Exception) {}
@@ -3489,5 +3515,71 @@ class JarvisVoiceService : Service() {
         releaseLocks()
         JarvisOverlayManager.instance?.destroy()
         super.onDestroy()
+    }
+
+    // -------------------------------------------------------------------------
+    // v2.9.0 Standalone Serverless STT + Direct BYOK LLM Helpers
+    // -------------------------------------------------------------------------
+    private fun initAndStartNativeStt() {
+        val manager = nativeSpeechRecognizer ?: NativeSpeechRecognizerManager(
+            context = applicationContext,
+            onUtterance = { gate ->
+                when (gate) {
+                    is NativeSpeechRecognizerManager.WakeGateResult.WakeAlone -> {
+                        val ack = if (gate.isPersian) "بله قربان؟" else "Yes, sir?"
+                        enqueueSpeech(ack, languageHint = if (gate.isPersian) "fa" else "en")
+                    }
+                    is NativeSpeechRecognizerManager.WakeGateResult.Command -> {
+                        handleStandaloneCommand(gate.command)
+                    }
+                    NativeSpeechRecognizerManager.WakeGateResult.Ignored -> Unit
+                }
+            },
+            onInterruptCue = { _ ->
+                executeAtomicBargeIn(isFa = isPersianOrArabic(currentlySpokenText))
+            },
+            onStateChange = { st ->
+                runOnMainThread {
+                    serviceListener?.onWakeStateChanged(st)
+                    broadcastUiUpdate(wakeStatus = st)
+                }
+            }
+        ).also { mgr ->
+            mgr.setSpeakingStateProvider { isTtsSpeaking || isLocalFallbackTtsSpeaking }
+            mgr.configure(
+                language = ServerConfig.getSttLanguage(applicationContext),
+                offlinePreferred = ServerConfig.isSttPreferOffline(applicationContext)
+            )
+            nativeSpeechRecognizer = mgr
+        }
+        manager.startHandsFree()
+    }
+
+    fun triggerStandaloneTapToTalk() {
+        if (nativeSpeechRecognizer == null) {
+            initAndStartNativeStt()
+        }
+        nativeSpeechRecognizer?.triggerTapToTalk()
+    }
+
+    fun handleStandaloneCommand(commandText: String) {
+        val clean = commandText.trim()
+        if (clean.isBlank()) return
+        // 1. LocalCommandRouter FIRST (<5ms on-device, zero network)
+        val local = LocalCommandRouter.route(applicationContext, clean)
+        if (local.handled) {
+            val reply = local.spokenFeedback
+            if (!reply.isNullOrBlank()) {
+                enqueueSpeech(reply, languageHint = local.languageHint)
+            }
+            return
+        }
+        // 2. Direct BYOK LLM (zero VPS)
+        val cfg = ServerConfig.loadDirectLlmConfig(applicationContext)
+        serviceScope.launch(Dispatchers.IO) {
+            val result = DirectLlmClient.sendChat(clean, cfg)
+            val reply = if (result.ok) result.text else (result.errorMessage ?: "Unable to reach AI provider.")
+            enqueueSpeech(reply)
+        }
     }
 }

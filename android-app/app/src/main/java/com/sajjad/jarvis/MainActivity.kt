@@ -2045,8 +2045,164 @@ private fun JarvisSettingsDialog(
                     }
                 }
 
-                // Server URL Field
-                Column {
+                // v2.9.0 Standalone Serverless Mode Status & Controls
+                var standaloneEnabled by remember { mutableStateOf(ServerConfig.isStandaloneMode(context)) }
+                var legacyVpsEnabled by remember { mutableStateOf(ServerConfig.isLegacyVpsEnabled(context)) }
+                var customEdgeTtsEnabled by remember { mutableStateOf(ServerConfig.isCustomEdgeTtsVpsEnabled(context)) }
+                var byokProvider by remember { mutableStateOf(ServerConfig.getLlmProvider(context)) }
+                var byokApiKey by remember { mutableStateOf(ServerConfig.getLlmApiKey(context)) }
+                var byokModel by remember { mutableStateOf(ServerConfig.getLlmModel(context)) }
+                var byokBaseUrl by remember { mutableStateOf(ServerConfig.getCustomBaseUrl(context)) }
+                var byokTz by remember { mutableStateOf(ServerConfig.getTimezoneId(context)) }
+                var sttLang by remember { mutableStateOf(ServerConfig.getSttLanguage(context)) }
+                var sttOffline by remember { mutableStateOf(ServerConfig.isSttPreferOffline(context)) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (standaloneEnabled) "● STANDALONE • READY" else "● LEGACY VPS MODE",
+                        color = if (standaloneEnabled) Color(0xFF4ADE80) else CyanDim,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Switch(
+                        checked = standaloneEnabled,
+                        onCheckedChange = {
+                            standaloneEnabled = it
+                            ServerConfig.setStandaloneMode(context, it)
+                        }
+                    )
+                }
+
+                if (standaloneEnabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(text = "BYOK Provider (Direct — No VPS)", color = TextSecondary, fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO to "Google AI",
+                                DirectLlmClient.PROVIDER_OPENROUTER to "OpenRouter",
+                                DirectLlmClient.PROVIDER_CUSTOM_OPENAI to "Custom"
+                            ).forEach { (id, label) ->
+                                val selected = byokProvider == id
+                                OutlinedButton(
+                                    onClick = {
+                                        byokProvider = id
+                                        prefs.edit().putString(ServerConfig.PREF_BYOK_PROVIDER, id).apply()
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (selected) "✓ $label" else label,
+                                        color = if (selected) CyanNeon else TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = byokApiKey,
+                            onValueChange = {
+                                byokApiKey = it
+                                prefs.edit().putString(ServerConfig.PREF_BYOK_API_KEY, it.trim()).apply()
+                            },
+                            label = { Text("API Key (AIza... / sk-or-...)") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        if (byokProvider == DirectLlmClient.PROVIDER_CUSTOM_OPENAI) {
+                            OutlinedTextField(
+                                value = byokBaseUrl,
+                                onValueChange = {
+                                    byokBaseUrl = it
+                                    prefs.edit().putString(ServerConfig.PREF_BYOK_CUSTOM_BASE_URL, it.trim()).apply()
+                                },
+                                label = { Text("Custom OpenAI Base URL") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                        }
+                        OutlinedTextField(
+                            value = byokModel,
+                            onValueChange = {
+                                byokModel = it
+                                prefs.edit().putString(ServerConfig.PREF_BYOK_MODEL, it.trim()).apply()
+                            },
+                            label = { Text("Model ID") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = byokTz,
+                                onValueChange = {
+                                    byokTz = it
+                                    prefs.edit().putString(ServerConfig.PREF_TIMEZONE_ID, it.trim()).apply()
+                                },
+                                label = { Text("Timezone") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = sttLang,
+                                onValueChange = {
+                                    sttLang = it
+                                    prefs.edit().putString(ServerConfig.PREF_STT_LANGUAGE, it.trim()).apply()
+                                },
+                                label = { Text("STT Lang") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Prefer Offline SpeechRecognizer", color = TextSecondary, fontSize = 11.sp)
+                            Switch(
+                                checked = sttOffline,
+                                onCheckedChange = {
+                                    sttOffline = it
+                                    prefs.edit().putBoolean(ServerConfig.PREF_STT_PREFER_OFFLINE, it).apply()
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Use Custom Edge-TTS VPS (Optional)", color = TextSecondary, fontSize = 11.sp)
+                            Switch(
+                                checked = customEdgeTtsEnabled,
+                                onCheckedChange = {
+                                    customEdgeTtsEnabled = it
+                                    ServerConfig.setCustomEdgeTtsVpsEnabled(context, it)
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Use Legacy VPS Server (Optional)", color = TextSecondary, fontSize = 11.sp)
+                            Switch(
+                                checked = legacyVpsEnabled,
+                                onCheckedChange = {
+                                    legacyVpsEnabled = it
+                                    ServerConfig.setLegacyVpsEnabled(context, it)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Server URL Field (visible when Legacy VPS or Custom Edge-TTS VPS is enabled)
+                if (!standaloneEnabled || legacyVpsEnabled || customEdgeTtsEnabled) Column {
                     Text(text = "Server URL (Remote VPS / Local)", color = TextSecondary, fontSize = 12.sp)
                     Spacer(modifier = Modifier.height(4.dp))
                     OutlinedTextField(

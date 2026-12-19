@@ -1,0 +1,529 @@
+package com.sajjad.jarvis
+
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Direct BYOK Serverless LLM Client (v2.9.0-android).
+ *
+ * Calls Google AI Studio, OpenRouter, or any Custom OpenAI-compatible endpoint
+ * directly from Android via OkHttp — zero VPS required.
+ *
+ * Features:
+ * - Dynamic live date, day-of-week, and exact time injection in Asia/Tehran (or configured TZ).
+ * - Strips <thought>...</thought>, <think>...</think>, <thinking>...</thinking>, Gemini
+ *   `thought: true` parts, and OpenAI `reasoning_content` so internal reasoning is never spoken.
+ * - Live free model discovery via /v1beta/models (Google AI Studio) and /api/v1/models (OpenRouter).
+ * - Exposes a cancelable active OkHttp Call reference for instant barge-in cancellation.
+ */
+object DirectLlmClient {
+
+    const val PROVIDER_GOOGLE_AI_STUDIO = "google_ai_studio"
+    const val PROVIDER_OPENROUTER = "openrouter"
+    const val PROVIDER_CUSTOM_OPENAI = "custom_openai"
+
+    const val DEFAULT_TIMEZONE_ID = "Asia/Tehran"
+    const val DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+    const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+
+    private const val GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+    private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+
+    private val THOUGHT_BLOCK_RE = Regex("""<(?:thought|think|thinking)\b[^>]*>[\s\S]*?</(?:thought|think|thinking)>""", RegexOption.IGNORE_CASE)
+    private val UNCLOSED_THOUGHT_RE = Regex("""<(?:thought|think|thinking)\b[^>]*>[\s\S]*$""", RegexOption.IGNORE_CASE)
+    private val MULTI_BLANK_RE = Regex("""\n{3,}""")
+
+    val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val activeCallRef = AtomicReference<Call?>(null)
+
+    data class LlmConfig(
+        val provider: String = PROVIDER_GOOGLE_AI_STUDIO,
+        val apiKey: String = "",
+        val model: String = DEFAULT_GEMINI_MODEL,
+        val customBaseUrl: String = "",
+        val timezoneId: String = DEFAULT_TIMEZONE_ID,
+        val maxTokens: Int = 512,
+        val temperature: Double = 0.65
+    )
+
+    data class LlmResult(
+        val ok: Boolean,
+        val text: String = "",
+        val provider: String = "",
+        val model: String = "",
+        val httpCode: Int = 0,
+        val errorMessage: String? = null
+    )
+
+    /**
+     * Cancels any in-flight BYOK LLM request immediately (used by instant Barge-In).
+     */
+    fun cancelActiveCall(): Boolean {
+        val call = activeCallRef.getAndSet(null) ?: return false
+        return try {
+            call.cancel()
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Returns whether an LLM HTTP call is currently in flight.
+     */
+    fun hasActiveCall(): Boolean = activeCallRef.get() != null
+
+    /**
+     * Strips <thought>...</thought>, <think>...</think>, <thinking>...</thinking>,
+     * and any unclosed reasoning tags so internal chain-of-thought is never spoken or shown.
+     */
+    fun stripThinkingTags(raw: String): String {
+        if (raw.isBlank()) return ""
+        return raw
+            .replace(THOUGHT_BLOCK_RE, "")
+            .replace(UNCLOSED_THOUGHT_RE, "")
+            .replace(MULTI_BLANK_RE, "\n\n")
+            .trim()
+    }
+
+    /**
+     * Builds the system prompt with live injected date, weekday, and exact time
+     * in the configured timezone (default: Asia/Tehran).
+     */
+    fun buildSystemPrompt(
+        timezoneId: String = DEFAULT_TIMEZONE_ID,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        val safeTzId = timezoneId.trim().ifBlank { DEFAULT_TIMEZONE_ID }
+        val tz = TimeZone.getTimeZone(safeTzId)
+        val dateFmt = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.ENGLISH).apply { timeZone = tz }
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.ENGLISH).apply { timeZone = tz }
+        val dateStr = dateFmt.format(Date(nowMs))
+        val timeStr = timeFmt.format(Date(nowMs))
+
+        return buildString {
+            append("You are J.A.R.V.I.S., a concise, calm, capable personal assistant running natively on Android.\n")
+            append("Current local date and time ($safeTzId): $dateStr at $timeStr.\n")
+            append("Reply directly in the user's language (English or Persian). Keep spoken answers brief, clear, and natural.\n")
+            append("Never output <thought>, <think>, or internal reasoning tags.")
+        }
+    }
+
+    /**
+     * Infers provider from API key prefix when user hasn't explicitly chosen one.
+     */
+    fun resolveProvider(configuredProvider: String, apiKey: String): String {
+        val cleanKey = apiKey.trim()
+        return when {
+            configuredProvider == PROVIDER_CUSTOM_OPENAI -> PROVIDER_CUSTOM_OPENAI
+            cleanKey.startsWith("AIza") -> PROVIDER_GOOGLE_AI_STUDIO
+            cleanKey.startsWith("sk-or-") -> PROVIDER_OPENROUTER
+            configuredProvider.isNotBlank() -> configuredProvider
+            else -> PROVIDER_GOOGLE_AI_STUDIO
+        }
+    }
+
+    fun formatHttpError(code: Int, bodySnippet: String, provider: String): String {
+        val cleanSnippet = bodySnippet.replace("\n", " ").trim().take(160)
+        return when (code) {
+            400 -> "HTTP 400 / Bad request for $provider. Check model ID or prompt format."
+            401, 403 -> "HTTP $code / API key error for $provider. Please verify your API key in Engine Settings."
+            404 -> "HTTP 404 / Model or endpoint not found for $provider."
+            429 -> "HTTP 429 / Rate limit reached for $provider. Try again shortly or pick another free model."
+            in 500..599 -> "HTTP $code / $provider server error. Please retry."
+            else -> if (cleanSnippet.isNotBlank()) "HTTP $code / $cleanSnippet" else "HTTP $code / Request failed."
+        }
+    }
+
+    /**
+     * Extracts clean assistant text from a Google AI Studio generateContent JSON response,
+     * skipping any `thought: true` parts and stripping reasoning tags.
+     */
+    fun parseGoogleResponse(jsonStr: String): String {
+        val root = JSONObject(jsonStr)
+        val candidates = root.optJSONArray("candidates") ?: return ""
+        if (candidates.length() == 0) return ""
+        val parts = candidates.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until parts.length()) {
+            val part = parts.optJSONObject(i) ?: continue
+            if (part.optBoolean("thought", false)) continue
+            val t = part.optString("text", "")
+            if (t.isNotBlank()) sb.append(t)
+        }
+        return stripThinkingTags(sb.toString())
+    }
+
+    /**
+     * Extracts clean assistant text from an OpenRouter / OpenAI-compatible chat/completions JSON response,
+     * ignoring `reasoning_content` and stripping reasoning tags.
+     */
+    fun parseOpenAiResponse(jsonStr: String): String {
+        val root = JSONObject(jsonStr)
+        val choices = root.optJSONArray("choices") ?: return ""
+        if (choices.length() == 0) return ""
+        val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
+        val content = msg.optString("content", "")
+        return stripThinkingTags(content)
+    }
+
+    /**
+     * Parses free/usable models from Google AI Studio GET /v1beta/models JSON.
+     */
+    fun parseGoogleModelsList(jsonStr: String): List<DiscoveredModelItem> {
+        val root = JSONObject(jsonStr)
+        val arr = root.optJSONArray("models") ?: return emptyList()
+        val out = mutableListOf<DiscoveredModelItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val methods = obj.optJSONArray("supportedGenerationMethods")
+            var supportsGenerate = false
+            if (methods != null) {
+                for (j in 0 until methods.length()) {
+                    if (methods.optString(j) == "generateContent") {
+                        supportsGenerate = true
+                        break
+                    }
+                }
+            }
+            if (!supportsGenerate) continue
+            val fullName = obj.optString("name", "")
+            val id = fullName.removePrefix("models/").trim()
+            if (id.isBlank()) continue
+            val display = obj.optString("displayName", id).ifBlank { id }
+            out.add(
+                DiscoveredModelItem(
+                    id = id,
+                    name = display,
+                    contextLength = obj.optInt("inputTokenLimit", 32768),
+                    description = obj.optString("description", "").take(120),
+                    provider = PROVIDER_GOOGLE_AI_STUDIO,
+                    verified = true,
+                    pricing = "free"
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Parses free models from OpenRouter GET /api/v1/models JSON.
+     */
+    fun parseOpenRouterFreeModelsList(jsonStr: String): List<DiscoveredModelItem> {
+        val root = JSONObject(jsonStr)
+        val arr = root.optJSONArray("data") ?: return emptyList()
+        val out = mutableListOf<DiscoveredModelItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").trim()
+            if (id.isBlank()) continue
+            val pricing = obj.optJSONObject("pricing")
+            val promptPrice = pricing?.optString("prompt", "")?.trim() ?: ""
+            val isFree = id.endsWith(":free") || promptPrice == "0" || promptPrice == "0.0"
+            if (!isFree) continue
+            out.add(
+                DiscoveredModelItem(
+                    id = id,
+                    name = obj.optString("name", id).ifBlank { id },
+                    contextLength = obj.optInt("context_length", 32768),
+                    description = obj.optString("description", "").take(120),
+                    provider = PROVIDER_OPENROUTER,
+                    verified = true,
+                    pricing = "free"
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Sends a single-turn chat completion directly to the configured BYOK provider.
+     * Blocking — invoke from Dispatchers.IO or a background thread.
+     */
+    fun sendChat(
+        userMessage: String,
+        config: LlmConfig,
+        conversationHistory: List<Pair<String, String>> = emptyList()
+    ): LlmResult {
+        val provider = resolveProvider(config.provider, config.apiKey)
+        val cleanKey = config.apiKey.trim()
+        if (cleanKey.isBlank() && provider != PROVIDER_CUSTOM_OPENAI) {
+            return LlmResult(
+                ok = false,
+                provider = provider,
+                model = config.model,
+                errorMessage = "API key missing. Please add your API key in Engine Settings."
+            )
+        }
+
+        val systemPrompt = buildSystemPrompt(config.timezoneId)
+        val request: Request = when (provider) {
+            PROVIDER_GOOGLE_AI_STUDIO -> buildGoogleRequest(userMessage, config, systemPrompt, conversationHistory)
+            PROVIDER_OPENROUTER -> buildOpenAiRequest(
+                url = "$OPENROUTER_BASE_URL/chat/completions",
+                userMessage = userMessage,
+                config = config.copy(model = config.model.ifBlank { DEFAULT_OPENROUTER_MODEL }),
+                systemPrompt = systemPrompt,
+                history = conversationHistory,
+                extraHeaders = mapOf(
+                    "HTTP-Referer" to "https://github.com/sajjadyarmahdi14-dev/open-jarvis",
+                    "X-Title" to "OpenJarvis Android"
+                )
+            )
+            PROVIDER_CUSTOM_OPENAI -> {
+                val base = config.customBaseUrl.trim().removeSuffix("/")
+                if (base.isBlank()) {
+                    return LlmResult(
+                        ok = false,
+                        provider = provider,
+                        model = config.model,
+                        errorMessage = "Custom OpenAI Base URL is empty in Engine Settings."
+                    )
+                }
+                val endpoint = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+                buildOpenAiRequest(
+                    url = endpoint,
+                    userMessage = userMessage,
+                    config = config,
+                    systemPrompt = systemPrompt,
+                    history = conversationHistory,
+                    extraHeaders = emptyMap()
+                )
+            }
+            else -> buildGoogleRequest(userMessage, config, systemPrompt, conversationHistory)
+        }
+
+        val call = httpClient.newCall(request)
+        activeCallRef.set(call)
+        return try {
+            call.execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return LlmResult(
+                        ok = false,
+                        provider = provider,
+                        model = config.model,
+                        httpCode = resp.code,
+                        errorMessage = formatHttpError(resp.code, body, provider)
+                    )
+                }
+                val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+                    parseGoogleResponse(body)
+                } else {
+                    parseOpenAiResponse(body)
+                }
+                if (text.isBlank()) {
+                    LlmResult(
+                        ok = false,
+                        provider = provider,
+                        model = config.model,
+                        httpCode = resp.code,
+                        errorMessage = "Provider returned an empty response."
+                    )
+                } else {
+                    LlmResult(
+                        ok = true,
+                        text = text,
+                        provider = provider,
+                        model = config.model,
+                        httpCode = resp.code
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            if (call.isCanceled()) {
+                LlmResult(
+                    ok = false,
+                    provider = provider,
+                    model = config.model,
+                    errorMessage = "Request cancelled."
+                )
+            } else {
+                LlmResult(
+                    ok = false,
+                    provider = provider,
+                    model = config.model,
+                    errorMessage = "Network error: ${e.message ?: e.javaClass.simpleName}"
+                )
+            }
+        } finally {
+            activeCallRef.compareAndSet(call, null)
+        }
+    }
+
+    /**
+     * Searches live free models directly from Google AI Studio or OpenRouter without any VPS.
+     */
+    fun discoverFreeModels(provider: String, apiKey: String, customBaseUrl: String = ""): ModelDiscoveryOutcome {
+        val resolved = resolveProvider(provider, apiKey)
+        val cleanKey = apiKey.trim()
+        val label = when (resolved) {
+            PROVIDER_GOOGLE_AI_STUDIO -> "Google AI Studio"
+            PROVIDER_OPENROUTER -> "OpenRouter"
+            else -> "Custom OpenAI"
+        }
+
+        val req = when (resolved) {
+            PROVIDER_GOOGLE_AI_STUDIO -> {
+                if (cleanKey.isBlank()) {
+                    return ModelDiscoveryOutcome(false, resolved, label, false, 0, emptyList(), "Enter a Google AI Studio API key (AIza...) first.")
+                }
+                Request.Builder()
+                    .url("$GOOGLE_BASE_URL/models?key=$cleanKey")
+                    .get()
+                    .build()
+            }
+            PROVIDER_OPENROUTER -> {
+                val b = Request.Builder().url("$OPENROUTER_BASE_URL/models").get()
+                if (cleanKey.isNotBlank()) b.header("Authorization", "Bearer $cleanKey")
+                b.build()
+            }
+            else -> {
+                val base = customBaseUrl.trim().removeSuffix("/")
+                if (base.isBlank()) {
+                    return ModelDiscoveryOutcome(false, resolved, label, false, 0, emptyList(), "Enter a Custom OpenAI Base URL first.")
+                }
+                val b = Request.Builder().url("$base/models").get()
+                if (cleanKey.isNotBlank()) b.header("Authorization", "Bearer $cleanKey")
+                b.build()
+            }
+        }
+
+        return try {
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return ModelDiscoveryOutcome(
+                        ok = false,
+                        provider = resolved,
+                        providerLabel = label,
+                        verified = false,
+                        verifiedCount = 0,
+                        models = emptyList(),
+                        errorMessage = formatHttpError(resp.code, body, label)
+                    )
+                }
+                val items = if (resolved == PROVIDER_GOOGLE_AI_STUDIO) {
+                    parseGoogleModelsList(body)
+                } else {
+                    parseOpenRouterFreeModelsList(body)
+                }
+                ModelDiscoveryOutcome(
+                    ok = true,
+                    provider = resolved,
+                    providerLabel = label,
+                    verified = true,
+                    verifiedCount = items.size,
+                    models = items,
+                    errorMessage = if (items.isEmpty()) "No free models returned by $label." else null
+                )
+            }
+        } catch (e: Exception) {
+            ModelDiscoveryOutcome(
+                ok = false,
+                provider = resolved,
+                providerLabel = label,
+                verified = false,
+                verifiedCount = 0,
+                models = emptyList(),
+                errorMessage = "Model discovery failed: ${e.message ?: e.javaClass.simpleName}"
+            )
+        }
+    }
+
+    private fun buildGoogleRequest(
+        userMessage: String,
+        config: LlmConfig,
+        systemPrompt: String,
+        history: List<Pair<String, String>>
+    ): Request {
+        val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+        val url = "$GOOGLE_BASE_URL/models/$model:generateContent?key=${config.apiKey.trim()}"
+        val contents = JSONArray()
+        for ((role, text) in history.takeLast(8)) {
+            if (text.isBlank()) continue
+            contents.put(
+                JSONObject()
+                    .put("role", if (role == "assistant") "model" else "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", text)))
+            )
+        }
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", JSONArray().put(JSONObject().put("text", userMessage)))
+        )
+
+        val payload = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            .put("contents", contents)
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", config.temperature)
+                    .put("maxOutputTokens", config.maxTokens)
+            )
+
+        return Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+    }
+
+    private fun buildOpenAiRequest(
+        url: String,
+        userMessage: String,
+        config: LlmConfig,
+        systemPrompt: String,
+        history: List<Pair<String, String>>,
+        extraHeaders: Map<String, String>
+    ): Request {
+        val messages = JSONArray()
+        messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+        for ((role, text) in history.takeLast(8)) {
+            if (text.isBlank()) continue
+            val mappedRole = if (role == "assistant" || role == "model") "assistant" else "user"
+            messages.put(JSONObject().put("role", mappedRole).put("content", text))
+        }
+        messages.put(JSONObject().put("role", "user").put("content", userMessage))
+
+        val payload = JSONObject()
+            .put("model", config.model.trim())
+            .put("messages", messages)
+            .put("temperature", config.temperature)
+            .put("max_tokens", config.maxTokens)
+
+        val builder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+        if (config.apiKey.isNotBlank()) {
+            builder.header("Authorization", "Bearer ${config.apiKey.trim()}")
+        }
+        for ((k, v) in extraHeaders) {
+            builder.header(k, v)
+        }
+        return builder.build()
+    }
+}

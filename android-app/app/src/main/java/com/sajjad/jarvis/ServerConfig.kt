@@ -16,8 +16,108 @@ object ServerConfig {
     const val LEGACY_DEPRECATED_SERVER_URL = "http://104.252.175.159:8765"
     private const val PREF_MIGRATED_DEFAULT_V266 = "migrated_server_url_v266"
 
+    // v2.9.0 Standalone Serverless Mode preference keys
+    const val PREF_STANDALONE_MODE = "standalone_mode_enabled"
+    const val PREF_LEGACY_VPS_ENABLED = "legacy_vps_enabled"
+    const val PREF_CUSTOM_EDGE_TTS_VPS_ENABLED = "custom_edge_tts_vps_enabled"
+    const val PREF_BYOK_PROVIDER = "byok_llm_provider"
+    const val PREF_BYOK_API_KEY = "byok_llm_api_key"
+    const val PREF_BYOK_MODEL = "byok_llm_model"
+    const val PREF_BYOK_CUSTOM_BASE_URL = "byok_custom_base_url"
+    const val PREF_TIMEZONE_ID = "standalone_timezone_id"
+    const val PREF_STT_LANGUAGE = "standalone_stt_language"
+    const val PREF_STT_PREFER_OFFLINE = "standalone_stt_prefer_offline"
+
     @Volatile
     private var liveServerUrl: String? = null
+
+    /**
+     * Pure-JVM testable gate ensuring Standalone Mode makes ZERO HTTP calls
+     * to /api/stt, /api/tts, or any legacy VPS URL unless explicitly enabled.
+     */
+    fun shouldHitVpsEndpoint(
+        standaloneMode: Boolean,
+        legacyVpsEnabled: Boolean,
+        customEdgeTtsVpsEnabled: Boolean,
+        endpointPath: String,
+        serverUrl: String = ""
+    ): Boolean {
+        val norm = endpointPath.trim().lowercase()
+        val hasUrl = serverUrl.trim().startsWith("http://") || serverUrl.trim().startsWith("https://")
+        if (!standaloneMode) return hasUrl
+        if (norm.contains("/api/tts")) {
+            return customEdgeTtsVpsEnabled && hasUrl
+        }
+        return legacyVpsEnabled && hasUrl
+    }
+
+    fun isStandaloneMode(context: Context): Boolean =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_STANDALONE_MODE, true)
+
+    fun setStandaloneMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_STANDALONE_MODE, enabled).apply()
+    }
+
+    fun isLegacyVpsEnabled(context: Context): Boolean =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_LEGACY_VPS_ENABLED, false)
+
+    fun setLegacyVpsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_LEGACY_VPS_ENABLED, enabled).apply()
+    }
+
+    fun isCustomEdgeTtsVpsEnabled(context: Context): Boolean =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, false)
+
+    fun setCustomEdgeTtsVpsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, enabled).apply()
+    }
+
+    fun getLlmProvider(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_BYOK_PROVIDER, DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO)
+            ?: DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO
+
+    fun getLlmApiKey(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_BYOK_API_KEY, "") ?: ""
+
+    fun getLlmModel(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_BYOK_MODEL, DirectLlmClient.DEFAULT_GEMINI_MODEL)
+            ?: DirectLlmClient.DEFAULT_GEMINI_MODEL
+
+    fun getCustomBaseUrl(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_BYOK_CUSTOM_BASE_URL, "") ?: ""
+
+    fun getTimezoneId(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_TIMEZONE_ID, DirectLlmClient.DEFAULT_TIMEZONE_ID)
+            ?: DirectLlmClient.DEFAULT_TIMEZONE_ID
+
+    fun getSttLanguage(context: Context): String =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getString(PREF_STT_LANGUAGE, "en-US") ?: "en-US"
+
+    fun isSttPreferOffline(context: Context): Boolean =
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_STT_PREFER_OFFLINE, false)
+
+    fun loadDirectLlmConfig(context: Context): DirectLlmClient.LlmConfig {
+        return DirectLlmClient.LlmConfig(
+            provider = getLlmProvider(context),
+            apiKey = getLlmApiKey(context),
+            model = getLlmModel(context),
+            customBaseUrl = getCustomBaseUrl(context),
+            timezoneId = getTimezoneId(context)
+        )
+    }
 
     /**
      * Pure-JVM testable normalization + one-time legacy IP migration helper.
