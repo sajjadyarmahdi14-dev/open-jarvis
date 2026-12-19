@@ -81,6 +81,24 @@ class NativeSpeechRecognizerManager(
         const val ACTIVE_CONVERSATION_WINDOW_MS = 8_000L
         const val INITIAL_BACKOFF_MS = 300L
         const val MAX_BACKOFF_MS = 4_000L
+        const val MAX_FOLLOW_UP_LISTENS = 1
+
+        /**
+         * Pure-JVM policy enforcing Zero-Loop Zero-Beep Smart Mic:
+         * - NEVER restarts in STANDBY.
+         * - NEVER restarts on ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT or explicit errors.
+         * - Restarts AT MOST ONCE during an active 8s conversation follow-up window.
+         */
+        fun shouldRestartAfterEvent(
+            inActiveConversation: Boolean,
+            followUpsUsed: Int,
+            isErrorEvent: Boolean,
+            maxFollowUps: Int = MAX_FOLLOW_UP_LISTENS
+        ): Boolean {
+            if (isErrorEvent) return false
+            if (!inActiveConversation) return false
+            return followUpsUsed < maxFollowUps
+        }
 
         private val FUZZY_WAKE_TOKENS = setOf(
             "jarvis", "jarvish", "jarviz", "jervis", "garvis", "javis",
@@ -151,6 +169,8 @@ class NativeSpeechRecognizerManager(
     @Volatile private var activeConversationUntilMs = 0L
     @Volatile private var bypassWakeOnce = false
     @Volatile private var consecutiveErrors = 0
+    @Volatile private var followUpsUsed = 0
+    @Volatile private var isCurrentlyListening = false
     @Volatile private var languageCode = "en-US"
     @Volatile private var preferOffline = false
     private val audioManager: AudioManager? =
@@ -191,19 +211,26 @@ class NativeSpeechRecognizerManager(
         preferOffline = offlinePreferred
     }
 
+    /**
+     * v2.9.2 Zero-Loop Zero-Beep Mode:
+     * NEVER calls SpeechRecognizer.startListening() automatically in STANDBY.
+     * Keeps recognizer 100% idle so background music never pauses and zero chimes play.
+     */
     fun startHandsFree() {
-        shouldListen = true
+        shouldListen = false
         consecutiveErrors = 0
-        mainHandler.post {
-            ensureRecognizerCreated()
-            startListeningInternal()
-        }
+        followUpsUsed = 0
+        isCurrentlyListening = false
+        onStateChange?.invoke("standby")
     }
+
+    fun isListeningActive(): Boolean = isCurrentlyListening
 
     fun triggerTapToTalk() {
         bypassWakeOnce = true
         shouldListen = true
         consecutiveErrors = 0
+        followUpsUsed = 0
         mainHandler.post {
             mainHandler.removeCallbacks(restartRunnable)
             ensureRecognizerCreated()
@@ -257,6 +284,7 @@ class NativeSpeechRecognizerManager(
         try {
             mainHandler.removeCallbacks(restoreMuteRunnable)
             muteGuard.muteForRecognizer()
+            isCurrentlyListening = true
             r.startListening(intent)
             mainHandler.postDelayed(restoreMuteRunnable, 320L)
             onStateChange?.invoke(if (isInActiveConversation() || bypassWakeOnce) "listening_cmd" else "listening_wake")
@@ -284,16 +312,15 @@ class NativeSpeechRecognizerManager(
         override fun onEndOfSpeech() {}
 
         override fun onError(error: Int) {
-            val isExpectedIdle = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-            if (!isExpectedIdle) {
-                consecutiveErrors = (consecutiveErrors + 1).coerceAtMost(6)
-                Log.d(TAG, "SpeechRecognizer error=$error (backoff=${computeBackoffMs(consecutiveErrors)}ms)")
-            } else {
-                consecutiveErrors = 0
-            }
-            // Never spam red UI errors; quietly restart hands-free loop
-            scheduleRestart()
+            isCurrentlyListening = false
+            shouldListen = false
+            bypassWakeOnce = false
+            consecutiveErrors = 0
+            mainHandler.removeCallbacks(restartRunnable)
+            mainHandler.removeCallbacks(restoreMuteRunnable)
+            muteGuard.restoreStreams()
+            Log.d(TAG, "SpeechRecognizer stopped cleanly (error=$error) — returning to silent STANDBY")
+            onStateChange?.invoke("standby")
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -333,7 +360,18 @@ class NativeSpeechRecognizerManager(
                 }
             }
 
-            scheduleRestart()
+            isCurrentlyListening = false
+            mainHandler.removeCallbacks(restoreMuteRunnable)
+            muteGuard.restoreStreams()
+
+            if (shouldRestartAfterEvent(isInActiveConversation(), followUpsUsed, isErrorEvent = false)) {
+                followUpsUsed++
+                shouldListen = true
+                scheduleRestart()
+            } else {
+                shouldListen = false
+                onStateChange?.invoke("standby")
+            }
         }
 
         override fun onEvent(eventType: Int, params: Bundle?) {}

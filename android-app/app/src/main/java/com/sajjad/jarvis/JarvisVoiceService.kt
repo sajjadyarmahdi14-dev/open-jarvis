@@ -617,7 +617,9 @@ class JarvisVoiceService : Service() {
         // v2.9.0: Pre-initialize native Android TextToSpeech for zero cold-start delay
         scope.launch { ensureFallbackTtsReady() }
         if (ServerConfig.isStandaloneMode(applicationContext)) {
-            initAndStartNativeStt()
+            // v2.9.2 Zero-Loop Zero-Beep: DO NOT auto-open SpeechRecognizer in STANDBY!
+            // Native SpeechRecognizer opens strictly on-demand via Mic button / Tap-to-Talk.
+            Log.i(TAG, "Standalone Mode active (Zero-Beep On-Demand Mic — SpeechRecognizer idle in STANDBY)")
         } else {
             preCacheCommonAudio()
         }

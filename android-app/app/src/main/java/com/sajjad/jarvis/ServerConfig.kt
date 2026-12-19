@@ -90,10 +90,10 @@ object ServerConfig {
         serverUrl: String
     ): String {
         return if (standaloneMode && !legacyVpsEnabled) {
-            "STANDALONE • LOCAL"
+            "STANDALONE • TAP MIC"
         } else {
             serverUrl.removePrefix("http://").removePrefix("https://").trimEnd('/')
-                .ifBlank { "STANDALONE • LOCAL" }
+                .ifBlank { "STANDALONE • TAP MIC" }
         }
     }
 

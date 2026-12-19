@@ -23,7 +23,7 @@ class HotfixV291CleanupTest {
 
         // Header shows STANDALONE • LOCAL instead of 31.57.63.41:8765
         assertEquals(
-            "STANDALONE • LOCAL",
+            "STANDALONE • TAP MIC",
             ServerConfig.formatHeaderHostLabel(
                 standaloneMode = migrated.standaloneMode,
                 legacyVpsEnabled = migrated.legacyVpsEnabled,
