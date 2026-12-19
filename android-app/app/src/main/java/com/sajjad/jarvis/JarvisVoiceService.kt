@@ -615,7 +615,7 @@ class JarvisVoiceService : Service() {
         createNotificationChannel()
         initSpeechQueue()
         // v2.9.0: Pre-initialize native Android TextToSpeech for zero cold-start delay
-        serviceScope.launch { ensureFallbackTtsReady() }
+        scope.launch { ensureFallbackTtsReady() }
         if (ServerConfig.isStandaloneMode(applicationContext)) {
             initAndStartNativeStt()
         } else {
@@ -3576,7 +3576,7 @@ class JarvisVoiceService : Service() {
         }
         // 2. Direct BYOK LLM (zero VPS)
         val cfg = ServerConfig.loadDirectLlmConfig(applicationContext)
-        serviceScope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.IO) {
             val result = DirectLlmClient.sendChat(clean, cfg)
             val reply = if (result.ok) result.text else (result.errorMessage ?: "Unable to reach AI provider.")
             enqueueSpeech(reply)
