@@ -106,7 +106,8 @@ object EdgeTtsDirectClient {
             .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
             .replace(Regex("https?://\\S+"), " ")
             .replace(Regex("www\\.\\S+"), " ")
-            .replace(Regex("[*_#~|>]"), " ")
+            .replace(Regex("[*_#~|]"), "")
+            .replace(Regex(">"), " ")
 
         val sb = StringBuilder(clean.length)
         var i = 0
