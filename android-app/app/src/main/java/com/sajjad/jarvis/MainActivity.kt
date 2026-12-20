@@ -1947,6 +1947,7 @@ private fun JarvisSettingsDialog(
 
     val coroutineScope = rememberCoroutineScope()
     var isTestingConnection by remember { mutableStateOf(false) }
+    var testConnectionResult by remember { mutableStateOf<String?>(null) }
     var testDialogTitle by remember { mutableStateOf<String?>(null) }
     var testDialogMessage by remember { mutableStateOf<String?>(null) }
     var testDialogIsError by remember { mutableStateOf(false) }

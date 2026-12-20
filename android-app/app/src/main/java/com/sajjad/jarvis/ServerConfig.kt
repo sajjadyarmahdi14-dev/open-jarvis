@@ -105,14 +105,6 @@ object ServerConfig {
         }
     }
 
-    fun saveUnifiedApiKey(context: Context, apiKey: String) {
-        val clean = apiKey.trim()
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .edit()
-            .putString(PREF_BYOK_API_KEY, clean)
-            .apply()
-    }
-
     fun saveUnifiedModel(context: Context, model: String) {
         val clean = model.trim()
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
