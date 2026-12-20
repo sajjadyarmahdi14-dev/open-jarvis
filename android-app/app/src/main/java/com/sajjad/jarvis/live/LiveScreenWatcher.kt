@@ -169,6 +169,7 @@ object LiveScreenWatcher {
             // 3. Make POST call to VPS /api/vision/live
             var answerText: String? = null
             var clientActions: JSONArray? = null
+            var lastErrorDetail: String = ""
             try {
                 val server = getServerUrl(context)
                 val u = URL("${server.removeSuffix("/")}/api/vision/live")
@@ -197,14 +198,22 @@ object LiveScreenWatcher {
                     val respJson = JSONObject(respStr)
                     answerText = respJson.optString("response", "")
                     clientActions = respJson.optJSONArray("client_actions")
+                    if (answerText.isNullOrBlank()) {
+                        lastErrorDetail = "HTTP ${conn.responseCode} empty response"
+                    }
+                } else {
+                    lastErrorDetail = "HTTP ${conn.responseCode}"
+                    Log.w(TAG, "LiveScreenWatcher VPS returned $lastErrorDetail")
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Live vision request failed: ${e.message}", e)
+                lastErrorDetail = "${e.javaClass.simpleName}: ${e.message ?: "network error"}"
+                Log.w(TAG, "Live vision request failed: $lastErrorDetail", e)
             }
 
             val isFa = isPersian(question)
+            val detail = lastErrorDetail.ifBlank { if (freshFrame.isBlank()) "screenshot null" else "empty reply" }
             val cleanReply = if (!answerText.isNullOrBlank()) answerText!!
-                             else (if (isFa) "قربان، در حال حاضر امکان تحلیل صفحه وجود نداشت." else "Could not analyze the screen content, sir.")
+                             else (if (isFa) "خطای تحلیل صفحه: $detail" else "Screen error: $detail")
 
             withContext(Dispatchers.Main) {
                 if (clientActions != null && clientActions.length() > 0) {

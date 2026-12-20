@@ -32,12 +32,45 @@ object InvisibleHandAgent {
         DirectLlmClient.cancelActiveCall()
     }
 
+    private fun logInfo(message: String) {
+        try {
+            android.util.Log.i(TAG, message)
+        } catch (_: Throwable) {
+            // Safe no-op in pure JVM unit tests where android.util.Log is stubbed.
+        }
+    }
+
     private fun logWarn(message: String) {
         try {
             android.util.Log.w(TAG, message)
         } catch (_: Throwable) {
             // Safe no-op in pure JVM unit tests where android.util.Log is stubbed.
         }
+    }
+
+    private val WAKE_PREFIX_RE = Regex(
+        """^(?:hey\s+|hi\s+|ok\s+|okay\s+|dear\s+|هی\s+|ای\s+|سلام\s+)?(?:jarvis|jervis|javis|garvis|charvis|جارویس|جرویس)[\s,،:!؟.-]+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EN_TYPE_RE = Regex("""^(?:please\s+)?(?:type|write|enter\s+text)\s+(.+)$""", RegexOption.IGNORE_CASE)
+    private val FA_TYPE_PREFIX_RE = Regex("""^(?:لطفاً\s+|لطفا\s+)?(?:تایپ\s*کن|بنویس|وارد\s*کن)\s+(.+)$""")
+    private val FA_TYPE_SUFFIX_RE = Regex("""^(.+?)\s+(?:را|رو)\s+(?:تایپ\s*کن|بنویس|وارد\s*کن)$""")
+
+    /**
+     * Pure-JVM parser for direct zero-vision "type <text>" / "تایپ کن <text>" commands.
+     * Strips leading wake-word prefixes ("Jarvis type hello" -> "hello") so direct typing
+     * executes immediately without waiting for Vision or LLM APIs.
+     */
+    fun parseDirectTypeCommand(rawText: String): String? {
+        var cleaned = rawText.trim()
+        if (cleaned.isBlank()) return null
+        cleaned = cleaned.replace(WAKE_PREFIX_RE, "").trim()
+        val match = EN_TYPE_RE.matchEntire(cleaned)
+            ?: FA_TYPE_PREFIX_RE.matchEntire(cleaned)
+            ?: FA_TYPE_SUFFIX_RE.matchEntire(cleaned)
+            ?: return null
+        val payload = match.groupValues[1].trim().trim('"', ''', '«', '»')
+        return payload.takeIf { it.isNotBlank() }
     }
 
     sealed class PlannedAction {
@@ -393,12 +426,20 @@ $snapshotText
 
             // 1. OBSERVE: UI Tree first, screenshot optional
             val snap = ScreenSnapshotBuilder.capture(service)
+            var screenshotError = ""
             val screenshotB64 = try {
                 ScreenVisionCapture.captureBase64Jpeg(service)
             } catch (e: Exception) {
-                logWarn("Optional screenshot capture failed: ${e.message ?: e.javaClass.simpleName}")
+                screenshotError = "${e.javaClass.simpleName}: ${e.message ?: "error"}"
+                logWarn("Optional screenshot capture failed: $screenshotError")
                 null
             }
+            val shotSummary = if (screenshotB64.isNullOrBlank()) {
+                "null (${screenshotError.ifBlank { "API < 30 or FLAG_SECURE/failure" }})"
+            } else {
+                "b64Len=${screenshotB64.length}"
+            }
+            logInfo("step=${step + 1}/$maxSteps nodeCount=${snap.nodes.size} screenshot=$shotSummary provider=${llmConfig.provider} model=${llmConfig.model}")
             if (screenshotB64.isNullOrBlank()) {
                 usedUiTreeFallback = true
             }
@@ -422,8 +463,9 @@ $snapshotText
                 usedUiTreeFallback = true
             }
             if (!decision.result.ok) {
-                val safeErr = decision.result.errorMessage?.takeIf { it.isNotBlank() }
-                    ?: if (isFa) "خطا در ارتباط با مدل هوش مصنوعی." else "Could not reach the AI planner."
+                val errDetail = "HTTP ${decision.result.httpCode}: ${decision.result.errorMessage ?: "empty error"}"
+                logWarn("step=${step + 1}/$maxSteps planner failed ($errDetail) fallback=$usedUiTreeFallback")
+                val safeErr = if (isFa) "خطای برنامه‌ریز ($errDetail)" else "Planner failed ($errDetail)"
                 return AgentOutcome(false, step, safeErr, usedUiTreeFallback = usedUiTreeFallback)
             }
 

@@ -77,6 +77,24 @@ class JarvisAccessibilityService : AccessibilityService() {
 
         @Volatile
         var instance: JarvisAccessibilityService? = null
+
+        /**
+         * Pure-JVM helper identifying editable/search inputs including Chrome's fake-search-box
+         * TextView ("Search Google or type URL") that is not marked isEditable before tapping.
+         */
+        fun isSearchBoxHint(text: String, contentDesc: String, viewId: String = ""): Boolean {
+            val combined = "$text $contentDesc $viewId".lowercase()
+            return combined.contains("search google or type url") ||
+                combined.contains("search or type") ||
+                combined.contains("type url") ||
+                combined.contains("type web address") ||
+                combined.contains("search_box_text") ||
+                combined.contains("url_bar") ||
+                combined.contains("search_src_text") ||
+                combined.contains("search") ||
+                combined.contains("جستجو") ||
+                combined.contains("آدرس")
+        }
             private set
 
         fun isServiceRunning(): Boolean = instance != null
@@ -1777,5 +1795,87 @@ class JarvisAccessibilityService : AccessibilityService() {
             "right" -> performHumanSwipe(sw * 0.80f, cy, sw * 0.22f, cy, 320L)
             else -> performHumanSwipe(cx, sh * 0.78f, cx, sh * 0.28f, 320L)
         }
+    }
+
+    /**
+     * Direct zero-vision text typing (v3.0.2).
+     * 1. Checks currently focused input (FOCUS_INPUT / isEditable).
+     * 2. Otherwise finds the first visible editable node OR Chrome-style search box
+     *    ("Search Google or type URL"), taps/focuses it, waits 200ms, re-fetches focus,
+     *    and executes ACTION_SET_TEXT with automatic clipboard ACTION_PASTE fallback.
+     */
+    suspend fun directTypeTextSuspend(text: String, submit: Boolean = false): Pair<Boolean, String> {
+        val root = rootInActiveWindow ?: return false to "No active window (Accessibility root is null)"
+
+        // Step 1: already focused editable node?
+        var target: AccessibilityNodeInfo? = try {
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        } catch (_: Exception) {
+            null
+        }?.takeIf { it.isEditable }
+
+        // Step 2: first visible editable node or search-box placeholder (e.g. Chrome omnibox)
+        if (target == null) {
+            val candidate = findEditableOrSearchBox(root)
+                ?: return false to "No editable or search box found on screen"
+
+            if (candidate.isEditable) {
+                target = candidate
+            } else {
+                val rect = android.graphics.Rect()
+                candidate.getBoundsInScreen(rect)
+                val tapped = tapNodeWithHumanFallback(candidate, rect.exactCenterX(), rect.exactCenterY())
+                if (!tapped) {
+                    return false to "Found search box but could not tap it"
+                }
+                kotlinx.coroutines.delay(200L)
+                val refreshedRoot = rootInActiveWindow
+                target = try {
+                    refreshedRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                } catch (_: Exception) {
+                    null
+                }?.takeIf { it.isEditable }
+                    ?: refreshedRoot?.let { findEditableOrSearchBox(it) }
+                    ?: candidate
+            }
+        }
+
+        // Step 3: set text with clipboard paste fallback
+        val ok = typeTextWithClipboardFallback(target, text, submit)
+        return if (ok) {
+            true to "Typed '$text'"
+        } else {
+            false to "Both ACTION_SET_TEXT and clipboard paste failed on target node"
+        }
+    }
+
+    private fun findEditableOrSearchBox(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var firstEditable: AccessibilityNodeInfo? = null
+        var firstSearchBox: AccessibilityNodeInfo? = null
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 200) {
+            val n = queue.removeFirst()
+            visited++
+            if (n.isVisibleToUser) {
+                if (firstEditable == null && n.isEditable) {
+                    firstEditable = n
+                    break
+                }
+                if (firstSearchBox == null) {
+                    val t = n.text?.toString().orEmpty()
+                    val d = n.contentDescription?.toString().orEmpty()
+                    val vid = n.viewIdResourceName.orEmpty()
+                    if (isSearchBoxHint(t, d, vid)) {
+                        firstSearchBox = n
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return firstEditable ?: firstSearchBox
     }
 }

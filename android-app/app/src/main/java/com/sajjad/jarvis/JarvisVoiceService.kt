@@ -2364,7 +2364,7 @@ class JarvisVoiceService : Service() {
                 )
                 JarvisOverlayManager.instance?.updateState("vision")
                 JarvisOverlayManager.instance?.updateText(
-                    if (mode == "camera") "Analyzing camera visual scene..." else "Analyzing screen graphics..."
+                    if (mode == "camera") "Analyzing camera..." else "Capturing screen..."
                 )
                 updateNotification("J.A.R.V.I.S. Vision Active...")
 
@@ -2396,8 +2396,9 @@ class JarvisVoiceService : Service() {
                 val finalAnswer = if (!answer.isNullOrBlank()) {
                     answer
                 } else {
+                    Log.w(TAG, "VisionEngine.analyzeVision returned blank/null (mode=$mode, server=$serverUrl)")
                     val isFa = isPersianOrArabic(prompt)
-                    if (isFa) "تحلیل تصویر با خطا مواجه شد قربان." else "I was unable to analyze the visual scene, sir."
+                    if (isFa) "خطا در سرویس بینایی: پاسخی از $serverUrl دریافت نشد." else "Vision error: empty response from $serverUrl (check API key/model or use standalone UI-tree mode)."
                 }
 
                 serviceListener?.onAssistantResponse(finalAnswer)
@@ -3583,6 +3584,35 @@ class JarvisVoiceService : Service() {
             val result = DirectLlmClient.sendChat(clean, cfg)
             val reply = if (result.ok) result.text else (result.errorMessage ?: "Unable to reach AI provider.")
             enqueueSpeech(reply)
+        }
+    }
+
+    /**
+     * Direct zero-vision local text typing (v3.0.2).
+     * Never waits for Vision API or LLM; uses `scope` (never serviceScope).
+     */
+    fun runDirectType(text: String, isFa: Boolean = isPersianOrArabic(text)) {
+        val acc = JarvisAccessibilityService.instance
+        if (acc == null) {
+            val msg = if (isFa) "سرویس دسترسی‌پذیری فعال نیست قربان." else "Accessibility Service is disconnected, sir."
+            JarvisOverlayManager.instance?.updateText(msg)
+            enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+            return
+        }
+        JarvisOverlayManager.instance?.updateState("thinking", if (isFa) "در حال تایپ..." else "Typing...")
+        scope.launch(Dispatchers.IO) {
+            val (ok, reason) = acc.directTypeTextSuspend(text, submit = false)
+            Log.i(TAG, "runDirectType ok=$ok reason=$reason text='$text'")
+            val reply = if (ok) {
+                if (isFa) "تایپ شد: $text" else "Typed $text, sir."
+            } else {
+                if (isFa) "خطا در تایپ: $reason" else "Could not type: $reason"
+            }
+            withContext(Dispatchers.Main) {
+                JarvisOverlayManager.instance?.updateText(reply)
+                JarvisOverlayManager.instance?.updateState(if (ok) "standby" else "idle")
+            }
+            enqueueSpeech(reply, languageHint = if (isFa) "fa" else "en")
         }
     }
 

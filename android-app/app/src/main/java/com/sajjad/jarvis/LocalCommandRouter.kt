@@ -94,6 +94,25 @@ object LocalCommandRouter {
                 )
             }
 
+            // 0.9 v3.0.2 Direct Zero-Vision "type <text>" / "تایپ کن <text>" fast path
+            val directTypeText = InvisibleHandAgent.parseDirectTypeCommand(clean)
+            if (directTypeText != null) {
+                val svc = JarvisVoiceService.instance
+                if (JarvisAccessibilityService.instance == null) {
+                    val msg = if (isFa) "سرویس دسترسی‌پذیری برای تایپ فعال نیست قربان." else "Accessibility Service is not enabled for typing, sir."
+                    return LocalRouteResult(handled = true, spokenFeedback = msg, category = "direct_type_no_accessibility")
+                }
+                if (svc != null) {
+                    svc.runDirectType(directTypeText, isFa)
+                    return LocalRouteResult(
+                        handled = true,
+                        spokenFeedback = null,
+                        category = "direct_type",
+                        suppressFallbackSpeech = true
+                    )
+                }
+            }
+
             // 1. Media Domain (Next, Prev, Pause, Stop, Resume, Seek, Info, Live Device Search)
             val mediaRes = MediaDomain.handle(context, rawText, clean, lower, isFa)
             if (mediaRes.handled) return mediaRes

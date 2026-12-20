@@ -201,4 +201,26 @@ class InvisibleHandV300Test {
         assertTrue(DirectLlmClient.isVisionRejectedError(200, "Planner returned empty output."))
         assertFalse(DirectLlmClient.isVisionRejectedError(200, null))
     }
+
+    @Test
+    fun testDirectTypeCommandParsingEnglishAndPersian() {
+        assertEquals("hello", InvisibleHandAgent.parseDirectTypeCommand("Jarvis type hello"))
+        assertEquals("hello", InvisibleHandAgent.parseDirectTypeCommand("Hey Jarvis, type hello"))
+        assertEquals("best phone model", InvisibleHandAgent.parseDirectTypeCommand("type best phone model"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("جارویس تایپ کن سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("تایپ کن سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("سلام رو تایپ کن"))
+        assertEquals(null, InvisibleHandAgent.parseDirectTypeCommand("what is the weather today"))
+        assertEquals(null, InvisibleHandAgent.parseDirectTypeCommand("Jarvis open Chrome"))
+    }
+
+    @Test
+    fun testChromeFakeSearchBoxMatcher() {
+        assertTrue(JarvisAccessibilityService.isSearchBoxHint("Search Google or type URL", "", ""))
+        assertTrue(JarvisAccessibilityService.isSearchBoxHint("", "Search", ""))
+        assertTrue(JarvisAccessibilityService.isSearchBoxHint("", "", "com.android.chrome:id/search_box_text"))
+        assertTrue(JarvisAccessibilityService.isSearchBoxHint("", "", "com.android.chrome:id/url_bar"))
+        assertTrue(JarvisAccessibilityService.isSearchBoxHint("جستجو در گوگل", "", ""))
+        assertFalse(JarvisAccessibilityService.isSearchBoxHint("Incognito", "Open incognito tab", ""))
+    }
 }
