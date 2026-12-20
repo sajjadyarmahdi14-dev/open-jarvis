@@ -77,6 +77,7 @@ class JarvisAccessibilityService : AccessibilityService() {
 
         @Volatile
         var instance: JarvisAccessibilityService? = null
+            private set
 
         /**
          * Pure-JVM helper identifying editable/search inputs including Chrome's fake-search-box
@@ -95,7 +96,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                 combined.contains("جستجو") ||
                 combined.contains("آدرس")
         }
-            private set
 
         fun isServiceRunning(): Boolean = instance != null
     }

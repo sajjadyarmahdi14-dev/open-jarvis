@@ -69,7 +69,7 @@ object InvisibleHandAgent {
             ?: FA_TYPE_PREFIX_RE.matchEntire(cleaned)
             ?: FA_TYPE_SUFFIX_RE.matchEntire(cleaned)
             ?: return null
-        val payload = match.groupValues[1].trim().trim('"', ''', '«', '»')
+        val payload = match.groupValues[1].trim().trim('"', '\'', '«', '»')
         return payload.takeIf { it.isNotBlank() }
     }
 
