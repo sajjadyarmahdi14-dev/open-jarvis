@@ -245,6 +245,17 @@ object VisionEngine {
         prompt: String,
         mode: String = "camera"
     ): String? = withContext(Dispatchers.IO) {
+        val allowVps = ServerConfig.shouldHitVpsEndpoint(
+            standaloneMode = ServerConfig.isStandaloneMode(context),
+            legacyVpsEnabled = ServerConfig.isLegacyVpsEnabled(context),
+            customEdgeTtsVpsEnabled = false,
+            endpointPath = "/api/vision",
+            serverUrl = serverUrl
+        )
+        if (!allowVps) {
+            Log.w(TAG, "Blocked legacy /api/vision call in Standalone Mode (zero packets sent to VPS)")
+            return@withContext null
+        }
         try {
             val url = "${serverUrl.removeSuffix("/")}/api/vision"
             val bodyJson = JSONObject().apply {

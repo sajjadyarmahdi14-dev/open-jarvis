@@ -103,6 +103,7 @@ object LocalCommandRouter {
                     return LocalRouteResult(handled = true, spokenFeedback = msg, category = "direct_type_no_accessibility")
                 }
                 if (svc != null) {
+                    Log.i(TAG, "ROUTE: directType text='$directTypeText' isFa=$isFa")
                     svc.runDirectType(directTypeText, isFa)
                     return LocalRouteResult(
                         handled = true,

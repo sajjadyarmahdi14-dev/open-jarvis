@@ -141,6 +141,31 @@ object LiveScreenWatcher {
         val sessId = currentSessionId ?: "vis_${System.currentTimeMillis()}"
         lastInteractionTimeMs = System.currentTimeMillis()
 
+        // v3.0.3: STRICT standalone gate — NEVER hit VPS /api/vision/live unless Legacy VPS mode is enabled!
+        val serverUrl = getServerUrl(context)
+        val allowVps = com.sajjad.jarvis.ServerConfig.shouldHitVpsEndpoint(
+            standaloneMode = com.sajjad.jarvis.ServerConfig.isStandaloneMode(context),
+            legacyVpsEnabled = com.sajjad.jarvis.ServerConfig.isLegacyVpsEnabled(context),
+            customEdgeTtsVpsEnabled = false,
+            endpointPath = "/api/vision/live",
+            serverUrl = serverUrl
+        )
+        if (!allowVps) {
+            Log.i(TAG, "ROUTE: invisibleHand (blocked legacy VPS /api/vision/live in Standalone Mode)")
+            val directText = com.sajjad.jarvis.InvisibleHandAgent.parseDirectTypeCommand(question)
+            val svc = JarvisVoiceService.instance
+            if (directText != null && svc != null) {
+                svc.runDirectType(directText, isPersian(question))
+                return
+            }
+            if (svc != null) {
+                svc.runInvisibleHandGoal(question)
+                return
+            }
+            onReply?.invoke("Standalone Mode: legacy VPS vision disabled.")
+            return
+        }
+
         JarvisOverlayManager.instance?.updateState("thinking", "Analyzing screen...")
 
         scope.launch {

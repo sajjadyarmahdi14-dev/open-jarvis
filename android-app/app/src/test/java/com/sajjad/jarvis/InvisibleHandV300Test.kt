@@ -223,4 +223,44 @@ class InvisibleHandV300Test {
         assertTrue(JarvisAccessibilityService.isSearchBoxHint("جستجو در گوگل", "", ""))
         assertFalse(JarvisAccessibilityService.isSearchBoxHint("Incognito", "Open incognito tab", ""))
     }
+
+    @Test
+    fun testPersianArabicZwnjNormalizationAndVpsBlockInStandalone() {
+        // ZWNJ, Arabic yeh/kaf, and search synonyms
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("تایپ\u200cکن سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("تايپ كن سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("بنویس سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("سرچ کن سلام"))
+        assertEquals("سلام", InvisibleHandAgent.parseDirectTypeCommand("جستجو کن سلام"))
+        assertEquals("hello", InvisibleHandAgent.parseDirectTypeCommand("write hello"))
+
+        // Legacy VPS vision/chat endpoints MUST be strictly blocked in Standalone Mode
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/vision/live",
+                serverUrl = "http://31.57.63.41:8765"
+            )
+        )
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/vision",
+                serverUrl = "http://31.57.63.41:8765"
+            )
+        )
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/chat/stream",
+                serverUrl = "http://31.57.63.41:8765"
+            )
+        )
+    }
 }

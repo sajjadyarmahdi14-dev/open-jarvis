@@ -53,16 +53,35 @@ object InvisibleHandAgent {
         RegexOption.IGNORE_CASE
     )
     private val EN_TYPE_RE = Regex("""^(?:please\s+)?(?:type|write|enter\s+text)\s+(.+)$""", RegexOption.IGNORE_CASE)
-    private val FA_TYPE_PREFIX_RE = Regex("""^(?:لطفاً\s+|لطفا\s+)?(?:تایپ\s*کن|بنویس|وارد\s*کن)\s+(.+)$""")
-    private val FA_TYPE_SUFFIX_RE = Regex("""^(.+?)\s+(?:را|رو)\s+(?:تایپ\s*کن|بنویس|وارد\s*کن)$""")
+    private val FA_TYPE_PREFIX_RE = Regex("""^(?:لطفا\s+)?(?:تایپ\s*کن|بنویس|سرچ\s*کن|جستجو\s*کن|وارد\s*کن)\s+(.+)$""")
+    private val FA_TYPE_SUFFIX_RE = Regex("""^(.+?)\s+(?:را|رو)\s+(?:تایپ\s*کن|بنویس|سرچ\s*کن|جستجو\s*کن|وارد\s*کن)$""")
 
     /**
-     * Pure-JVM parser for direct zero-vision "type <text>" / "تایپ کن <text>" commands.
-     * Strips leading wake-word prefixes ("Jarvis type hello" -> "hello") so direct typing
-     * executes immediately without waiting for Vision or LLM APIs.
+     * Pure-JVM Persian/Arabic normalizer: converts Arabic yeh/kaf/alef variants to Persian,
+     * replaces ZWNJ with space so "تایپ‌کن" matches "تایپ کن", and collapses whitespace.
+     */
+    fun normalizePersianArabic(raw: String): String {
+        return raw
+            .replace('\u064a', '\u06cc')
+            .replace('\u0643', '\u06a9')
+            .replace('\u0623', '\u0627')
+            .replace('\u0625', '\u0627')
+            .replace('\u0622', '\u0627')
+            .replace('\u064b', ' ')
+            .replace('\u200c', ' ')
+            .replace("\u200f", "")
+            .replace("\u200e", "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    /**
+     * Pure-JVM parser for direct zero-vision "type <text>" / "تایپ کن <text>" / "سرچ کن <text>" commands.
+     * Strips leading wake-word prefixes and normalizes Persian/Arabic characters & ZWNJ so direct typing
+     * executes locally without Vision or VPS.
      */
     fun parseDirectTypeCommand(rawText: String): String? {
-        var cleaned = rawText.trim()
+        var cleaned = normalizePersianArabic(rawText)
         if (cleaned.isBlank()) return null
         cleaned = cleaned.replace(WAKE_PREFIX_RE, "").trim()
         val match = EN_TYPE_RE.matchEntire(cleaned)

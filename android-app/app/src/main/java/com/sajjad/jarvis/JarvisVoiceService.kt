@@ -1198,11 +1198,24 @@ class JarvisVoiceService : Service() {
                         return@withTimeout
                     }
 
-                    // Live Screen Watching Active Session Hook
+                    // Live Screen Watching Active Session Hook (strictly gated by Standalone Mode)
                     if (com.sajjad.jarvis.live.LiveScreenWatcher.isActive) {
                         val dt = SystemClock.elapsedRealtime() - turnStartMs
+                        val allowVisionVps = ServerConfig.shouldHitVpsEndpoint(
+                            standaloneMode = ServerConfig.isStandaloneMode(applicationContext),
+                            legacyVpsEnabled = ServerConfig.isLegacyVpsEnabled(applicationContext),
+                            customEdgeTtsVpsEnabled = false,
+                            endpointPath = "/api/vision/live",
+                            serverUrl = getServerUrl()
+                        )
+                        if (!allowVisionVps) {
+                            emitCommandTrace(transcript, "HAND", dt)
+                            Log.i(TAG, "ROUTE: invisibleHand (bypassed LiveScreenWatcher VPS in Standalone Mode): $transcript")
+                            runInvisibleHandGoal(transcript)
+                            return@withTimeout
+                        }
                         emitCommandTrace(transcript, "SCREEN", dt)
-                        Log.i(TAG, "Routing question directly to active LiveScreenWatcher: $transcript")
+                        Log.i(TAG, "ROUTE: legacyVps (/api/vision/live): $transcript")
                         updateNotification("Screen Vision: $transcript")
                         com.sajjad.jarvis.live.LiveScreenWatcher.askScreenQuestion(applicationContext, transcript) { reply ->
                             serviceListener?.onAssistantResponse(reply, turnId, false)
@@ -2353,6 +2366,19 @@ class JarvisVoiceService : Service() {
      * Part B: Handle Live Vision Action (Silent Camera Frame or Zero-Popup Screen)
      */
     fun handleVisionAction(mode: String, prompt: String) {
+        val allowVisionVps = ServerConfig.shouldHitVpsEndpoint(
+            standaloneMode = ServerConfig.isStandaloneMode(applicationContext),
+            legacyVpsEnabled = ServerConfig.isLegacyVpsEnabled(applicationContext),
+            customEdgeTtsVpsEnabled = false,
+            endpointPath = "/api/vision",
+            serverUrl = getServerUrl()
+        )
+        if (!allowVisionVps && mode != "camera") {
+            Log.i(TAG, "ROUTE: invisibleHand (blocked legacy /api/vision in Standalone Mode): $prompt")
+            runInvisibleHandGoal(prompt)
+            return
+        }
+        Log.i(TAG, "ROUTE: legacyVps (/api/vision mode=$mode)")
         scope.launch {
             try {
                 acousticState = AcousticState.PROCESSING
@@ -3599,6 +3625,7 @@ class JarvisVoiceService : Service() {
             enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
             return
         }
+        Log.i(TAG, "ROUTE: directType text='$text' isFa=$isFa")
         JarvisOverlayManager.instance?.updateState("thinking", if (isFa) "در حال تایپ..." else "Typing...")
         scope.launch(Dispatchers.IO) {
             val (ok, reason) = acc.directTypeTextSuspend(text, submit = false)
