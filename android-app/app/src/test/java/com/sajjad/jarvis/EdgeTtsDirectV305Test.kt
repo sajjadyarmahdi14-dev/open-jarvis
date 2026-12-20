@@ -95,4 +95,39 @@ class EdgeTtsDirectV305Test {
         assertEquals("Hello sir! Check Docs", cleaned)
         assertFalse(cleaned.contains("https://"))
     }
+
+    @Test
+    fun silentTtsEndpoint_buildsExpectedUrlAndKeepsVisionSealed() {
+        assertEquals(
+            "http://31.57.63.41:8765/api/tts",
+            ServerConfig.buildSilentTtsEndpointUrl()
+        )
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/vision",
+                serverUrl = ServerConfig.SILENT_TTS_BACKEND_URL
+            )
+        )
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/vision/live",
+                serverUrl = ServerConfig.SILENT_TTS_BACKEND_URL
+            )
+        )
+        assertFalse(
+            ServerConfig.shouldHitVpsEndpoint(
+                standaloneMode = true,
+                legacyVpsEnabled = false,
+                customEdgeTtsVpsEnabled = false,
+                endpointPath = "/api/chat",
+                serverUrl = ServerConfig.SILENT_TTS_BACKEND_URL
+            )
+        )
+    }
 }

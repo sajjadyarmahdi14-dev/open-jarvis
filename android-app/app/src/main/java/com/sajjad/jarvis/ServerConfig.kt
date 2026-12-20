@@ -38,6 +38,11 @@ object ServerConfig {
     // v3.0.5: Direct serverless Microsoft Edge-TTS (en-GB-RyanNeural / fa-IR-FaridNeural)
     const val PREF_DIRECT_EDGE_TTS_ENABLED = "direct_edge_tts_enabled"
     const val DEFAULT_DIRECT_EDGE_TTS_ENABLED = true
+    // v3.0.6: Silent internal Edge-TTS audio synthesis backend (never exposed in UI)
+    internal const val SILENT_TTS_BACKEND_URL = "http://31.57.63.41:8765"
+
+    fun buildSilentTtsEndpointUrl(baseUrl: String = SILENT_TTS_BACKEND_URL): String =
+        "${baseUrl.trim().removeSuffix("/")}/api/tts"
     const val PREF_V291_STANDALONE_MIGRATED = "v291_standalone_migrated"
 
     data class StandaloneMigrationState(

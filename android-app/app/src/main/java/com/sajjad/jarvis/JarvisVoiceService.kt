@@ -2988,48 +2988,27 @@ class JarvisVoiceService : Service() {
             } catch (_: Exception) {}
         }
 
-        // 2b. v3.0.5 Direct Serverless Edge-TTS (en-GB-RyanNeural / fa-IR-FaridNeural — zero VPS)
-        if (directEdgeTtsEnabled) {
-            lastTtsErrorDiagnostic = ""
-            val directBytes = EdgeTtsDirectClient.synthesizeToBytes(clean, languageHint)
-            if (generationId != 0L && generationId != speechGenerationId.get()) {
-                return@withContext null
-            }
-            if (directBytes != null && directBytes.size > 200) {
-                scope.launch(Dispatchers.IO) {
-                    try {
-                        cachedFile.writeBytes(directBytes)
-                        pruneTtsCache(ttsDir, maxFiles = 100)
-                    } catch (_: Exception) {}
-                }
-                return@withContext directBytes
-            }
-            val directErr = EdgeTtsDirectClient.getLastErrorReason()
-            if (directErr.isNotBlank()) {
-                lastTtsErrorDiagnostic = directErr
-            }
-            if (!allowTtsVps) {
-                return@withContext null
-            }
-        }
-
-        // 3. Fetch concurrently over dedicated HTTP/2 ttsClient (6.5s read timeout + 1 automatic fast retry)
+        // 3. v3.0.6 Silent Edge-TTS audio synthesis (en-GB-RyanNeural / fa-IR-FaridNeural)
+        // Only TTS hits this internal endpoint; LLM, Vision, and screen control stay 100% standalone.
         lastTtsErrorDiagnostic = ""
+        val sanitizedText = EdgeTtsDirectClient.stripMarkdownAndEmojis(clean).ifBlank { clean }
         val rate = if (voice == "fa-IR-FaridNeural" || voice == "de-DE-ConradNeural") "+0%" else "+5%"
         val pitch = "-2Hz"
-        val server = getServerUrl().removeSuffix("/")
-        val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val apiKey = ServerConfig.getApiKey(applicationContext)
+        val ttsEndpointUrl = if (directEdgeTtsEnabled) {
+            ServerConfig.buildSilentTtsEndpointUrl()
+        } else {
+            "${getServerUrl().removeSuffix("/")}/api/tts"
+        }
 
         val fetchedBytes = TtsRetryHelper.fetchWithRetry(
             maxAttempts = 2,
-            retryDelayMs = 400L,
+            retryDelayMs = 350L,
             isCancelled = { generationId != 0L && generationId != speechGenerationId.get() },
             attemptBlock = { _ ->
                 var activeCall: Call? = null
                 try {
                     val reqObj = JSONObject().apply {
-                        put("text", clean)
+                        put("text", sanitizedText)
                         put("voice", voice)
                         put("rate", rate)
                         put("pitch", pitch)
@@ -3038,12 +3017,9 @@ class JarvisVoiceService : Service() {
                         }
                     }
                     val reqBuilder = Request.Builder()
-                        .url("$server/api/tts")
+                        .url(ttsEndpointUrl)
                         .post(reqObj.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .addHeader("Accept", "audio/mpeg")
-                    if (apiKey.isNotBlank()) {
-                        reqBuilder.addHeader("Authorization", "Bearer $apiKey")
-                    }
 
                     val call = JarvisHttpClient.ttsClient.newCall(reqBuilder.build())
                     activeCall = call
@@ -3059,8 +3035,8 @@ class JarvisVoiceService : Service() {
                                 lastTtsErrorDiagnostic = "Empty audio payload"
                             }
                         } else {
-                            lastTtsErrorDiagnostic = "HTTP ${resp.code}"
-                            Log.w(TAG, "POST $server/api/tts returned HTTP ${resp.code}")
+                            lastTtsErrorDiagnostic = "Voice HTTP ${resp.code}"
+                            Log.w(TAG, "Silent TTS synthesis returned HTTP ${resp.code}")
                         }
                         null
                     }
@@ -3068,8 +3044,8 @@ class JarvisVoiceService : Service() {
                     if (activeCall?.isCanceled() == true) {
                         throw CancellationException("TTS prefetch canceled")
                     }
-                    lastTtsErrorDiagnostic = e.message?.take(36) ?: e.javaClass.simpleName
-                    Log.w(TAG, "POST $server/api/tts error: ${e.message}")
+                    lastTtsErrorDiagnostic = "Voice service unavailable"
+                    Log.w(TAG, "Silent TTS synthesis unavailable: ${e.javaClass.simpleName}")
                     null
                 } finally {
                     activeCall?.let { activeTtsPrefetchCalls.remove(it) }

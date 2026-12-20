@@ -2185,8 +2185,8 @@ private fun JarvisSettingsDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("British Male Edge-TTS (Direct)", color = TextSecondary, fontSize = 11.sp)
-                                Text("en-GB-RyanNeural • no VPS", color = TextSecondary.copy(alpha = 0.65f), fontSize = 10.sp)
+                                Text("British Male Voice (Edge-TTS)", color = TextSecondary, fontSize = 11.sp)
+                                Text("en-GB-RyanNeural", color = TextSecondary.copy(alpha = 0.65f), fontSize = 10.sp)
                             }
                             Switch(
                                 checked = directEdgeTtsEnabled,
