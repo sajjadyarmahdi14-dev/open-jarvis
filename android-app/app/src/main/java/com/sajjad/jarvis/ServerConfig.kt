@@ -35,6 +35,9 @@ object ServerConfig {
     const val PREF_TIMEZONE_ID = "standalone_timezone_id"
     const val PREF_STT_LANGUAGE = "standalone_stt_language"
     const val PREF_STT_PREFER_OFFLINE = "standalone_stt_prefer_offline"
+    // v3.0.5: Direct serverless Microsoft Edge-TTS (en-GB-RyanNeural / fa-IR-FaridNeural)
+    const val PREF_DIRECT_EDGE_TTS_ENABLED = "direct_edge_tts_enabled"
+    const val DEFAULT_DIRECT_EDGE_TTS_ENABLED = true
     const val PREF_V291_STANDALONE_MIGRATED = "v291_standalone_migrated"
 
     data class StandaloneMigrationState(
@@ -293,6 +296,16 @@ object ServerConfig {
         val locked = if (isStandaloneMode(context)) false else enabled
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
             .edit().putBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, locked).apply()
+    }
+
+    fun isDirectEdgeTtsEnabled(context: Context): Boolean {
+        return context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_DIRECT_EDGE_TTS_ENABLED, DEFAULT_DIRECT_EDGE_TTS_ENABLED)
+    }
+
+    fun setDirectEdgeTtsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_DIRECT_EDGE_TTS_ENABLED, enabled).apply()
     }
 
     fun getLlmProvider(context: Context): String =

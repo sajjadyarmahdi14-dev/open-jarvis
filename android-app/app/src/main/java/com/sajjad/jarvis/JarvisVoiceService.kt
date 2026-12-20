@@ -1654,6 +1654,7 @@ class JarvisVoiceService : Service() {
             activeMediaPlayer = null
         }
         isLocalFallbackTtsSpeaking = false
+        try { EdgeTtsDirectClient.stop() } catch (_: Exception) {}
         try { localFallbackTts?.stop() } catch (_: Exception) {}
         try { activePlaybackCompletion?.complete(false) } catch (_: Exception) {}
         activePlaybackCompletion = null
@@ -2936,7 +2937,7 @@ class JarvisVoiceService : Service() {
         val clean = text.trim()
         if (clean.isBlank()) return@withContext null
 
-        // v2.9.0 Standalone Mode: NEVER hit /api/tts unless Custom Edge-TTS VPS toggle is explicitly ON
+        val directEdgeTtsEnabled = ServerConfig.isDirectEdgeTtsEnabled(applicationContext)
         val allowTtsVps = ServerConfig.shouldHitVpsEndpoint(
             standaloneMode = ServerConfig.isStandaloneMode(applicationContext),
             legacyVpsEnabled = ServerConfig.isLegacyVpsEnabled(applicationContext),
@@ -2944,7 +2945,7 @@ class JarvisVoiceService : Service() {
             endpointPath = "/api/tts",
             serverUrl = getServerUrl()
         )
-        if (!allowTtsVps) return@withContext null
+        if (!directEdgeTtsEnabled && !allowTtsVps) return@withContext null
 
         // 1. Check fast static phrase cache (<5ms)
         val cacheFolder = File(cacheDir, "jarvis_voice_cache")
@@ -2985,6 +2986,31 @@ class JarvisVoiceService : Service() {
             try {
                 return@withContext cachedFile.readBytes()
             } catch (_: Exception) {}
+        }
+
+        // 2b. v3.0.5 Direct Serverless Edge-TTS (en-GB-RyanNeural / fa-IR-FaridNeural — zero VPS)
+        if (directEdgeTtsEnabled) {
+            lastTtsErrorDiagnostic = ""
+            val directBytes = EdgeTtsDirectClient.synthesizeToBytes(clean, languageHint)
+            if (generationId != 0L && generationId != speechGenerationId.get()) {
+                return@withContext null
+            }
+            if (directBytes != null && directBytes.size > 200) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        cachedFile.writeBytes(directBytes)
+                        pruneTtsCache(ttsDir, maxFiles = 100)
+                    } catch (_: Exception) {}
+                }
+                return@withContext directBytes
+            }
+            val directErr = EdgeTtsDirectClient.getLastErrorReason()
+            if (directErr.isNotBlank()) {
+                lastTtsErrorDiagnostic = directErr
+            }
+            if (!allowTtsVps) {
+                return@withContext null
+            }
         }
 
         // 3. Fetch concurrently over dedicated HTTP/2 ttsClient (6.5s read timeout + 1 automatic fast retry)

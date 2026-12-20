@@ -1948,6 +1948,9 @@ private fun JarvisSettingsDialog(
     val coroutineScope = rememberCoroutineScope()
     var isTestingConnection by remember { mutableStateOf(false) }
     var testConnectionResult by remember { mutableStateOf<String?>(null) }
+    var directEdgeTtsEnabled by remember {
+        mutableStateOf(ServerConfig.isDirectEdgeTtsEnabled(context))
+    }
     var testDialogTitle by remember { mutableStateOf<String?>(null) }
     var testDialogMessage by remember { mutableStateOf<String?>(null) }
     var testDialogIsError by remember { mutableStateOf(false) }
@@ -2173,6 +2176,23 @@ private fun JarvisSettingsDialog(
                                 onCheckedChange = {
                                     sttOffline = it
                                     prefs.edit().putBoolean(ServerConfig.PREF_STT_PREFER_OFFLINE, it).apply()
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("British Male Edge-TTS (Direct)", color = TextSecondary, fontSize = 11.sp)
+                                Text("en-GB-RyanNeural • no VPS", color = TextSecondary.copy(alpha = 0.65f), fontSize = 10.sp)
+                            }
+                            Switch(
+                                checked = directEdgeTtsEnabled,
+                                onCheckedChange = {
+                                    directEdgeTtsEnabled = it
+                                    ServerConfig.setDirectEdgeTtsEnabled(context, it)
                                 }
                             )
                         }
