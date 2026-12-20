@@ -22,6 +22,14 @@ object ServerConfig {
     const val PREF_CUSTOM_EDGE_TTS_VPS_ENABLED = "custom_edge_tts_vps_enabled"
     const val PREF_BYOK_PROVIDER = "byok_llm_provider"
     const val PREF_BYOK_API_KEY = "byok_llm_api_key"
+    // v3.0.4: Independent per-provider key & model slots
+    const val PREF_KEY_GOOGLE_AI = "api_key_google_ai"
+    const val PREF_MODEL_GOOGLE_AI = "model_google_ai"
+    const val PREF_KEY_OPENROUTER = "api_key_openrouter"
+    const val PREF_MODEL_OPENROUTER = "model_openrouter"
+    const val PREF_KEY_CUSTOM = "api_key_custom"
+    const val PREF_MODEL_CUSTOM = "model_custom"
+    const val PREF_BASE_URL_CUSTOM = "base_url_custom"
     const val PREF_BYOK_MODEL = "byok_llm_model"
     const val PREF_BYOK_CUSTOM_BASE_URL = "byok_custom_base_url"
     const val PREF_TIMEZONE_ID = "standalone_timezone_id"
@@ -145,41 +153,173 @@ object ServerConfig {
             .edit().putBoolean(PREF_STANDALONE_MODE, enabled).apply()
     }
 
-    fun isLegacyVpsEnabled(context: Context): Boolean =
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .getBoolean(PREF_LEGACY_VPS_ENABLED, false)
+    /**
+     * Pure-JVM API key sanitizer: strips BOM, leading/trailing spaces, tabs, and newlines.
+     */
+    fun sanitizeApiKey(raw: String?): String =
+        raw.orEmpty().replace("\uFEFF", "").replace("\r", "").replace("\n", "").trim()
 
-    fun setLegacyVpsEnabled(context: Context, enabled: Boolean) {
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .edit().putBoolean(PREF_LEGACY_VPS_ENABLED, enabled).apply()
+    /**
+     * Pure-JVM unified API key resolver checking primary BYOK key first, then legacy pref keys.
+     */
+    fun resolveUnifiedApiKey(
+        byokKey: String?,
+        legacyApiKey: String?,
+        openRouterKey: String? = null
+    ): String {
+        val k1 = sanitizeApiKey(byokKey)
+        if (k1.isNotBlank()) return k1
+        val k2 = sanitizeApiKey(legacyApiKey)
+        if (k2.isNotBlank()) return k2
+        return sanitizeApiKey(openRouterKey)
     }
 
-    fun isCustomEdgeTtsVpsEnabled(context: Context): Boolean =
+    fun apiKeyPrefForProvider(provider: String): String = when (provider.trim().lowercase()) {
+        DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> PREF_KEY_GOOGLE_AI
+        DirectLlmClient.PROVIDER_OPENROUTER, "openrouter" -> PREF_KEY_OPENROUTER
+        else -> PREF_KEY_CUSTOM
+    }
+
+    fun modelPrefForProvider(provider: String): String = when (provider.trim().lowercase()) {
+        DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> PREF_MODEL_GOOGLE_AI
+        DirectLlmClient.PROVIDER_OPENROUTER, "openrouter" -> PREF_MODEL_OPENROUTER
+        else -> PREF_MODEL_CUSTOM
+    }
+
+    fun defaultModelForProvider(provider: String): String = when (provider.trim().lowercase()) {
+        DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> DirectLlmClient.DEFAULT_GEMINI_MODEL
+        DirectLlmClient.PROVIDER_OPENROUTER, "openrouter" -> DirectLlmClient.DEFAULT_OPENROUTER_MODEL
+        else -> DirectLlmClient.DEFAULT_OPENROUTER_MODEL
+    }
+
+    fun inferProviderFromKeyPrefix(rawKey: String?): String {
+        val clean = sanitizeApiKey(rawKey)
+        return when {
+            clean.startsWith("AIza") -> DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO
+            clean.startsWith("sk-or-") -> DirectLlmClient.PROVIDER_OPENROUTER
+            else -> DirectLlmClient.PROVIDER_CUSTOM_OPENAI
+        }
+    }
+
+    /**
+     * Pure-JVM per-provider key resolver with smooth prefix-based migration from legacy unified slots.
+     */
+    fun resolveProviderApiKey(
+        provider: String,
+        perProviderKey: String?,
+        legacyByokKey: String?,
+        legacyApiKey: String?
+    ): String {
+        val direct = sanitizeApiKey(perProviderKey)
+        if (direct.isNotBlank()) return direct
+        val targetSlot = apiKeyPrefForProvider(provider)
+        for (candidateRaw in listOf(legacyByokKey, legacyApiKey)) {
+            val cand = sanitizeApiKey(candidateRaw)
+            if (cand.isNotBlank() && apiKeyPrefForProvider(inferProviderFromKeyPrefix(cand)) == targetSlot) {
+                return cand
+            }
+        }
+        return ""
+    }
+
+    fun getApiKeyForProvider(context: Context, provider: String): String {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val slot = apiKeyPrefForProvider(provider)
+        val resolved = resolveProviderApiKey(
+            provider = provider,
+            perProviderKey = prefs.getString(slot, ""),
+            legacyByokKey = prefs.getString(PREF_BYOK_API_KEY, ""),
+            legacyApiKey = prefs.getString("api_key", "")
+        )
+        if (resolved.isNotBlank() && prefs.getString(slot, "") != resolved) {
+            prefs.edit().putString(slot, resolved).apply()
+        }
+        return resolved
+    }
+
+    fun saveApiKeyForProvider(context: Context, provider: String, rawKey: String): String {
+        val clean = sanitizeApiKey(rawKey)
+        val slot = apiKeyPrefForProvider(provider)
+        val editor = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE).edit()
+            .putString(slot, clean)
+        // Mirror active provider's key to legacy slots so every reader stays in sync.
+        if (apiKeyPrefForProvider(getLlmProvider(context)) == slot) {
+            editor.putString(PREF_BYOK_API_KEY, clean).putString("api_key", clean)
+        }
+        editor.commit()
+        return clean
+    }
+
+    fun getModelForProvider(context: Context, provider: String): String {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val slot = modelPrefForProvider(provider)
+        val perProv = prefs.getString(slot, "")?.trim().orEmpty()
+        if (perProv.isNotBlank()) return perProv
+        if (apiKeyPrefForProvider(getLlmProvider(context)) == apiKeyPrefForProvider(provider)) {
+            val legacy = prefs.getString(PREF_BYOK_MODEL, "")?.trim().orEmpty()
+            if (legacy.isNotBlank()) return legacy
+        }
+        return defaultModelForProvider(provider)
+    }
+
+    fun saveModelForProvider(context: Context, provider: String, rawModel: String): String {
+        val clean = rawModel.trim()
+        val slot = modelPrefForProvider(provider)
+        val editor = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE).edit()
+            .putString(slot, clean)
+        if (apiKeyPrefForProvider(getLlmProvider(context)) == apiKeyPrefForProvider(provider)) {
+            editor.putString(PREF_BYOK_MODEL, clean)
+        }
+        editor.commit()
+        return clean
+    }
+
+    fun getApiKey(context: Context): String = getApiKeyForProvider(context, getLlmProvider(context))
+
+    fun saveUnifiedApiKey(context: Context, rawKey: String): String =
+        saveApiKeyForProvider(context, getLlmProvider(context), rawKey)
+
+    fun isLegacyVpsEnabled(context: Context): Boolean {
+        if (isStandaloneMode(context)) return false
+        return context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .getBoolean(PREF_LEGACY_VPS_ENABLED, false)
+    }
+
+    fun setLegacyVpsEnabled(context: Context, enabled: Boolean) {
+        val locked = if (isStandaloneMode(context)) false else enabled
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+            .edit().putBoolean(PREF_LEGACY_VPS_ENABLED, locked).apply()
+    }
+
+    fun isCustomEdgeTtsVpsEnabled(context: Context): Boolean {
+        if (isStandaloneMode(context)) return false
+        return context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
             .getBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, false)
+    }
 
     fun setCustomEdgeTtsVpsEnabled(context: Context, enabled: Boolean) {
+        val locked = if (isStandaloneMode(context)) false else enabled
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .edit().putBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, enabled).apply()
+            .edit().putBoolean(PREF_CUSTOM_EDGE_TTS_VPS_ENABLED, locked).apply()
     }
 
     fun getLlmProvider(context: Context): String =
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
             .getString(PREF_BYOK_PROVIDER, DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO)
+            ?.trim()
+            ?.ifBlank { DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO }
             ?: DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO
 
-    fun getLlmApiKey(context: Context): String =
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .getString(PREF_BYOK_API_KEY, "") ?: ""
+    fun getLlmApiKey(context: Context): String = getApiKey(context)
 
-    fun getLlmModel(context: Context): String =
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .getString(PREF_BYOK_MODEL, DirectLlmClient.DEFAULT_GEMINI_MODEL)
-            ?: DirectLlmClient.DEFAULT_GEMINI_MODEL
+    fun getLlmModel(context: Context): String = getModelForProvider(context, getLlmProvider(context))
 
-    fun getCustomBaseUrl(context: Context): String =
-        context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            .getString(PREF_BYOK_CUSTOM_BASE_URL, "") ?: ""
+    fun getCustomBaseUrl(context: Context): String {
+        val prefs = context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
+        val custom = prefs.getString(PREF_BASE_URL_CUSTOM, "")?.trim().orEmpty()
+        if (custom.isNotBlank()) return custom
+        return prefs.getString(PREF_BYOK_CUSTOM_BASE_URL, "")?.trim().orEmpty()
+    }
 
     fun getTimezoneId(context: Context): String =
         context.getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)

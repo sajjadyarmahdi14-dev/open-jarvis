@@ -420,7 +420,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         val rawModel = prefs.getString("active_model", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free") ?: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
         activeModelState.value = if (rawModel == "openrouter/free" || rawModel.isBlank()) "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" else rawModel
 
-        val rawApiKey = prefs.getString("api_key", "")?.trim() ?: ""
+        val rawApiKey = ServerConfig.getApiKey(applicationContext)
         apiKeyState.value = rawApiKey
 
         isTtsMutedState.value = prefs.getBoolean("is_tts_muted", false)
@@ -443,6 +443,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         prefs.edit()
             .putString("active_model", cleanModel)
             .putString("api_key", cleanApiKey)
+            .putString(ServerConfig.PREF_BYOK_API_KEY, cleanApiKey)
             .commit()
         serverUrlState.value = cleanUrl
         activeModelState.value = cleanModel
@@ -868,7 +869,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                     prefs.getString("active_model", "")?.trim() ?: ""
                 }
                 val currentKey = apiKeyState.value.trim().ifBlank {
-                    prefs.getString("api_key", "")?.trim() ?: ""
+                    ServerConfig.getApiKey(applicationContext)
                 }
                 val (batteryPct, isCharging) = getBatteryTelemetry()
                 val body = JSONObject().apply {
@@ -2052,7 +2053,7 @@ private fun JarvisSettingsDialog(
                 var legacyVpsEnabled by remember { mutableStateOf(ServerConfig.isLegacyVpsEnabled(context)) }
                 var customEdgeTtsEnabled by remember { mutableStateOf(ServerConfig.isCustomEdgeTtsVpsEnabled(context)) }
                 var byokProvider by remember { mutableStateOf(ServerConfig.getLlmProvider(context)) }
-                var byokApiKey by remember { mutableStateOf(ServerConfig.getLlmApiKey(context)) }
+                var byokApiKey by remember { mutableStateOf(ServerConfig.getApiKey(context)) }
                 var byokModel by remember { mutableStateOf(ServerConfig.getLlmModel(context)) }
                 var byokBaseUrl by remember { mutableStateOf(ServerConfig.getCustomBaseUrl(context)) }
                 var byokTz by remember { mutableStateOf(ServerConfig.getTimezoneId(context)) }
@@ -2082,8 +2083,11 @@ private fun JarvisSettingsDialog(
 
                 if (standaloneEnabled) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(text = "BYOK Provider (Direct — No VPS)", color = TextSecondary, fontSize = 12.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(text = "BYOK Provider", color = TextSecondary, fontSize = 12.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             listOf(
                                 DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO to "Google AI",
                                 DirectLlmClient.PROVIDER_OPENROUTER to "OpenRouter",
@@ -2094,12 +2098,28 @@ private fun JarvisSettingsDialog(
                                     onClick = {
                                         byokProvider = id
                                         prefs.edit().putString(ServerConfig.PREF_BYOK_PROVIDER, id).apply()
-                                    }
+                                        val nextKey = ServerConfig.getApiKeyForProvider(context, id)
+                                        val nextModel = ServerConfig.getModelForProvider(context, id)
+                                        apiKeyText = nextKey
+                                        byokApiKey = nextKey
+                                        modelText = nextModel
+                                        byokModel = nextModel
+                                        availableModels = emptyList()
+                                        modelSearchError = null
+                                        discoveredProviderLabel = ""
+                                        discoveredVerified = false
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(40.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                                 ) {
                                     Text(
                                         text = if (selected) "✓ $label" else label,
                                         color = if (selected) CyanNeon else TextSecondary,
-                                        fontSize = 11.sp
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -2110,9 +2130,10 @@ private fun JarvisSettingsDialog(
                                 value = byokBaseUrl,
                                 onValueChange = {
                                     byokBaseUrl = it
-                                    prefs.edit().putString(ServerConfig.PREF_BYOK_CUSTOM_BASE_URL, it.trim()).apply()
+                                    prefs.edit().putString(ServerConfig.PREF_BASE_URL_CUSTOM, it.trim()).putString(ServerConfig.PREF_BYOK_CUSTOM_BASE_URL, it.trim()).apply()
                                 },
-                                label = { Text("Custom OpenAI Base URL") },
+                                label = { Text("Custom Base URL") },
+                                placeholder = { Text("https://api.openai.com/v1", color = TextSecondary.copy(alpha = 0.4f), fontSize = 12.sp) },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true
                             )
@@ -2154,53 +2175,7 @@ private fun JarvisSettingsDialog(
                                 }
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Use Custom Edge-TTS VPS (Optional)", color = TextSecondary, fontSize = 11.sp)
-                            Switch(
-                                checked = customEdgeTtsEnabled,
-                                onCheckedChange = {
-                                    customEdgeTtsEnabled = it
-                                    ServerConfig.setCustomEdgeTtsVpsEnabled(context, it)
-                                }
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Use Legacy VPS Server (Optional)", color = TextSecondary, fontSize = 11.sp)
-                            Switch(
-                                checked = legacyVpsEnabled,
-                                onCheckedChange = {
-                                    legacyVpsEnabled = it
-                                    ServerConfig.setLegacyVpsEnabled(context, it)
-                                }
-                            )
-                        }
                     }
-                }
-
-                // Server URL Field (visible when Legacy VPS or Custom Edge-TTS VPS is enabled)
-                if (!standaloneEnabled || legacyVpsEnabled || customEdgeTtsEnabled) Column {
-                    Text(text = "Server URL (Remote VPS / Local)", color = TextSecondary, fontSize = 12.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    OutlinedTextField(
-                        value = urlText,
-                        onValueChange = { urlText = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = CyanNeon,
-                            unfocusedBorderColor = CyanDim.copy(alpha = 0.4f),
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
-                        )
-                    )
                 }
 
                 // AI Model Field
@@ -2209,7 +2184,10 @@ private fun JarvisSettingsDialog(
                     Spacer(modifier = Modifier.height(4.dp))
                     OutlinedTextField(
                         value = modelText,
-                        onValueChange = { modelText = it },
+                        onValueChange = {
+                            modelText = it
+                            byokModel = ServerConfig.saveModelForProvider(context, byokProvider, it)
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -2227,21 +2205,29 @@ private fun JarvisSettingsDialog(
                                 val server = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
                                 val typedKey = apiKeyText.trim()
                                 val activeKey = if (typedKey.isNotBlank()) {
-                                    typedKey
+                                    ServerConfig.sanitizeApiKey(typedKey)
                                 } else {
-                                    prefs.getString("api_key", "")?.trim() ?: ""
+                                    ServerConfig.getApiKeyForProvider(context, byokProvider)
                                 }
                                 if (activeKey.isNotBlank()) {
                                     if (typedKey.isBlank()) apiKeyText = activeKey
-                                    prefs.edit().putString("api_key", activeKey).commit()
+                                    ServerConfig.saveApiKeyForProvider(context, byokProvider, activeKey)
                                     onCredentialsVerified(server, modelText.trim(), activeKey)
                                 }
-                                val (_, initialProvLabel) = ModelDiscoveryHelper.detectLocalProviderLabel(activeKey)
-                                discoveredProviderLabel = initialProvLabel
+                                availableModels = emptyList()
+                                discoveredProviderLabel = when (byokProvider) {
+                                    DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO -> "Google AI Studio"
+                                    DirectLlmClient.PROVIDER_OPENROUTER -> "OpenRouter"
+                                    else -> "Custom OpenAI"
+                                }
                                 modelSearchError = null
 
                                 coroutineScope.launch(Dispatchers.IO) {
-                                    val outcome = ModelDiscoveryHelper.discoverModels(server, activeKey)
+                                    val outcome = DirectLlmClient.discoverFreeModels(
+                                        provider = byokProvider,
+                                        apiKey = activeKey,
+                                        customBaseUrl = byokBaseUrl.trim()
+                                    )
 
                                     withContext(Dispatchers.Main) {
                                         isFetchingModels = false
@@ -2297,7 +2283,13 @@ private fun JarvisSettingsDialog(
                     Spacer(modifier = Modifier.height(4.dp))
                     OutlinedTextField(
                         value = apiKeyText,
-                        onValueChange = { apiKeyText = it },
+                        onValueChange = {
+                            apiKeyText = it
+                            byokApiKey = ServerConfig.saveApiKeyForProvider(context, byokProvider, it)
+                            availableModels = emptyList()
+                            modelSearchError = null
+                            discoveredVerified = false
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
@@ -2332,13 +2324,68 @@ private fun JarvisSettingsDialog(
                     onClick = {
                         if (!isTestingConnection) {
                             isTestingConnection = true
-                            val typedKey = apiKeyText.trim()
-                            val activeKeyNow = if (typedKey.isNotBlank()) typedKey else (prefs.getString("api_key", "")?.trim() ?: "")
+                            val typedKey = ServerConfig.sanitizeApiKey(apiKeyText)
+                            val activeKeyNow = if (typedKey.isNotBlank()) typedKey else ServerConfig.getApiKeyForProvider(context, byokProvider)
                             if (activeKeyNow.isNotBlank()) {
-                                prefs.edit().putString("api_key", activeKeyNow).commit()
+                                ServerConfig.saveApiKeyForProvider(context, byokProvider, activeKeyNow)
+                                ServerConfig.saveModelForProvider(context, byokProvider, modelText)
                                 onCredentialsVerified(urlText.trim().removeSuffix("/"), modelText.trim(), activeKeyNow)
                             }
                             coroutineScope.launch(Dispatchers.IO) {
+                                if (ServerConfig.isStandaloneMode(context)) {
+                                    val providerLabel = when (byokProvider) {
+                                        DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO -> "Google AI"
+                                        DirectLlmClient.PROVIDER_OPENROUTER -> "OpenRouter"
+                                        else -> "Custom"
+                                    }
+                                    val cleanBaseUrl = byokBaseUrl.trim()
+                                    if (byokProvider == DirectLlmClient.PROVIDER_CUSTOM_OPENAI &&
+                                        (!cleanBaseUrl.startsWith("http://") && !cleanBaseUrl.startsWith("https://"))
+                                    ) {
+                                        withContext(Dispatchers.Main) {
+                                            isTestingConnection = false
+                                            testConnectionResult = "Invalid Base URL (expected https://...)"
+                                        }
+                                        return@launch
+                                    }
+                                    if (activeKeyNow.isBlank() && byokProvider != DirectLlmClient.PROVIDER_CUSTOM_OPENAI) {
+                                        withContext(Dispatchers.Main) {
+                                            isTestingConnection = false
+                                            testConnectionResult = "Enter an API key for $providerLabel first"
+                                        }
+                                        return@launch
+                                    }
+                                    val cfg = ServerConfig.loadDirectLlmConfig(context).copy(
+                                        provider = byokProvider,
+                                        apiKey = activeKeyNow,
+                                        model = modelText.trim().ifBlank { ServerConfig.getModelForProvider(context, byokProvider) },
+                                        customBaseUrl = cleanBaseUrl,
+                                        maxTokens = 8,
+                                        temperature = 0.0
+                                    )
+                                    val t0 = android.os.SystemClock.elapsedRealtime()
+                                    val res = DirectLlmClient.sendChat("Reply with OK", cfg)
+                                    val elapsedMs = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                                    withContext(Dispatchers.Main) {
+                                        isTestingConnection = false
+                                        testConnectionResult = if (res.ok) {
+                                            "✅ Connected ($providerLabel • ${res.model} • ${elapsedMs}ms)"
+                                        } else {
+                                            when (res.httpCode) {
+                                                401, 403 -> "HTTP ${res.httpCode} Invalid API key"
+                                                404 -> "HTTP 404 Model not found"
+                                                429 -> "HTTP 429 Rate limit"
+                                                else -> {
+                                                    val msg = res.errorMessage ?: "Connection failed"
+                                                    if (msg.contains("timeout", ignoreCase = true)) "Timeout"
+                                                    else if (res.httpCode > 0) "HTTP ${res.httpCode} $msg"
+                                                    else msg
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return@launch
+                                }
                                 try {
                                     val server = urlText.trim().removeSuffix("/")
                                     val u = URL("$server/api/test-connection")
@@ -3613,7 +3660,7 @@ private fun JarvisSettingsDialog(
                                 showModelSelectionDialog = false
                                 val srv = urlText.trim().removeSuffix("/").ifBlank { ServerConfig.DEFAULT_SERVER_URL }
                                 val typedK = apiKeyText.trim()
-                                val keyToSave = if (typedK.isNotBlank()) typedK else (prefs.getString("api_key", "")?.trim() ?: "")
+                                val keyToSave = if (typedK.isNotBlank()) typedK else (ServerConfig.getApiKey(context))
                                 prefs.edit().apply {
                                     putString("active_model", chosenModel)
                                     if (keyToSave.isNotBlank()) putString("api_key", keyToSave)

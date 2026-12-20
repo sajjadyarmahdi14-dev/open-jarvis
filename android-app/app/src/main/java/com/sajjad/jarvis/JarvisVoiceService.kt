@@ -876,7 +876,7 @@ class JarvisVoiceService : Service() {
 
     private fun applyChatCredentials(bodyJson: JSONObject, reqBuilder: Request.Builder) {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
+        val apiKey = ServerConfig.getApiKey(applicationContext)
         val activeModel = getActiveModel()
         val (clientTimeStr, clientTimezoneId) = com.sajjad.jarvis.router.domains.UtilityDomain.formatClientClockHeaders(applicationContext)
         reqBuilder.addHeader("X-Client-Time", clientTimeStr)
@@ -896,7 +896,7 @@ class JarvisVoiceService : Service() {
 
     private fun applyChatCredentials(bodyJson: JSONObject, conn: HttpURLConnection) {
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "")?.trim() ?: ""
+        val apiKey = ServerConfig.getApiKey(applicationContext)
         val activeModel = getActiveModel()
         val (clientTimeStr, clientTimezoneId) = com.sajjad.jarvis.router.domains.UtilityDomain.formatClientClockHeaders(applicationContext)
         conn.setRequestProperty("X-Client-Time", clientTimeStr)
@@ -2164,7 +2164,7 @@ class JarvisVoiceService : Service() {
             conn.setRequestProperty("X-Device-Battery", batteryPct.toString())
             conn.setRequestProperty("X-Device-Charging", isCharging.toString())
             val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-            val apiKey = prefs.getString("api_key", "") ?: ""
+            val apiKey = ServerConfig.getApiKey(applicationContext)
             if (apiKey.isNotBlank()) {
                 conn.setRequestProperty("Authorization", "Bearer $apiKey")
             }
@@ -2993,7 +2993,7 @@ class JarvisVoiceService : Service() {
         val pitch = "-2Hz"
         val server = getServerUrl().removeSuffix("/")
         val prefs = getSharedPreferences("jarvis_settings", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "") ?: ""
+        val apiKey = ServerConfig.getApiKey(applicationContext)
 
         val fetchedBytes = TtsRetryHelper.fetchWithRetry(
             maxAttempts = 2,

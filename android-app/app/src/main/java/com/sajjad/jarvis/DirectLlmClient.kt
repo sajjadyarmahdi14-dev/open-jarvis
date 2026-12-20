@@ -267,7 +267,7 @@ object DirectLlmClient {
         conversationHistory: List<Pair<String, String>> = emptyList()
     ): LlmResult {
         val provider = resolveProvider(config.provider, config.apiKey)
-        val cleanKey = config.apiKey.trim()
+        val cleanKey = ServerConfig.sanitizeApiKey(config.apiKey)
         if (cleanKey.isBlank() && provider != PROVIDER_CUSTOM_OPENAI) {
             return LlmResult(
                 ok = false,
@@ -372,43 +372,86 @@ object DirectLlmClient {
         }
     }
 
+    data class ModelsRequestSpec(
+        val ok: Boolean,
+        val provider: String,
+        val providerLabel: String,
+        val url: String = "",
+        val authHeader: String? = null,
+        val errorMessage: String? = null
+    )
+
     /**
-     * Searches live free models directly from Google AI Studio or OpenRouter without any VPS.
+     * Pure-JVM helper resolving the live models discovery endpoint & auth header for the
+     * explicitly selected provider using that provider's own trimmed API key.
      */
-    fun discoverFreeModels(provider: String, apiKey: String, customBaseUrl: String = ""): ModelDiscoveryOutcome {
-        val resolved = resolveProvider(provider, apiKey)
-        val cleanKey = apiKey.trim()
+    fun buildModelsDiscoveryRequestSpec(
+        provider: String,
+        apiKey: String,
+        customBaseUrl: String = ""
+    ): ModelsRequestSpec {
+        val resolved = when (provider.trim().lowercase(Locale.ROOT)) {
+            PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> PROVIDER_GOOGLE_AI_STUDIO
+            PROVIDER_OPENROUTER, "openrouter" -> PROVIDER_OPENROUTER
+            PROVIDER_CUSTOM_OPENAI, "custom" -> PROVIDER_CUSTOM_OPENAI
+            else -> resolveProvider(provider, apiKey)
+        }
+        val cleanKey = ServerConfig.sanitizeApiKey(apiKey)
         val label = when (resolved) {
             PROVIDER_GOOGLE_AI_STUDIO -> "Google AI Studio"
             PROVIDER_OPENROUTER -> "OpenRouter"
             else -> "Custom OpenAI"
         }
-
-        val req = when (resolved) {
+        return when (resolved) {
             PROVIDER_GOOGLE_AI_STUDIO -> {
                 if (cleanKey.isBlank()) {
-                    return ModelDiscoveryOutcome(false, resolved, label, false, 0, emptyList(), "Enter a Google AI Studio API key (AIza...) first.")
+                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Google AI Studio API key (AIza...) first.")
+                } else {
+                    ModelsRequestSpec(true, resolved, label, url = "$GOOGLE_BASE_URL/models?key=$cleanKey")
                 }
-                Request.Builder()
-                    .url("$GOOGLE_BASE_URL/models?key=$cleanKey")
-                    .get()
-                    .build()
             }
             PROVIDER_OPENROUTER -> {
-                val b = Request.Builder().url("$OPENROUTER_BASE_URL/models").get()
-                if (cleanKey.isNotBlank()) b.header("Authorization", "Bearer $cleanKey")
-                b.build()
+                ModelsRequestSpec(
+                    ok = true,
+                    provider = resolved,
+                    providerLabel = label,
+                    url = "$OPENROUTER_BASE_URL/models",
+                    authHeader = if (cleanKey.isNotBlank()) "Bearer $cleanKey" else null
+                )
             }
             else -> {
                 val base = customBaseUrl.trim().removeSuffix("/")
                 if (base.isBlank()) {
-                    return ModelDiscoveryOutcome(false, resolved, label, false, 0, emptyList(), "Enter a Custom OpenAI Base URL first.")
+                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Custom OpenAI Base URL first.")
+                } else {
+                    val modelsUrl = if (base.endsWith("/models")) base else "$base/models"
+                    ModelsRequestSpec(
+                        ok = true,
+                        provider = resolved,
+                        providerLabel = label,
+                        url = modelsUrl,
+                        authHeader = if (cleanKey.isNotBlank()) "Bearer $cleanKey" else null
+                    )
                 }
-                val b = Request.Builder().url("$base/models").get()
-                if (cleanKey.isNotBlank()) b.header("Authorization", "Bearer $cleanKey")
-                b.build()
             }
         }
+    }
+
+    /**
+     * Searches live free models directly from the selected provider using its own API key.
+     */
+    fun discoverFreeModels(provider: String, apiKey: String, customBaseUrl: String = ""): ModelDiscoveryOutcome {
+        val spec = buildModelsDiscoveryRequestSpec(provider, apiKey, customBaseUrl)
+        val resolved = spec.provider
+        val label = spec.providerLabel
+        if (!spec.ok) {
+            return ModelDiscoveryOutcome(false, resolved, label, false, 0, emptyList(), spec.errorMessage)
+        }
+        val reqBuilder = Request.Builder().url(spec.url).get()
+        if (!spec.authHeader.isNullOrBlank()) {
+            reqBuilder.header("Authorization", spec.authHeader)
+        }
+        val req = reqBuilder.build()
 
         return try {
             httpClient.newCall(req).execute().use { resp ->
@@ -552,7 +595,7 @@ object DirectLlmClient {
         allowTextOnlyFallback: Boolean = true
     ): LlmResult {
         val provider = resolveProvider(config.provider, config.apiKey)
-        val cleanKey = config.apiKey.trim()
+        val cleanKey = ServerConfig.sanitizeApiKey(config.apiKey)
         if (cleanKey.isBlank() && provider != PROVIDER_CUSTOM_OPENAI) {
             return LlmResult(
                 ok = false,

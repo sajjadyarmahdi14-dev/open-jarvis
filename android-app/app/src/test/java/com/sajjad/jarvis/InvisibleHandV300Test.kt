@@ -263,4 +263,60 @@ class InvisibleHandV300Test {
             )
         )
     }
+
+    @Test
+    fun testUnifiedApiKeySanitizationAndHttpErrorDetails() {
+        assertEquals("sk-or-v1-abc123", ServerConfig.sanitizeApiKey("\uFEFF  sk-or-v1-abc123\r\n "))
+        assertEquals("sk-or-v1-legacy", ServerConfig.resolveUnifiedApiKey("", "  sk-or-v1-legacy\n"))
+        assertEquals("sk-or-v1-primary", ServerConfig.resolveUnifiedApiKey("sk-or-v1-primary", "sk-or-v1-legacy"))
+        assertEquals("sk-or-v1-fallback", ServerConfig.resolveUnifiedApiKey("  ", "", "sk-or-v1-fallback"))
+
+        val err401 = DirectLlmClient.formatHttpError(401, "Unauthorized", DirectLlmClient.PROVIDER_OPENROUTER)
+        assertTrue(err401.contains("401"))
+        assertFalse(err401.contains("API key missing"))
+        val err429 = DirectLlmClient.formatHttpError(429, "Rate limit", DirectLlmClient.PROVIDER_OPENROUTER)
+        assertTrue(err429.contains("429"))
+        assertFalse(err429.contains("API key missing"))
+    }
+
+    @Test
+    fun testPerProviderApiKeyIsolationAndPrefixMigration() {
+        assertEquals("api_key_google_ai", ServerConfig.apiKeyPrefForProvider(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO))
+        assertEquals("api_key_openrouter", ServerConfig.apiKeyPrefForProvider(DirectLlmClient.PROVIDER_OPENROUTER))
+        assertEquals("api_key_custom", ServerConfig.apiKeyPrefForProvider(DirectLlmClient.PROVIDER_CUSTOM_OPENAI))
+        assertEquals("model_google_ai", ServerConfig.modelPrefForProvider(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO))
+        assertEquals("model_openrouter", ServerConfig.modelPrefForProvider(DirectLlmClient.PROVIDER_OPENROUTER))
+        assertEquals("model_custom", ServerConfig.modelPrefForProvider(DirectLlmClient.PROVIDER_CUSTOM_OPENAI))
+
+        // Prefix-based migration keeps Google AI and OpenRouter keys strictly isolated
+        assertEquals("AIzaSyGoogle123", ServerConfig.resolveProviderApiKey(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "", "AIzaSyGoogle123", ""))
+        assertEquals("", ServerConfig.resolveProviderApiKey(DirectLlmClient.PROVIDER_OPENROUTER, "", "AIzaSyGoogle123", ""))
+        assertEquals("sk-or-v1-router456", ServerConfig.resolveProviderApiKey(DirectLlmClient.PROVIDER_OPENROUTER, "", "", "  sk-or-v1-router456\n"))
+        assertEquals("", ServerConfig.resolveProviderApiKey(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "", "", "sk-or-v1-router456"))
+        assertEquals("my-custom-key", ServerConfig.resolveProviderApiKey(DirectLlmClient.PROVIDER_CUSTOM_OPENAI, "my-custom-key", "sk-or-v1-router456", "AIzaSyGoogle123"))
+    }
+
+    @Test
+    fun testPerProviderModelsDiscoveryEndpointAndAuthHeader() {
+        val gSpec = DirectLlmClient.buildModelsDiscoveryRequestSpec(
+            DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, "  AIzaSyTest123\n"
+        )
+        assertTrue(gSpec.ok)
+        assertEquals("https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyTest123", gSpec.url)
+        assertEquals(null, gSpec.authHeader)
+
+        val oSpec = DirectLlmClient.buildModelsDiscoveryRequestSpec(
+            DirectLlmClient.PROVIDER_OPENROUTER, "  sk-or-v1-xyz\r\n"
+        )
+        assertTrue(oSpec.ok)
+        assertEquals("https://openrouter.ai/api/v1/models", oSpec.url)
+        assertEquals("Bearer sk-or-v1-xyz", oSpec.authHeader)
+
+        val cSpec = DirectLlmClient.buildModelsDiscoveryRequestSpec(
+            DirectLlmClient.PROVIDER_CUSTOM_OPENAI, "custom-secret", "https://api.example.com/v1/"
+        )
+        assertTrue(cSpec.ok)
+        assertEquals("https://api.example.com/v1/models", cSpec.url)
+        assertEquals("Bearer custom-secret", cSpec.authHeader)
+    }
 }
