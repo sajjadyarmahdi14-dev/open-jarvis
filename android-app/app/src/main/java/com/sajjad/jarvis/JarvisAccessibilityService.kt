@@ -1704,9 +1704,78 @@ class JarvisAccessibilityService : AccessibilityService() {
                 false
             }
         }
-        if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        if (ok && submit) {
+            var submitted = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                submitted = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+            if (!submitted) {
+                submitted = tapVisibleSubmitButton()
+            }
         }
         return ok
+    }
+
+    /**
+     * Fallback submit helper: taps a visible Send / Search / Call / Go button if IME Enter fails.
+     */
+    private fun tapVisibleSubmitButton(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val keywords = listOf("send", "search", "call", "go", "submit", "ارسال", "جستجو", "تماس", "تایید")
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 120) {
+            val n = queue.removeFirst()
+            visited++
+            val label = buildString {
+                n.text?.let { append(it).append(' ') }
+                n.contentDescription?.let { append(it) }
+            }.trim().lowercase()
+            if (label.isNotEmpty() && keywords.any { kw -> label == kw || label.startsWith("$kw ") }) {
+                if (n.isClickable && n.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                val parent = n.parent
+                if (parent != null && parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+            for (i in 0 until n.childCount) {
+                n.getChild(i)?.let { queue.addLast(it) }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Hardened scroll helper (v3.0.1): tries ACTION_SCROLL_FORWARD / BACKWARD on a visible
+     * scrollable node first, then falls back to dispatchGesture swipe.
+     */
+    fun performScrollWithFallback(direction: String): Boolean {
+        val dir = direction.trim().lowercase()
+        val actionId = when (dir) {
+            "up", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            else -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        }
+        val root = rootInActiveWindow
+        if (root != null) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 100) {
+                val n = queue.removeFirst()
+                visited++
+                if (n.isScrollable && n.performAction(actionId)) return true
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { queue.addLast(it) }
+                }
+            }
+        }
+        val (sw, sh) = getScreenDimensions()
+        val cx = sw / 2f
+        val cy = sh / 2f
+        return when (dir) {
+            "up" -> performHumanSwipe(cx, sh * 0.30f, cx, sh * 0.78f, 320L)
+            "left" -> performHumanSwipe(sw * 0.22f, cy, sw * 0.80f, cy, 320L)
+            "right" -> performHumanSwipe(sw * 0.80f, cy, sw * 0.22f, cy, 320L)
+            else -> performHumanSwipe(cx, sh * 0.78f, cx, sh * 0.28f, 320L)
+        }
     }
 }

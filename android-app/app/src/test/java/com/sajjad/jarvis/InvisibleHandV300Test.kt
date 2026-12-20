@@ -65,6 +65,14 @@ class InvisibleHandV300Test {
         assertTrue(tapId is InvisibleHandAgent.PlannedAction.TapId)
         assertEquals(14, (tapId as InvisibleHandAgent.PlannedAction.TapId).id)
 
+        val tapAlias = InvisibleHandAgent.parsePlannedAction("""{"action":"tap","elementId":9}""")
+        assertTrue(tapAlias is InvisibleHandAgent.PlannedAction.TapId)
+        assertEquals(9, (tapAlias as InvisibleHandAgent.PlannedAction.TapId).id)
+
+        val tapText = InvisibleHandAgent.parsePlannedAction("""{"action":"tap","text":"Search"}""")
+        assertTrue(tapText is InvisibleHandAgent.PlannedAction.TapText)
+        assertEquals("Search", (tapText as InvisibleHandAgent.PlannedAction.TapText).text)
+
         val tapXy = InvisibleHandAgent.parsePlannedAction("""{"action":"tap_xy","x_norm":0.5,"y_norm":0.25}""")
         assertTrue(tapXy is InvisibleHandAgent.PlannedAction.TapXy)
         val (px, py) = InvisibleHandAgent.mapNormToPixels(0.5f, 0.25f, 1080, 2400)
@@ -80,12 +88,16 @@ class InvisibleHandV300Test {
         assertTrue(scrollAct is InvisibleHandAgent.PlannedAction.Scroll)
         assertEquals("down", (scrollAct as InvisibleHandAgent.PlannedAction.Scroll).direction)
 
+        val askAct = InvisibleHandAgent.parsePlannedAction("""{"action":"ask","question":"Which contact should I call?"}""")
+        assertTrue(askAct is InvisibleHandAgent.PlannedAction.Ask)
+        assertEquals("Which contact should I call?", (askAct as InvisibleHandAgent.PlannedAction.Ask).question)
+
         val confirmAct = InvisibleHandAgent.parsePlannedAction("""{"action":"confirm","message":"Confirm payment?"}""")
         assertTrue(confirmAct is InvisibleHandAgent.PlannedAction.Confirm)
 
-        val doneAct = InvisibleHandAgent.parsePlannedAction("""<think>all set</think>{"action":"done","reply":"Opened the photo."}""")
-        assertTrue(doneAct is InvisibleHandAgent.PlannedAction.Done)
-        assertEquals("Opened the photo.", (doneAct as InvisibleHandAgent.PlannedAction.Done).reply)
+        val doneSummary = InvisibleHandAgent.parsePlannedAction("""<think>all set</think>{"action":"done","summary":"Opened the photo."}""")
+        assertTrue(doneSummary is InvisibleHandAgent.PlannedAction.Done)
+        assertEquals("Opened the photo.", (doneSummary as InvisibleHandAgent.PlannedAction.Done).reply)
     }
 
     @Test
@@ -101,5 +113,92 @@ class InvisibleHandV300Test {
         assertTrue(InvisibleHandAgent.requiresSafetyConfirmation(InvisibleHandAgent.PlannedAction.TapId(10), "pay now"))
         assertTrue(InvisibleHandAgent.requiresSafetyConfirmation(InvisibleHandAgent.PlannedAction.Confirm("sure?")))
         assertFalse(InvisibleHandAgent.requiresSafetyConfirmation(InvisibleHandAgent.PlannedAction.Scroll("down")))
+    }
+
+    @Test
+    fun testUiTreeFallbackWhenVisionFailsOrScreenshotMissing() {
+        val calls = mutableListOf<String?>()
+        // 1. Vision API rejects image with HTTP 400 -> must silently retry in text-only UI-tree mode
+        val tapDecision = InvisibleHandAgent.planActionWithUiTreeFallback(
+            prompt = "Goal: tap Search",
+            screenshotBase64Jpeg = "FAKE_JPEG_BASE64"
+        ) { _, img ->
+            calls.add(img)
+            if (img != null) {
+                DirectLlmClient.LlmResult(
+                    ok = false,
+                    httpCode = 400,
+                    errorMessage = "Model does not support vision / image input"
+                )
+            } else {
+                DirectLlmClient.LlmResult(
+                    ok = true,
+                    text = """{"action":"tap","id":3}""",
+                    httpCode = 200
+                )
+            }
+        }
+        assertEquals(2, calls.size)
+        assertEquals("FAKE_JPEG_BASE64", calls[0])
+        assertEquals(null, calls[1])
+        assertTrue(tapDecision.result.ok)
+        assertTrue(tapDecision.usedTextOnlyFallback)
+        assertTrue(tapDecision.action is InvisibleHandAgent.PlannedAction.TapId)
+        assertEquals(3, (tapDecision.action as InvisibleHandAgent.PlannedAction.TapId).id)
+        assertFalse(tapDecision.result.errorMessage.orEmpty().contains("مدل‌های بینایی مقدور نبود"))
+
+        // 2. Screenshot capture returned null -> goes straight to text-only UI-tree mode and executes type
+        val typeDecision = InvisibleHandAgent.planActionWithUiTreeFallback(
+            prompt = "Goal: type hello",
+            screenshotBase64Jpeg = null
+        ) { _, img ->
+            assertEquals(null, img)
+            DirectLlmClient.LlmResult(
+                ok = true,
+                text = """{"action":"type","id":7,"text":"hello","submit":true}""",
+                httpCode = 200
+            )
+        }
+        assertTrue(typeDecision.result.ok)
+        assertTrue(typeDecision.usedTextOnlyFallback)
+        assertTrue(typeDecision.action is InvisibleHandAgent.PlannedAction.TypeText)
+        assertEquals("hello", (typeDecision.action as InvisibleHandAgent.PlannedAction.TypeText).text)
+    }
+
+    @Test
+    fun testMultimodalVisionPayloadBuildersAndErrorClassifier() {
+        val sampleB64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/"
+
+        // Google AI Studio: inline_data with mime_type=image/jpeg and raw base64 data
+        val gPayload = DirectLlmClient.buildGoogleVisionPayload("Describe UI", sampleB64)
+        val gParts = gPayload.getJSONArray("contents").getJSONObject(0).getJSONArray("parts")
+        assertEquals(2, gParts.length())
+        assertEquals("Describe UI", gParts.getJSONObject(0).getString("text"))
+        val inlineData = gParts.getJSONObject(1).getJSONObject("inline_data")
+        assertEquals("image/jpeg", inlineData.getString("mime_type"))
+        assertEquals(sampleB64, inlineData.getString("data"))
+
+        // Google AI Studio text-only fallback: no inline_data part
+        val gTextOnly = DirectLlmClient.buildGoogleVisionPayload("Describe UI", null)
+        assertEquals(1, gTextOnly.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").length())
+
+        // OpenRouter / OpenAI-compatible: image_url data URI inside content array
+        val oPayload = DirectLlmClient.buildOpenAiVisionPayload("google/gemini-2.0-flash-exp:free", "Describe UI", sampleB64)
+        assertEquals("google/gemini-2.0-flash-exp:free", oPayload.getString("model"))
+        val oContent = oPayload.getJSONArray("messages").getJSONObject(0).getJSONArray("content")
+        assertEquals(2, oContent.length())
+        assertEquals("text", oContent.getJSONObject(0).getString("type"))
+        assertEquals("image_url", oContent.getJSONObject(1).getString("type"))
+        assertEquals(
+            "data:image/jpeg;base64,$sampleB64",
+            oContent.getJSONObject(1).getJSONObject("image_url").getString("url")
+        )
+
+        // Vision rejection classifier
+        assertTrue(DirectLlmClient.isVisionRejectedError(400, "Bad request"))
+        assertTrue(DirectLlmClient.isVisionRejectedError(404, "Not found"))
+        assertTrue(DirectLlmClient.isVisionRejectedError(500, "Model does not support vision"))
+        assertTrue(DirectLlmClient.isVisionRejectedError(200, "Planner returned empty output."))
+        assertFalse(DirectLlmClient.isVisionRejectedError(200, null))
     }
 }

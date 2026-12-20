@@ -13,26 +13,40 @@ import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
- * Hybrid Vision Capture (v3.0.0 "Invisible Hand").
+ * Hybrid Vision Capture (v3.0.1 "Invisible Hand" Fix).
  *
  * Uses Android 11+ (API 30+) AccessibilityService.takeScreenshot(Display.DEFAULT_DISPLAY, ...)
- * with zero MediaProjection popup, downscales cleanly to max 720px long side, and JPEG-compresses
- * (~60% quality) to compact base64. Gracefully returns null on API < 30 or FLAG_SECURE screens.
+ * with zero MediaProjection popup, downscales cleanly to max 1024px wide, and JPEG-compresses
+ * (~70% quality) to compact base64. Gracefully returns null on API < 30 or FLAG_SECURE screens
+ * while logging the exact failure reason so the agent seamlessly falls back to UI-Tree mode.
  */
 object ScreenVisionCapture {
 
-    const val DEFAULT_MAX_DIMENSION = 720
-    const val DEFAULT_JPEG_QUALITY = 60
+    private const val TAG = "ScreenVisionCapture"
+    const val DEFAULT_MAX_DIMENSION = 1024
+    const val DEFAULT_JPEG_QUALITY = 70
+
+    private fun logWarn(message: String) {
+        try {
+            android.util.Log.w(TAG, message)
+        } catch (_: Throwable) {
+            // Safe no-op in pure JVM unit tests where android.util.Log is stubbed.
+        }
+    }
 
     /**
      * Captures a compact JPEG base64 screenshot if supported; returns null otherwise.
+     * Never throws — callers should fall back to Text-Only UI-Tree mode on null.
      */
     suspend fun captureBase64Jpeg(
         service: AccessibilityService,
         maxDimension: Int = DEFAULT_MAX_DIMENSION,
         jpegQuality: Int = DEFAULT_JPEG_QUALITY
     ): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            logWarn("takeScreenshot skipped: API ${Build.VERSION.SDK_INT} < 30 (using UI-tree mode)")
+            return null
+        }
 
         val rawBitmap = takeScreenshotBitmapApi30(service) ?: return null
         return withContext(Dispatchers.Default) {
@@ -42,7 +56,8 @@ object ScreenVisionCapture {
                 val out = ByteArrayOutputStream()
                 scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(30, 90), out)
                 Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logWarn("JPEG encoding failed: ${e.message ?: e.javaClass.simpleName}")
                 null
             } finally {
                 if (scaled != null && scaled !== rawBitmap) {
@@ -68,7 +83,8 @@ object ScreenVisionCapture {
                                 val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
                                 hw?.recycle()
                                 soft
-                            } catch (_: Exception) {
+                            } catch (e: Exception) {
+                                logWarn("HardwareBuffer copy failed: ${e.message ?: e.javaClass.simpleName}")
                                 null
                             } finally {
                                 runCatching { buffer.close() }
@@ -77,11 +93,13 @@ object ScreenVisionCapture {
                         }
 
                         override fun onFailure(errorCode: Int) {
+                            logWarn("AccessibilityService.takeScreenshot failed with errorCode=$errorCode (falling back to UI-tree)")
                             if (cont.isActive) cont.resume(null)
                         }
                     }
                 )
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                logWarn("takeScreenshot threw exception: ${e.message ?: e.javaClass.simpleName}")
                 if (cont.isActive) cont.resume(null)
             }
         }

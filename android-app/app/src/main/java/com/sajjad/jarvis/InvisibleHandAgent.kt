@@ -7,14 +7,23 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Autonomous "Invisible Hand" Screen Agent (v3.0.0-android).
+ * Autonomous "Invisible Hand" Screen Agent (v3.0.1-android).
  *
- * Observe -> Plan -> Act -> Verify loop (max 8 steps, instantly cancelable via Barge-In).
+ * Observe -> Decide -> Act -> Wait 500ms -> Observe loop (max 8 steps, cancelable via Barge-In).
  * Works 100% standalone using DirectLlmClient (zero VPS required).
+ *
+ * Critical v3.0.1 reliability guarantee:
+ * - Always captures the structured Accessibility UI snapshot first.
+ * - Screenshot vision capture is optional (1024px wide, JPEG 70%).
+ * - If screenshot capture returns null OR the LLM rejects image input (HTTP 400/404,
+ *   "does not support vision", timeout, or empty reply), silently retries in
+ *   Text-Only UI-Tree Mode instead of ever aborting with a vision-unavailable error.
  */
 object InvisibleHandAgent {
 
+    private const val TAG = "InvisibleHandAgent"
     const val DEFAULT_MAX_STEPS = 8
+    const val POST_ACTION_SETTLE_MS = 500L
 
     @Volatile private var cancelRequested = false
 
@@ -23,19 +32,36 @@ object InvisibleHandAgent {
         DirectLlmClient.cancelActiveCall()
     }
 
+    private fun logWarn(message: String) {
+        try {
+            android.util.Log.w(TAG, message)
+        } catch (_: Throwable) {
+            // Safe no-op in pure JVM unit tests where android.util.Log is stubbed.
+        }
+    }
+
     sealed class PlannedAction {
         data class OpenApp(val app: String) : PlannedAction()
         data class TapId(val id: Int) : PlannedAction()
+        data class TapText(val text: String) : PlannedAction()
         data class TapXy(val xNorm: Float, val yNorm: Float) : PlannedAction()
+        data class TapPx(val x: Float, val y: Float) : PlannedAction()
         data class LongPressId(val id: Int) : PlannedAction()
         data class LongPressXy(val xNorm: Float, val yNorm: Float) : PlannedAction()
-        data class TypeText(val id: Int?, val text: String, val submit: Boolean) : PlannedAction()
+        data class TypeText(
+            val id: Int?,
+            val text: String,
+            val submit: Boolean,
+            val xPx: Float? = null,
+            val yPx: Float? = null
+        ) : PlannedAction()
         data class Scroll(val direction: String) : PlannedAction()
         data class Swipe(val x1: Float, val y1: Float, val x2: Float, val y2: Float, val ms: Long) : PlannedAction()
         object Back : PlannedAction()
         object Home : PlannedAction()
         object Recents : PlannedAction()
         data class Wait(val ms: Long) : PlannedAction()
+        data class Ask(val question: String) : PlannedAction()
         data class Confirm(val message: String) : PlannedAction()
         data class Done(val reply: String) : PlannedAction()
         data class Invalid(val raw: String) : PlannedAction()
@@ -43,7 +69,9 @@ object InvisibleHandAgent {
         fun actionKey(): String = when (this) {
             is OpenApp -> "open_app:${app.lowercase(Locale.ROOT)}"
             is TapId -> "tap_id:$id"
+            is TapText -> "tap_text:${text.lowercase(Locale.ROOT).take(24)}"
             is TapXy -> "tap_xy:${(xNorm * 100).roundToInt()},${(yNorm * 100).roundToInt()}"
+            is TapPx -> "tap_px:${x.roundToInt()},${y.roundToInt()}"
             is LongPressId -> "long_press_id:$id"
             is LongPressXy -> "long_press_xy:${(xNorm * 100).roundToInt()},${(yNorm * 100).roundToInt()}"
             is TypeText -> "type:$id:${text.take(24)}:$submit"
@@ -53,6 +81,7 @@ object InvisibleHandAgent {
             Home -> "home"
             Recents -> "recents"
             is Wait -> "wait:$ms"
+            is Ask -> "ask"
             is Confirm -> "confirm"
             is Done -> "done"
             is Invalid -> "invalid"
@@ -65,7 +94,14 @@ object InvisibleHandAgent {
         val reply: String,
         val needsConfirmation: Boolean = false,
         val stoppedByLoopGuard: Boolean = false,
-        val cancelled: Boolean = false
+        val cancelled: Boolean = false,
+        val usedUiTreeFallback: Boolean = false
+    )
+
+    data class PlanDecision(
+        val result: DirectLlmClient.LlmResult,
+        val action: PlannedAction,
+        val usedTextOnlyFallback: Boolean
     )
 
     /**
@@ -101,6 +137,7 @@ object InvisibleHandAgent {
     /**
      * Pure-JVM strict single-action JSON parser.
      * Strips <thought>/<think> blocks and fenced ```json markdown before parsing.
+     * Supports id/elementId, pixel/normalized coordinates, text tap, ask, and done(summary|reply).
      */
     fun parsePlannedAction(rawModelOutput: String): PlannedAction {
         var cleaned = DirectLlmClient.stripThinkingTags(rawModelOutput).trim()
@@ -114,22 +151,46 @@ object InvisibleHandAgent {
 
         return try {
             val json = JSONObject(cleaned.substring(start, end + 1))
-            when (json.optString("action", "").trim().lowercase(Locale.ROOT)) {
+            val actionName = json.optString("action", "").trim().lowercase(Locale.ROOT)
+            val elementId = when {
+                json.has("id") && !json.isNull("id") -> json.optInt("id")
+                json.has("elementId") && !json.isNull("elementId") -> json.optInt("elementId")
+                json.has("element_id") && !json.isNull("element_id") -> json.optInt("element_id")
+                else -> null
+            }
+
+            when (actionName) {
                 "open_app" -> PlannedAction.OpenApp(json.optString("app", ""))
-                "tap_id" -> PlannedAction.TapId(json.optInt("id", -1))
+                "tap_id" -> PlannedAction.TapId(elementId ?: -1)
                 "tap_xy" -> PlannedAction.TapXy(
                     json.optDouble("x_norm", 0.5).toFloat(),
                     json.optDouble("y_norm", 0.5).toFloat()
                 )
-                "long_press_id" -> PlannedAction.LongPressId(json.optInt("id", -1))
+                "tap" -> when {
+                    elementId != null -> PlannedAction.TapId(elementId)
+                    json.has("x_norm") && json.has("y_norm") -> PlannedAction.TapXy(
+                        json.optDouble("x_norm", 0.5).toFloat(),
+                        json.optDouble("y_norm", 0.5).toFloat()
+                    )
+                    json.has("x") && json.has("y") -> {
+                        val x = json.optDouble("x", 0.0).toFloat()
+                        val y = json.optDouble("y", 0.0).toFloat()
+                        if (x in 0f..1f && y in 0f..1f) PlannedAction.TapXy(x, y) else PlannedAction.TapPx(x, y)
+                    }
+                    json.optString("text", "").isNotBlank() -> PlannedAction.TapText(json.optString("text", ""))
+                    else -> PlannedAction.Invalid(rawModelOutput)
+                }
+                "long_press_id" -> PlannedAction.LongPressId(elementId ?: -1)
                 "long_press_xy" -> PlannedAction.LongPressXy(
                     json.optDouble("x_norm", 0.5).toFloat(),
                     json.optDouble("y_norm", 0.5).toFloat()
                 )
                 "type" -> PlannedAction.TypeText(
-                    id = if (json.has("id") && !json.isNull("id")) json.optInt("id") else null,
+                    id = elementId,
                     text = json.optString("text", ""),
-                    submit = json.optBoolean("submit", false)
+                    submit = json.optBoolean("submit", false),
+                    xPx = if (json.has("x") && !json.isNull("x")) json.optDouble("x").toFloat() else null,
+                    yPx = if (json.has("y") && !json.isNull("y")) json.optDouble("y").toFloat() else null
                 )
                 "scroll" -> PlannedAction.Scroll(json.optString("direction", "down").lowercase(Locale.ROOT))
                 "swipe" -> PlannedAction.Swipe(
@@ -143,8 +204,13 @@ object InvisibleHandAgent {
                 "home" -> PlannedAction.Home
                 "recents" -> PlannedAction.Recents
                 "wait" -> PlannedAction.Wait(json.optLong("ms", 800L).coerceIn(100L, 3000L))
+                "ask" -> PlannedAction.Ask(
+                    json.optString("question", "").ifBlank { json.optString("message", "Could you clarify?") }
+                )
                 "confirm" -> PlannedAction.Confirm(json.optString("message", "Please confirm this sensitive action."))
-                "done" -> PlannedAction.Done(json.optString("reply", "Done, sir."))
+                "done" -> PlannedAction.Done(
+                    json.optString("summary", "").ifBlank { json.optString("reply", "Done, sir.") }
+                )
                 else -> PlannedAction.Invalid(rawModelOutput)
             }
         } catch (_: Exception) {
@@ -160,6 +226,7 @@ object InvisibleHandAgent {
         val (type, text) = when (action) {
             is PlannedAction.TypeText -> "type" to action.text
             is PlannedAction.TapId -> "tap" to targetLabel
+            is PlannedAction.TapText -> "tap" to action.text.ifBlank { targetLabel }
             is PlannedAction.LongPressId -> "long_press" to targetLabel
             is PlannedAction.Confirm -> return true
             else -> return false
@@ -167,12 +234,99 @@ object InvisibleHandAgent {
         return SafetyGate.evaluate(type, text).requiresConfirmation
     }
 
+    /**
+     * Pure-JVM planner wrapper guaranteeing automatic, silent fallback to Text-Only UI-Tree Mode
+     * whenever screenshot capture is null OR the vision LLM call fails.
+     */
+    fun planActionWithUiTreeFallback(
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        invokeLlm: (prompt: String, imageBase64: String?) -> DirectLlmClient.LlmResult
+    ): PlanDecision {
+        val primaryHadImage = !screenshotBase64Jpeg.isNullOrBlank()
+        val firstRes = invokeLlm(prompt, screenshotBase64Jpeg)
+        if (firstRes.ok) {
+            val act = parsePlannedAction(firstRes.text)
+            if (act !is PlannedAction.Invalid || !primaryHadImage) {
+                return PlanDecision(
+                    result = firstRes,
+                    action = act,
+                    usedTextOnlyFallback = !primaryHadImage
+                )
+            }
+            logWarn("Vision output was invalid JSON; retrying in Text-Only UI-Tree mode.")
+        } else if (primaryHadImage && firstRes.errorMessage != "Cancelled.") {
+            logWarn(
+                "Vision step failed (http=${firstRes.httpCode}, err=${firstRes.errorMessage}); " +
+                    "retrying silently in Text-Only UI-Tree mode."
+            )
+        } else {
+            return PlanDecision(
+                result = firstRes,
+                action = PlannedAction.Invalid(firstRes.errorMessage.orEmpty()),
+                usedTextOnlyFallback = !primaryHadImage
+            )
+        }
+
+        // Silent retry with strictly null screenshot (Text-Only UI-Tree Mode).
+        val retryRes = invokeLlm(prompt, null)
+        val retryAction = if (retryRes.ok) {
+            parsePlannedAction(retryRes.text)
+        } else {
+            PlannedAction.Invalid(retryRes.errorMessage.orEmpty())
+        }
+        return PlanDecision(
+            result = retryRes,
+            action = retryAction,
+            usedTextOnlyFallback = true
+        )
+    }
+
+    /**
+     * Produces a concise live status label (Persian or English) for the current action.
+     */
+    fun formatActionStatus(
+        action: PlannedAction,
+        nodes: List<ScreenSnapshotBuilder.SpatialNode>,
+        isFa: Boolean
+    ): String {
+        return when (action) {
+            is PlannedAction.OpenApp -> if (isFa) "دارم ${action.app} رو باز می‌کنم..." else "Opening ${action.app}..."
+            is PlannedAction.TapId -> {
+                val label = nodes.firstOrNull { it.id == action.id }?.safeLabel().orEmpty().take(24)
+                if (isFa) {
+                    if (label.isNotBlank()) "دارم روی $label می‌زنم..." else "دارم روی مورد #${action.id} می‌زنم..."
+                } else {
+                    if (label.isNotBlank()) "Tapping $label..." else "Tapping item #${action.id}..."
+                }
+            }
+            is PlannedAction.TapText -> if (isFa) "دارم روی ${action.text.take(24)} می‌زنم..." else "Tapping ${action.text.take(24)}..."
+            is PlannedAction.TapXy, is PlannedAction.TapPx -> if (isFa) "دارم روی صفحه می‌زنم..." else "Tapping screen..."
+            is PlannedAction.LongPressId, is PlannedAction.LongPressXy -> if (isFa) "دارم طولانی نگه می‌دارم..." else "Long-pressing..."
+            is PlannedAction.TypeText -> if (isFa) "دارم تایپ می‌کنم..." else "Typing..."
+            is PlannedAction.Scroll -> if (isFa) "دارم اسکرول می‌کنم..." else "Scrolling ${action.direction}..."
+            is PlannedAction.Swipe -> if (isFa) "دارم صفحه رو می‌کشم..." else "Swiping..."
+            PlannedAction.Back -> if (isFa) "دارم برمی‌گردم عقب..." else "Going back..."
+            PlannedAction.Home -> if (isFa) "دارم می‌رم صفحه اصلی..." else "Going home..."
+            PlannedAction.Recents -> if (isFa) "دارم برنامه‌های اخیر رو باز می‌کنم..." else "Opening recents..."
+            is PlannedAction.Wait -> if (isFa) "کمی صبر می‌کنم..." else "Waiting..."
+            is PlannedAction.Ask -> action.question
+            is PlannedAction.Confirm -> action.message
+            is PlannedAction.Done -> action.reply
+            is PlannedAction.Invalid -> if (isFa) "در حال تلاش مجدد..." else "Retrying step..."
+        }
+    }
+
     private fun buildPlannerPrompt(
         goal: String,
         snapshotText: String,
         stepIndex: Int,
-        stuckHint: Boolean
+        stuckHint: Boolean,
+        textOnlyMode: Boolean
     ): String {
+        val modeNote = if (textOnlyMode) {
+            "\nMODE: Text-Only UI-Tree. Use exact element [id] and center (x, y) coordinates listed below."
+        } else ""
         val extra = if (stuckHint) {
             "\nWARNING: The previous action did not change the screen. Try a different approach (tap_xy, scroll, or back)."
         } else ""
@@ -180,18 +334,18 @@ object InvisibleHandAgent {
 You are the Invisible Hand Android UI agent. Control the screen to complete the user's goal.
 Emit EXACTLY ONE JSON object and NOTHING else:
 - {"action":"open_app","app":"chrome"}
-- {"action":"tap_id","id":14}
-- {"action":"tap_xy","x_norm":0.42,"y_norm":0.61}
+- {"action":"tap","id":14} (or {"action":"tap","text":"Images"} or {"action":"tap_xy","x_norm":0.42,"y_norm":0.61})
 - {"action":"long_press_id","id":14}
 - {"action":"type","id":7,"text":"query","submit":true}
 - {"action":"scroll","direction":"down|up|left|right"}
 - {"action":"swipe","x1":0.5,"y1":0.7,"x2":0.5,"y2":0.3,"ms":320}
 - {"action":"back"} | {"action":"home"} | {"action":"recents"} | {"action":"wait","ms":800}
+- {"action":"ask","question":"short clarifying question"}
 - {"action":"confirm","message":"..."} (for delete, pay, uninstall, send-to-all, passwords)
-- {"action":"done","reply":"short spoken confirmation"}
+- {"action":"done","summary":"short spoken confirmation"}
 
 Goal: $goal
-Step: ${stepIndex + 1}/$DEFAULT_MAX_STEPS$extra
+Step: ${stepIndex + 1}/$DEFAULT_MAX_STEPS$modeNote$extra
 
 Current Screen UI Tree:
 $snapshotText
@@ -199,7 +353,7 @@ $snapshotText
     }
 
     /**
-     * Runs the autonomous Observe -> Plan -> Act -> Verify loop.
+     * Runs the autonomous Observe -> Decide -> Act -> Wait 500ms -> Observe loop.
      */
     suspend fun runGoal(
         context: Context,
@@ -213,6 +367,7 @@ $snapshotText
         val loopGuard = LoopGuard(maxHistory = 3)
         val llmConfig = ServerConfig.loadDirectLlmConfig(context)
         var stuckHint = false
+        var usedUiTreeFallback = false
 
         // Zero-LLM fast path for direct ordinal taps ("tap 4th photo from the left", "چهارمین عکس از سمت چپ")
         val initialSnap = ScreenSnapshotBuilder.capture(service)
@@ -228,47 +383,77 @@ $snapshotText
             } else {
                 if (isFa) "نتوانستم روی مورد انتخاب‌شده بزنم." else "Could not tap the selected item."
             }
-            return AgentOutcome(tapped, 1, reply)
+            return AgentOutcome(tapped, 1, reply, usedUiTreeFallback = true)
         }
 
         for (step in 0 until maxSteps) {
             if (cancelRequested) {
-                return AgentOutcome(false, step, if (isFa) "متوقف شد قربان." else "Cancelled, sir.", cancelled = true)
+                return AgentOutcome(false, step, if (isFa) "متوقف شد قربان." else "Cancelled, sir.", cancelled = true, usedUiTreeFallback = usedUiTreeFallback)
             }
 
-            // 1. OBSERVE
+            // 1. OBSERVE: UI Tree first, screenshot optional
             val snap = ScreenSnapshotBuilder.capture(service)
-            val screenshotB64 = ScreenVisionCapture.captureBase64Jpeg(service)
-
-            // 2. PLAN
-            onStepUpdate?.invoke("Step ${step + 1}/$maxSteps: Planning...")
-            val prompt = buildPlannerPrompt(goal, snap.toPromptText(), step, stuckHint)
-            val llmRes = DirectLlmClient.completeVisionJson(prompt, screenshotB64, llmConfig)
-            if (!llmRes.ok) {
-                return AgentOutcome(false, step, llmRes.errorMessage ?: "Vision planner failed.")
+            val screenshotB64 = try {
+                ScreenVisionCapture.captureBase64Jpeg(service)
+            } catch (e: Exception) {
+                logWarn("Optional screenshot capture failed: ${e.message ?: e.javaClass.simpleName}")
+                null
+            }
+            if (screenshotB64.isNullOrBlank()) {
+                usedUiTreeFallback = true
             }
 
-            val action = parsePlannedAction(llmRes.text)
+            // 2. DECIDE (automatic silent fallback to Text-Only UI-Tree Mode)
+            onStepUpdate?.invoke(if (isFa) "مرحله ${step + 1}/$maxSteps: دارم صفحه رو بررسی می‌کنم..." else "Step ${step + 1}/$maxSteps: Inspecting screen...")
+            val promptText = snap.toPromptText()
+            val decision = planActionWithUiTreeFallback(
+                prompt = buildPlannerPrompt(goal, promptText, step, stuckHint, textOnlyMode = screenshotB64.isNullOrBlank()),
+                screenshotBase64Jpeg = screenshotB64
+            ) { p, img ->
+                val adjustedPrompt = if (img.isNullOrBlank() && !screenshotB64.isNullOrBlank()) {
+                    buildPlannerPrompt(goal, promptText, step, stuckHint, textOnlyMode = true)
+                } else {
+                    p
+                }
+                DirectLlmClient.completeVisionJson(adjustedPrompt, img, llmConfig, allowTextOnlyFallback = false)
+            }
+
+            if (decision.usedTextOnlyFallback) {
+                usedUiTreeFallback = true
+            }
+            if (!decision.result.ok) {
+                val safeErr = decision.result.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: if (isFa) "خطا در ارتباط با مدل هوش مصنوعی." else "Could not reach the AI planner."
+                return AgentOutcome(false, step, safeErr, usedUiTreeFallback = usedUiTreeFallback)
+            }
+
+            val action = decision.action
             if (action is PlannedAction.Done) {
-                return AgentOutcome(true, step + 1, action.reply)
+                return AgentOutcome(true, step + 1, action.reply, usedUiTreeFallback = usedUiTreeFallback)
+            }
+            if (action is PlannedAction.Ask) {
+                return AgentOutcome(false, step + 1, action.question, needsConfirmation = true, usedUiTreeFallback = usedUiTreeFallback)
             }
             if (action is PlannedAction.Confirm) {
-                return AgentOutcome(false, step + 1, action.message, needsConfirmation = true)
+                return AgentOutcome(false, step + 1, action.message, needsConfirmation = true, usedUiTreeFallback = usedUiTreeFallback)
             }
             if (action is PlannedAction.Invalid) {
-                return AgentOutcome(false, step + 1, if (isFa) "پاسخ نامعتبر از مدل." else "Planner returned an invalid action.")
+                return AgentOutcome(false, step + 1, if (isFa) "پاسخ نامعتبر از مدل دریافت شد." else "Planner returned an invalid action.", usedUiTreeFallback = usedUiTreeFallback)
             }
 
             // Safety gate check
-            val targetLabel = if (action is PlannedAction.TapId) {
-                snap.nodes.firstOrNull { it.id == action.id }?.safeLabel().orEmpty()
-            } else ""
+            val targetLabel = when (action) {
+                is PlannedAction.TapId -> snap.nodes.firstOrNull { it.id == action.id }?.safeLabel().orEmpty()
+                is PlannedAction.TapText -> action.text
+                else -> ""
+            }
             if (requiresSafetyConfirmation(action, targetLabel)) {
                 return AgentOutcome(
                     completed = false,
                     stepsTaken = step + 1,
                     reply = if (isFa) "این اقدام حساس است؛ لطفاً تایید کنید." else "Please confirm this sensitive action before I proceed.",
-                    needsConfirmation = true
+                    needsConfirmation = true,
+                    usedUiTreeFallback = usedUiTreeFallback
                 )
             }
 
@@ -279,11 +464,13 @@ $snapshotText
                     completed = false,
                     stepsTaken = step + 1,
                     reply = if (isFa) "صفحه تغییری نکرد، متوقف شدم قربان." else "Screen didn't change, stopping to avoid a loop.",
-                    stoppedByLoopGuard = true
+                    stoppedByLoopGuard = true,
+                    usedUiTreeFallback = usedUiTreeFallback
                 )
             }
 
             // 3. ACT
+            onStepUpdate?.invoke(formatActionStatus(action, snap.nodes, isFa))
             val (sw, sh) = service.getScreenDimensions()
             when (action) {
                 is PlannedAction.OpenApp -> {
@@ -296,9 +483,22 @@ $snapshotText
                         service.tapNodeWithHumanFallback(snap.liveNodeMap[action.id], n.cx.toFloat(), n.cy.toFloat())
                     }
                 }
+                is PlannedAction.TapText -> {
+                    val q = action.text.trim().lowercase(Locale.ROOT)
+                    val n = snap.nodes.firstOrNull {
+                        it.text.lowercase(Locale.ROOT).contains(q) ||
+                            it.contentDesc.lowercase(Locale.ROOT).contains(q)
+                    }
+                    if (n != null) {
+                        service.tapNodeWithHumanFallback(snap.liveNodeMap[n.id], n.cx.toFloat(), n.cy.toFloat())
+                    }
+                }
                 is PlannedAction.TapXy -> {
                     val (px, py) = mapNormToPixels(action.xNorm, action.yNorm, sw, sh)
                     service.performHumanTap(px, py)
+                }
+                is PlannedAction.TapPx -> {
+                    service.performHumanTap(action.x, action.y)
                 }
                 is PlannedAction.LongPressId -> {
                     val n = snap.nodes.firstOrNull { it.id == action.id }
@@ -309,11 +509,15 @@ $snapshotText
                     service.performHumanLongPress(px, py)
                 }
                 is PlannedAction.TypeText -> {
+                    if (action.xPx != null && action.yPx != null) {
+                        service.performHumanTap(action.xPx, action.yPx)
+                        delay(150L)
+                    }
                     val liveNode = action.id?.let { snap.liveNodeMap[it] } ?: service.rootInActiveWindow
                     service.typeTextWithClipboardFallback(liveNode, action.text, action.submit)
                 }
                 is PlannedAction.Scroll -> {
-                    ScreenControlEngine.swipe(service, ScreenControlEngine.SwipeDirection.parse(action.direction))
+                    service.performScrollWithFallback(action.direction)
                 }
                 is PlannedAction.Swipe -> {
                     val (x1, y1) = mapNormToPixels(action.x1, action.y1, sw, sh)
@@ -327,14 +531,15 @@ $snapshotText
                 else -> Unit
             }
 
-            // 4. VERIFY (settle window)
-            delay(550L)
+            // 4. WAIT 500ms before next OBSERVE
+            delay(POST_ACTION_SETTLE_MS)
         }
 
         return AgentOutcome(
             completed = false,
             stepsTaken = maxSteps,
-            reply = if (isFa) "حداکثر مراحل انجام شد قربان." else "Reached the step limit, sir."
+            reply = if (isFa) "حداکثر مراحل انجام شد قربان." else "Reached the step limit, sir.",
+            usedUiTreeFallback = usedUiTreeFallback
         )
     }
 }

@@ -452,15 +452,104 @@ object DirectLlmClient {
         }
     }
 
+    private const val TAG = "DirectLlmClient"
+
+    private fun logWarn(message: String) {
+        try {
+            android.util.Log.w(TAG, message)
+        } catch (_: Throwable) {
+            // Safe no-op in pure JVM unit tests where android.util.Log is stubbed.
+        }
+    }
+
     /**
-     * Multimodal BYOK planner call (v3.0.0 "Invisible Hand").
+     * Pure-JVM helper building a Google AI Studio generateContent JSON payload
+     * with optional JPEG base64 inline_data for multimodal vision requests.
+     */
+    fun buildGoogleVisionPayload(
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        temperature: Double = 0.2,
+        maxOutputTokens: Int = 300
+    ): JSONObject {
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (!screenshotBase64Jpeg.isNullOrBlank()) {
+            parts.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", screenshotBase64Jpeg)
+                )
+            )
+        }
+        return JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", temperature)
+                    .put("maxOutputTokens", maxOutputTokens)
+            )
+    }
+
+    /**
+     * Pure-JVM helper building an OpenRouter / OpenAI-compatible chat/completions JSON payload
+     * with optional JPEG base64 image_url data URI inside the content array.
+     */
+    fun buildOpenAiVisionPayload(
+        model: String,
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        temperature: Double = 0.2,
+        maxTokens: Int = 300
+    ): JSONObject {
+        val contentArr = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
+        if (!screenshotBase64Jpeg.isNullOrBlank()) {
+            contentArr.put(
+                JSONObject()
+                    .put("type", "image_url")
+                    .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64Jpeg"))
+            )
+        }
+        return JSONObject()
+            .put("model", model)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
+            .put("temperature", temperature)
+            .put("max_tokens", maxTokens)
+    }
+
+    /**
+     * Pure-JVM classifier identifying responses where the provider/model rejected image input,
+     * timed out, or returned empty output so InvisibleHandAgent can retry in Text-Only UI-Tree mode.
+     */
+    fun isVisionRejectedError(httpCode: Int, errorMessage: String?): Boolean {
+        if (httpCode == 400 || httpCode == 404 || httpCode == 415 || httpCode == 422) return true
+        val msg = errorMessage?.lowercase(Locale.ROOT).orEmpty()
+        return msg.contains("vision") ||
+            msg.contains("image") ||
+            msg.contains("multimodal") ||
+            msg.contains("inline_data") ||
+            msg.contains("unsupported") ||
+            msg.contains("not support") ||
+            msg.contains("empty") ||
+            msg.contains("timeout") ||
+            msg.contains("timed out")
+    }
+
+    /**
+     * Multimodal BYOK planner call (v3.0.1 "Invisible Hand" Fix).
+     *
      * Sends text prompt + optional JPEG base64 screenshot using Gemini inline_data
-     * or OpenAI/OpenRouter image_url data URI.
+     * or OpenAI/OpenRouter image_url data URI. If an image request fails or is rejected
+     * by a text-only model, automatically and silently retries in Text-Only UI-Tree Mode
+     * (logging the exact HTTP status / exception message to Log.w).
      */
     fun completeVisionJson(
         prompt: String,
         screenshotBase64Jpeg: String?,
-        config: LlmConfig
+        config: LlmConfig,
+        allowTextOnlyFallback: Boolean = true
     ): LlmResult {
         val provider = resolveProvider(config.provider, config.apiKey)
         val cleanKey = config.apiKey.trim()
@@ -473,27 +562,36 @@ object DirectLlmClient {
             )
         }
 
+        val primary = executeVisionRequest(prompt, screenshotBase64Jpeg, provider, cleanKey, config)
+        if (primary.ok) return primary
+
+        val hadImage = !screenshotBase64Jpeg.isNullOrBlank()
+        if (hadImage && allowTextOnlyFallback && primary.errorMessage != "Cancelled.") {
+            logWarn(
+                "Vision request failed (provider=$provider, model=${config.model}, " +
+                    "http=${primary.httpCode}, err=${primary.errorMessage}); retrying in Text-Only UI-Tree mode."
+            )
+            val fallback = executeVisionRequest(prompt, null, provider, cleanKey, config)
+            if (fallback.ok) return fallback
+            logWarn(
+                "Text-Only UI-Tree retry also failed (provider=$provider, model=${config.model}, " +
+                    "http=${fallback.httpCode}, err=${fallback.errorMessage})."
+            )
+            return fallback
+        }
+        return primary
+    }
+
+    private fun executeVisionRequest(
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        provider: String,
+        cleanKey: String,
+        config: LlmConfig
+    ): LlmResult {
         val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
-            val parts = JSONArray().put(JSONObject().put("text", prompt))
-            if (!screenshotBase64Jpeg.isNullOrBlank()) {
-                parts.put(
-                    JSONObject().put(
-                        "inline_data",
-                        JSONObject()
-                            .put("mime_type", "image/jpeg")
-                            .put("data", screenshotBase64Jpeg)
-                    )
-                )
-            }
-            val payload = JSONObject()
-                .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-                .put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("temperature", 0.2)
-                        .put("maxOutputTokens", 256)
-                )
+            val payload = buildGoogleVisionPayload(prompt, screenshotBase64Jpeg)
             Request.Builder()
                 .url("$GOOGLE_BASE_URL/models/$model:generateContent?key=$cleanKey")
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
@@ -508,20 +606,8 @@ object DirectLlmClient {
                 }
                 if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
             }
-            val contentArr = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
-            if (!screenshotBase64Jpeg.isNullOrBlank()) {
-                contentArr.put(
-                    JSONObject()
-                        .put("type", "image_url")
-                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64Jpeg"))
-                )
-            }
             val model = config.model.trim().ifBlank { DEFAULT_OPENROUTER_MODEL }
-            val payload = JSONObject()
-                .put("model", model)
-                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
-                .put("temperature", 0.2)
-                .put("max_tokens", 256)
+            val payload = buildOpenAiVisionPayload(model, prompt, screenshotBase64Jpeg)
             val b = Request.Builder()
                 .url(url)
                 .header("Content-Type", "application/json")
@@ -540,17 +626,24 @@ object DirectLlmClient {
             call.execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = formatHttpError(resp.code, body, provider))
+                    val errMsg = formatHttpError(resp.code, body, provider)
+                    logWarn("completeVisionJson HTTP ${resp.code} ($provider/${config.model}): ${body.take(200)}")
+                    return LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = errMsg)
                 }
                 val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
                 if (text.isBlank()) {
-                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Vision planner returned empty output.")
+                    logWarn("completeVisionJson returned empty body ($provider/${config.model}, HTTP ${resp.code})")
+                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output.")
                 } else {
                     LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
                 }
             }
         } catch (e: Exception) {
-            LlmResult(false, provider = provider, model = config.model, errorMessage = if (call.isCanceled()) "Cancelled." else (e.message ?: "Network error"))
+            val cancelled = call.isCanceled()
+            if (!cancelled) {
+                logWarn("completeVisionJson exception ($provider/${config.model}): ${e.message ?: e.javaClass.simpleName}")
+            }
+            LlmResult(false, provider = provider, model = config.model, errorMessage = if (cancelled) "Cancelled." else (e.message ?: "Network error"))
         } finally {
             activeCallRef.compareAndSet(call, null)
         }
