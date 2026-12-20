@@ -1655,6 +1655,7 @@ class JarvisVoiceService : Service() {
         activeStreamCall = null
         try { oldStreamCall?.cancel() } catch (_: Exception) {}
         DirectLlmClient.cancelActiveCall() // v2.9.0 instant barge-in cancellation for BYOK LLM
+        InvisibleHandAgent.requestCancel() // v3.0.0 instant cancel for Invisible Hand loop
         try { fillerJob?.cancel(); fillerJob = null } catch (_: Exception) {}
 
         try {
@@ -3582,6 +3583,26 @@ class JarvisVoiceService : Service() {
             val result = DirectLlmClient.sendChat(clean, cfg)
             val reply = if (result.ok) result.text else (result.errorMessage ?: "Unable to reach AI provider.")
             enqueueSpeech(reply)
+        }
+    }
+
+    fun runInvisibleHandGoal(goal: String) {
+        val acc = JarvisAccessibilityService.instance
+        if (acc == null) {
+            enqueueSpeech("Please enable Accessibility Service for Invisible Hand control, sir.")
+            return
+        }
+        val isFa = isPersianOrArabic(goal)
+        scope.launch(Dispatchers.IO) {
+            val outcome = InvisibleHandAgent.runGoal(
+                context = applicationContext,
+                service = acc,
+                goal = goal,
+                isFa = isFa
+            )
+            if (outcome.reply.isNotBlank()) {
+                enqueueSpeech(outcome.reply, languageHint = if (isFa) "fa" else "en")
+            }
         }
     }
 }

@@ -452,6 +452,110 @@ object DirectLlmClient {
         }
     }
 
+    /**
+     * Multimodal BYOK planner call (v3.0.0 "Invisible Hand").
+     * Sends text prompt + optional JPEG base64 screenshot using Gemini inline_data
+     * or OpenAI/OpenRouter image_url data URI.
+     */
+    fun completeVisionJson(
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        config: LlmConfig
+    ): LlmResult {
+        val provider = resolveProvider(config.provider, config.apiKey)
+        val cleanKey = config.apiKey.trim()
+        if (cleanKey.isBlank() && provider != PROVIDER_CUSTOM_OPENAI) {
+            return LlmResult(
+                ok = false,
+                provider = provider,
+                model = config.model,
+                errorMessage = "API key missing. Please add your API key in Engine Settings."
+            )
+        }
+
+        val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+            val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+            val parts = JSONArray().put(JSONObject().put("text", prompt))
+            if (!screenshotBase64Jpeg.isNullOrBlank()) {
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", screenshotBase64Jpeg)
+                    )
+                )
+            }
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.2)
+                        .put("maxOutputTokens", 256)
+                )
+            Request.Builder()
+                .url("$GOOGLE_BASE_URL/models/$model:generateContent?key=$cleanKey")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+                .build()
+        } else {
+            val url = if (provider == PROVIDER_OPENROUTER) {
+                "$OPENROUTER_BASE_URL/chat/completions"
+            } else {
+                val base = config.customBaseUrl.trim().removeSuffix("/")
+                if (base.isBlank()) {
+                    return LlmResult(false, provider = provider, model = config.model, errorMessage = "Custom OpenAI Base URL is empty.")
+                }
+                if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+            }
+            val contentArr = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
+            if (!screenshotBase64Jpeg.isNullOrBlank()) {
+                contentArr.put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64Jpeg"))
+                )
+            }
+            val model = config.model.trim().ifBlank { DEFAULT_OPENROUTER_MODEL }
+            val payload = JSONObject()
+                .put("model", model)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
+                .put("temperature", 0.2)
+                .put("max_tokens", 256)
+            val b = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(JSON_MEDIA))
+            if (cleanKey.isNotBlank()) b.header("Authorization", "Bearer $cleanKey")
+            if (provider == PROVIDER_OPENROUTER) {
+                b.header("HTTP-Referer", "https://github.com/sajjadyarmahdi14-dev/open-jarvis")
+                b.header("X-Title", "OpenJarvis Android")
+            }
+            b.build()
+        }
+
+        val call = httpClient.newCall(request)
+        activeCallRef.set(call)
+        return try {
+            call.execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = formatHttpError(resp.code, body, provider))
+                }
+                val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
+                if (text.isBlank()) {
+                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Vision planner returned empty output.")
+                } else {
+                    LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
+                }
+            }
+        } catch (e: Exception) {
+            LlmResult(false, provider = provider, model = config.model, errorMessage = if (call.isCanceled()) "Cancelled." else (e.message ?: "Network error"))
+        } finally {
+            activeCallRef.compareAndSet(call, null)
+        }
+    }
+
     private fun buildGoogleRequest(
         userMessage: String,
         config: LlmConfig,

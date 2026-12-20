@@ -1631,4 +1631,82 @@ class JarvisAccessibilityService : AccessibilityService() {
             onComplete?.invoke(result)
         }
     }
+
+    // -------------------------------------------------------------------------
+    // v3.0.0 "Invisible Hand" Human Gesture & Fallback Primitives
+    // -------------------------------------------------------------------------
+    fun getScreenDimensions(): Pair<Int, Int> {
+        val dm = resources.displayMetrics
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    fun performHumanTap(x: Float, y: Float, durationMs: Long = 65L): Boolean {
+        val jitterX = ((-2..2).random()).toFloat()
+        val jitterY = ((-2..2).random()).toFloat()
+        val (sw, sh) = getScreenDimensions()
+        val tx = (x + jitterX).coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
+        val ty = (y + jitterY).coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
+        val path = Path().apply { moveTo(tx, ty) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    fun performHumanLongPress(x: Float, y: Float, durationMs: Long = 620L): Boolean {
+        return performHumanTap(x, y, durationMs)
+    }
+
+    fun performHumanSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
+        val path = Path().apply {
+            moveTo(x1, y1)
+            val midX = (x1 + x2) / 2f
+            val midY = (y1 + y2) / 2f
+            quadTo(midX, midY, x2, y2)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(120L, 1200L))
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    fun tapNodeWithHumanFallback(
+        node: AccessibilityNodeInfo?,
+        fallbackX: Float,
+        fallbackY: Float
+    ): Boolean {
+        var cur = node
+        var hops = 0
+        while (cur != null && hops < 5) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            cur = cur.parent
+            hops++
+        }
+        return performHumanTap(fallbackX, fallbackY)
+    }
+
+    fun typeTextWithClipboardFallback(
+        node: AccessibilityNodeInfo?,
+        text: String,
+        submit: Boolean = false
+    ): Boolean {
+        if (node == null) return false
+        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val args = android.os.Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        var ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok) {
+            ok = try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("jarvis_hand", text))
+                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } catch (_: Exception) {
+                false
+            }
+        }
+        if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return ok
+    }
 }
