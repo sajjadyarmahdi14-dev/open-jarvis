@@ -73,7 +73,7 @@ class V610TrueAgentTest {
             screenJson = """{"app":"Camera","elements":"Photo Video"}"""
         )
         assertTrue(prompt.contains("open camera and swipe to video"))
-        assertTrue(prompt.contains("Step: 2/6"))
+        assertTrue(prompt.contains("Step: 2/${UnifiedAgentBrain.MAX_STEPS}"))
         assertTrue(prompt.contains("action=open_camera ok=true"))
         assertTrue(prompt.contains(""""done":false"""))
         assertTrue(prompt.contains("swipe"))
