@@ -1,0 +1,1199 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 6df79398..426294ed 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 58
+-        versionName = "5.0.0"
++        versionCode = 59
++        versionName = "5.1.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ArcReactorOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ArcReactorOverlay.kt
+new file mode 100644
+index 00000000..8ee41160
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ArcReactorOverlay.kt
+@@ -0,0 +1,194 @@
++package com.sajjad.jarvis
++
++import android.animation.ValueAnimator
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.PixelFormat
++import android.graphics.RectF
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.provider.Settings
++import android.view.Gravity
++import android.view.View
++import android.view.WindowManager
++import kotlin.math.roundToInt
++
++/**
++ * Holographic Arc-Reactor Overlay (v5.1.0).
++ *
++ * Pure-Canvas radial energy ring + optional compact diagnostic strip
++ * (battery %, RAM %, live status/latency). Animates with live mic RMS amplitude.
++ * Strictly FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | IMPORTANT_FOR_ACCESSIBILITY_NO
++ * so it never intercepts touches or pollutes ScreenSnapshotBuilder.
++ */
++object ArcReactorOverlay {
++
++    /** Pure-JVM RMS dB normalizer to [0f, 1f] pulse scale. */
++    fun normalizeRmsAmplitude(rmsDb: Float): Float {
++        if (!rmsDb.isFinite()) return 0f
++        return ((rmsDb + 2f) / 14f).coerceIn(0f, 1f)
++    }
++
++    /** Pure-JVM diagnostic strip formatter. */
++    fun formatDiagnostics(batteryPct: Int, ramUsedPct: Int, status: String = "ONLINE"): String {
++        val bat = batteryPct.coerceIn(0, 100)
++        val ram = ramUsedPct.coerceIn(0, 100)
++        val safeStatus = status.trim().ifBlank { "ONLINE" }.take(14).uppercase()
++        return "BAT $bat% • RAM $ram% • $safeStatus"
++    }
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    @Volatile private var activeView: ReactorView? = null
++    @Volatile private var activeWm: WindowManager? = null
++    @Volatile private var currentAmplitude: Float = 0f
++    @Volatile private var diagnosticText: String = ""
++
++    fun show(context: Context, showDiagnostics: Boolean = true, status: String = "ONLINE") {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
++            return
++        }
++        val appCtx = context.applicationContext
++        if (showDiagnostics) {
++            diagnosticText = formatDiagnostics(
++                ProtocolManager.readBatteryPercent(appCtx),
++                ProtocolManager.readRamUsedPercent(appCtx),
++                status
++            )
++        } else {
++            diagnosticText = ""
++        }
++        mainHandler.post {
++            try {
++                if (activeView != null) {
++                    activeView?.updateDiagnostics(diagnosticText)
++                    return@post
++                }
++                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
++                val density = appCtx.resources.displayMetrics.density
++                val view = ReactorView(appCtx).apply {
++                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++                    updateDiagnostics(diagnosticText)
++                }
++                val lp = WindowManager.LayoutParams(
++                    (220f * density).roundToInt(),
++                    (116f * density).roundToInt(),
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++                    } else {
++                        @Suppress("DEPRECATION")
++                        WindowManager.LayoutParams.TYPE_PHONE
++                    },
++                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
++                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                    PixelFormat.TRANSLUCENT
++                ).apply {
++                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
++                    y = (36f * density).roundToInt()
++                }
++                wm.addView(view, lp)
++                activeView = view
++                activeWm = wm
++            } catch (_: Throwable) {}
++        }
++    }
++
++    fun updateAmplitude(rmsDb: Float) {
++        currentAmplitude = normalizeRmsAmplitude(rmsDb)
++        activeView?.setAmplitude(currentAmplitude)
++    }
++
++    fun hide() {
++        mainHandler.post {
++            try {
++                activeView?.stop()
++                val view = activeView
++                val wm = activeWm
++                if (view != null && wm != null) {
++                    try { wm.removeViewImmediate(view) } catch (_: Throwable) {
++                        try { wm.removeView(view) } catch (_: Throwable) {}
++                    }
++                }
++            } catch (_: Throwable) {
++            } finally {
++                activeView = null
++                activeWm = null
++            }
++        }
++    }
++
++    private class ReactorView(context: Context) : View(context) {
++        private val density = context.resources.displayMetrics.density
++        private val outerRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(190, 0, 229, 255)
++            style = Paint.Style.STROKE
++            strokeWidth = 2.6f * density
++            strokeCap = Paint.Cap.ROUND
++        }
++        private val innerCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(215, 56, 189, 248)
++            style = Paint.Style.FILL
++        }
++        private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(70, 0, 229, 255)
++            style = Paint.Style.STROKE
++            strokeWidth = 5f * density
++        }
++        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(225, 186, 230, 253)
++            textSize = 10.5f * density
++            textAlign = Paint.Align.CENTER
++            isFakeBoldText = true
++        }
++        private val rect = RectF()
++        private var phase = 0f
++        private var amp = 0f
++        private var diag = ""
++        private var spinAnimator: ValueAnimator? = null
++
++        init {
++            spinAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
++                duration = 2_400L
++                repeatCount = ValueAnimator.INFINITE
++                addUpdateListener {
++                    phase = it.animatedValue as Float
++                    invalidate()
++                }
++                start()
++            }
++        }
++
++        fun setAmplitude(value: Float) {
++            amp = value.coerceIn(0f, 1f)
++            postInvalidateOnAnimation()
++        }
++
++        fun updateDiagnostics(text: String) {
++            diag = text
++            postInvalidate()
++        }
++
++        fun stop() {
++            spinAnimator?.cancel()
++        }
++
++        override fun onDraw(canvas: Canvas) {
++            val cx = width / 2f
++            val cy = 44f * density
++            val baseR = (22f + amp * 9f) * density
++
++            rect.set(cx - baseR, cy - baseR, cx + baseR, cy + baseR)
++            canvas.drawCircle(cx, cy, baseR + 4f * density, glowPaint)
++            canvas.drawArc(rect, phase, 110f, false, outerRingPaint)
++            canvas.drawArc(rect, phase + 180f, 110f, false, outerRingPaint)
++            canvas.drawCircle(cx, cy, (9f + amp * 5f) * density, innerCorePaint)
++
++            if (diag.isNotBlank()) {
++                canvas.drawText(diag, cx, 98f * density, textPaint)
++            }
++        }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+index 254cbe74..8a0566ba 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+@@ -220,14 +220,19 @@ object ChainedMacroEngine {
+     }
+ 
+     fun tapCameraShutter(context: Context, service: JarvisAccessibilityService): Boolean {
+-        val root = service.rootInActiveWindow ?: return false
+         val labels = listOf("shutter", "take photo", "take picture", "capture", "دکمه شاتر", "عکس")
+-        val target = findClickableByLabelsOrIds(
+-            root = root,
+-            labels = labels,
+-            idFragments = listOf("shutter", "btn_capture", "camera_button", "capture_button")
+-        ) ?: return false
+-        return tapNodeWithCursor(context, service, target, "Taking photo...")
++        return SelfHealingExecutor.runWithSelfHealing(
++            rootProvider = { service.rootInActiveWindow },
++            action = {
++                val root = service.rootInActiveWindow ?: return@runWithSelfHealing false
++                val target = findClickableByLabelsOrIds(
++                    root = root,
++                    labels = labels,
++                    idFragments = listOf("shutter", "btn_capture", "camera_button", "capture_button")
++                ) ?: return@runWithSelfHealing false
++                tapNodeWithCursor(context, service, target, "Taking photo...")
++            }
++        )
+     }
+ 
+     fun tapCalculatorClear(context: Context, service: JarvisAccessibilityService): Boolean {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index 9b7b8cce..55cdee65 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -135,6 +135,8 @@ object DirectLlmClient {
+             append("Current local date and time ($safeTzId): $dateStr at $timeStr.\n")
+             append("Reply directly in the user's language (English or Persian). Keep spoken answers brief, clear, and natural.\n")
+             append(JarvisPersona.personaPromptDirective()).append("\n")
++            val memCtx = JarvisMemoryStore.buildCompactMemoryContext()
++            if (memCtx.isNotBlank()) append(memCtx).append("\n")
+             append("Never output <thought>, <think>, or internal reasoning tags.")
+         }
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+index db800cc9..87899e52 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+@@ -205,7 +205,7 @@ object DynamicIslandOverlay {
+             color = Color.rgb(34, 211, 238)
+             style = Paint.Style.STROKE
+             strokeWidth = 2.2f * density
+-            strokeCap = Paint.StrokeCap.ROUND
++            strokeCap = Paint.Cap.ROUND
+         }
+         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+             color = Color.rgb(241, 245, 249)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
+index d190c06c..20ff9c15 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
+@@ -104,6 +104,59 @@ object GhostCursorOverlay {
+         }
+     }
+ 
++    data class HighlightBounds(val left: Float, val top: Float, val right: Float, val bottom: Float)
++
++    /** Pure-JVM bounds normalizer ensuring valid non-inverted screen rectangles. */
++    fun normalizeHighlightBox(
++        left: Float,
++        top: Float,
++        right: Float,
++        bottom: Float,
++        minSizePx: Float = 24f
++    ): HighlightBounds {
++        val l = minOf(left, right)
++        val r = maxOf(left, right)
++        val t = minOf(top, bottom)
++        val b = maxOf(top, bottom)
++        val adjR = if (r - l < minSizePx) l + minSizePx else r
++        val adjB = if (b - t < minSizePx) t + minSizePx else b
++        return HighlightBounds(l, t, adjR, adjB)
++    }
++
++    /** Draws a glowing cyan arc-reactor ring around a target point while explaining it. */
++    fun showHighlightRing(
++        context: Context,
++        x: Float,
++        y: Float,
++        radiusPx: Float = 64f,
++        durationMs: Long = 1_800L,
++        label: String = ""
++    ) {
++        val r = radiusPx.coerceAtLeast(18f)
++        showHighlightBox(context, x - r, y - r, x + r, y + r, durationMs, label, isCircle = true)
++    }
++
++    /** Draws a glowing cyan bracket/box around a target button, error line, or item. */
++    fun showHighlightBox(
++        context: Context,
++        left: Float,
++        top: Float,
++        right: Float,
++        bottom: Float,
++        durationMs: Long = 1_800L,
++        label: String = "",
++        isCircle: Boolean = false
++    ) {
++        val appCtx = context.applicationContext
++        val box = normalizeHighlightBox(left, top, right, bottom)
++        mainHandler.post {
++            try {
++                val view = ensureAttached(appCtx, useAccessibilityOverlay = true) ?: return@post
++                view.showHighlight(box, durationMs.coerceIn(400L, 6_000L), label.take(36), isCircle)
++            } catch (_: Throwable) {}
++        }
++    }
++
+     fun clear() {
+         mainHandler.post {
+             try {
+@@ -238,10 +291,53 @@ object GhostCursorOverlay {
+             postDelayed(hideRunnable, totalMs + 30L)
+         }
+ 
++        private var hlBox: HighlightBounds? = null
++        private var hlIsCircle: Boolean = false
++        private var hlLabel: String = ""
++        private val hlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = android.graphics.Color.argb(230, 0, 229, 255)
++            style = Paint.Style.STROKE
++            strokeWidth = 3f * density
++        }
++        private val hlTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = android.graphics.Color.rgb(224, 242, 254)
++            textSize = 11.5f * density
++            isFakeBoldText = true
++        }
++        private val hlClearRunnable = Runnable {
++            hlBox = null
++            hlLabel = ""
++            invalidate()
++        }
++
++        fun showHighlight(box: HighlightBounds, durationMs: Long, label: String, isCircle: Boolean) {
++            removeCallbacks(hlClearRunnable)
++            hlBox = box
++            hlIsCircle = isCircle
++            hlLabel = label
++            visible = true
++            invalidate()
++            postDelayed(hlClearRunnable, durationMs)
++        }
++
+         override fun onDraw(canvas: Canvas) {
+             super.onDraw(canvas)
+             if (!visible) return
+ 
++            hlBox?.let { b ->
++                if (hlIsCircle) {
++                    val cx = (b.left + b.right) / 2f
++                    val cy = (b.top + b.bottom) / 2f
++                    val rad = (b.right - b.left) / 2f
++                    canvas.drawCircle(cx, cy, rad, hlPaint)
++                } else {
++                    canvas.drawRoundRect(b.left, b.top, b.right, b.bottom, 12f * density, 12f * density, hlPaint)
++                }
++                if (hlLabel.isNotBlank()) {
++                    canvas.drawText(hlLabel, b.left, (b.top - 8f * density).coerceAtLeast(18f * density), hlTextPaint)
++                }
++            }
++
+             // Subtle trailing arc during flight
+             if (rippleProgress == 0f) {
+                 for (i in 0 until tail.lastIndex) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisMemoryStore.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisMemoryStore.kt
+new file mode 100644
+index 00000000..6de9bb7d
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisMemoryStore.kt
+@@ -0,0 +1,156 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import org.json.JSONArray
++import org.json.JSONObject
++import java.util.Locale
++
++/**
++ * Pure-Local Long-Term Memory Store (v5.1.0).
++ *
++ * Zero cloud leakage: persists memories locally as JSON in SharedPreferences,
++ * always redacts secrets via SafetyGate.redactSensitiveData before storing, and
++ * supports EN/FA commands:
++ * - "remember that ..." / "یادت باشه ..."
++ * - "what do you remember about ..." / "چی یادت هست ..."
++ * - "forget ..." / "فراموش کن ..."
++ */
++object JarvisMemoryStore {
++
++    private const val PREFS_NAME = "jarvis_local_memory_v51"
++    private const val KEY_ITEMS = "memory_items_json"
++    const val MAX_ITEMS = 50
++    const val MAX_CONTEXT_CHARS = 700
++
++    enum class MemoryActionKind {
++        REMEMBER,
++        RECALL,
++        FORGET
++    }
++
++    data class MemoryCommand(
++        val kind: MemoryActionKind,
++        val payload: String
++    )
++
++    data class MemoryEntry(
++        val id: Long,
++        val text: String,
++        val createdAtMs: Long
++    )
++
++    private val REMEMBER_EN = Regex("""(?i)^(?:please\s+)?remember\s+(?:that\s+)?(.+)$""")
++    private val REMEMBER_FA = Regex("""^(?:لطفاً\s+)?(?:یادت\s+باشه|به\s+خاطر\s+بسپار)\s+(?:که\s+)?(.+)$""")
++    private val RECALL_EN = Regex("""(?i)^(?:what\s+do\s+you\s+remember(?:\s+about)?|recall)\s*(.*)$""")
++    private val RECALL_FA = Regex("""^(?:چی\s+یادت\s+هست(?:\s+درباره)?|چی\s+میدونی\s+درباره)\s*(.*)$""")
++    private val FORGET_EN = Regex("""(?i)^(?:please\s+)?forget\s+(?:about\s+|that\s+)?(.+)$""")
++    private val FORGET_FA = Regex("""^(?:لطفاً\s+)?(?:فراموش\s+کن|از\s+حافظه\s+پاک\s+کن)\s+(.+)$""")
++
++    private val inMemoryCache = mutableListOf<MemoryEntry>()
++
++    /** Pure-JVM EN/FA memory command parser. */
++    fun parseMemoryCommand(raw: String): MemoryCommand? {
++        val norm = raw
++            .replace('\u200c', ' ')
++            .replace('\u064a', '\u06cc')
++            .replace('\u0643', '\u06a9')
++            .trim()
++        if (norm.isBlank()) return null
++
++        REMEMBER_EN.find(norm)?.let { return MemoryCommand(MemoryActionKind.REMEMBER, it.groupValues[1].trim()) }
++        REMEMBER_FA.find(norm)?.let { return MemoryCommand(MemoryActionKind.REMEMBER, it.groupValues[1].trim()) }
++        FORGET_EN.find(norm)?.let { return MemoryCommand(MemoryActionKind.FORGET, it.groupValues[1].trim()) }
++        FORGET_FA.find(norm)?.let { return MemoryCommand(MemoryActionKind.FORGET, it.groupValues[1].trim()) }
++        RECALL_EN.find(norm)?.let { return MemoryCommand(MemoryActionKind.RECALL, it.groupValues[1].trim().trimEnd('?')) }
++        RECALL_FA.find(norm)?.let { return MemoryCommand(MemoryActionKind.RECALL, it.groupValues[1].trim().trimEnd('؟', '?')) }
++        return null
++    }
++
++    @Synchronized
++    fun remember(rawText: String, context: Context? = null, nowMs: Long = System.currentTimeMillis()): MemoryEntry {
++        val redacted = SafetyGate.redactSensitiveData(rawText.trim()).take(220)
++        val entry = MemoryEntry(id = nowMs, text = redacted, createdAtMs = nowMs)
++        if (inMemoryCache.size >= MAX_ITEMS) {
++            inMemoryCache.removeAt(0)
++        }
++        inMemoryCache.add(entry)
++        context?.let { persist(it) }
++        return entry
++    }
++
++    @Synchronized
++    fun recall(query: String, context: Context? = null): List<MemoryEntry> {
++        context?.let { loadIfNeeded(it) }
++        val q = query.trim().lowercase(Locale.ROOT)
++        if (q.isBlank()) return inMemoryCache.takeLast(5).reversed()
++        return inMemoryCache
++            .filter { it.text.lowercase(Locale.ROOT).contains(q) }
++            .reversed()
++    }
++
++    @Synchronized
++    fun forget(query: String, context: Context? = null): Int {
++        context?.let { loadIfNeeded(it) }
++        val q = query.trim().lowercase(Locale.ROOT)
++        if (q.isBlank()) return 0
++        val before = inMemoryCache.size
++        inMemoryCache.removeAll { it.text.lowercase(Locale.ROOT).contains(q) }
++        val removed = before - inMemoryCache.size
++        if (removed > 0 && context != null) persist(context)
++        return removed
++    }
++
++    @Synchronized
++    fun buildCompactMemoryContext(maxChars: Int = MAX_CONTEXT_CHARS): String {
++        if (inMemoryCache.isEmpty()) return ""
++        val sb = StringBuilder("User Local Notes:\n")
++        for (item in inMemoryCache.takeLast(8)) {
++            val line = "- ${item.text}\n"
++            if (sb.length + line.length > maxChars) break
++            sb.append(line)
++        }
++        return sb.toString().trim()
++    }
++
++    @Synchronized
++    fun clearForTests() {
++        inMemoryCache.clear()
++    }
++
++    private fun loadIfNeeded(context: Context) {
++        if (inMemoryCache.isNotEmpty()) return
++        try {
++            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            val jsonStr = prefs.getString(KEY_ITEMS, null) ?: return
++            val arr = JSONArray(jsonStr)
++            for (i in 0 until arr.length()) {
++                val obj = arr.optJSONObject(i) ?: continue
++                inMemoryCache.add(
++                    MemoryEntry(
++                        id = obj.optLong("id", 0L),
++                        text = obj.optString("text", ""),
++                        createdAtMs = obj.optLong("createdAtMs", 0L)
++                    )
++                )
++            }
++        } catch (_: Throwable) {}
++    }
++
++    private fun persist(context: Context) {
++        try {
++            val arr = JSONArray()
++            for (item in inMemoryCache) {
++                arr.put(
++                    JSONObject()
++                        .put("id", item.id)
++                        .put("text", item.text)
++                        .put("createdAtMs", item.createdAtMs)
++                )
++            }
++            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++                .edit()
++                .putString(KEY_ITEMS, arr.toString())
++                .apply()
++        } catch (_: Throwable) {}
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index e2794400..2b9ab814 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -708,7 +708,8 @@ class JarvisVoiceService : Service() {
+             ACTION_STOP -> {
+                 Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
+                 proVoiceEngine?.stop()
+-                DynamicIslandOverlay.hide()
++                ArcReactorOverlay.hide()
++        DynamicIslandOverlay.hide()
+         SpotlightAnswerOverlay.dismiss()
+         stopCurrentPlayback()
+                 releaseLocks()
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+index 1d01f631..8f201545 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+@@ -59,6 +59,40 @@ object LocalCommandRouter {
+                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
+             }
+ 
++            // 0.05 v5.1.0 Iron Man Edition: Protocols & Local Memory Fast Paths
++            val protocol = ProtocolManager.parseProtocolCommand(clean)
++            if (protocol != null) {
++                val reply = ProtocolManager.execute(context, protocol, isFa)
++                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "protocol_${protocol.name.lowercase()}", languageHint = if (isFa) "fa" else "en")
++            }
++            val memCmd = JarvisMemoryStore.parseMemoryCommand(clean)
++            if (memCmd != null) {
++                val reply = when (memCmd.kind) {
++                    JarvisMemoryStore.MemoryActionKind.REMEMBER -> {
++                        val saved = JarvisMemoryStore.remember(memCmd.payload, context)
++                        if (isFa) "ذخیره شد قربان: ${saved.text}" else "Remembered, sir: ${saved.text}"
++                    }
++                    JarvisMemoryStore.MemoryActionKind.RECALL -> {
++                        val hits = JarvisMemoryStore.recall(memCmd.payload, context)
++                        if (hits.isEmpty()) {
++                            if (isFa) "موردی در حافظه محلی پیدا نشد قربان." else "Nothing matching that in local memory, sir."
++                        } else {
++                            val joined = hits.take(3).joinToString(" | ") { it.text }
++                            if (isFa) "این موارد یادم هست: $joined" else "Here is what I recall: $joined"
++                        }
++                    }
++                    JarvisMemoryStore.MemoryActionKind.FORGET -> {
++                        val count = JarvisMemoryStore.forget(memCmd.payload, context)
++                        if (count > 0) {
++                            if (isFa) "$count مورد از حافظه محلی پاک شد قربان." else "Removed $count matching item(s) from local memory, sir."
++                        } else {
++                            if (isFa) "مورد مشابهی برای حذف پیدا نشد." else "I didn't find anything matching that to forget."
++                        }
++                    }
++                }
++                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "local_memory_${memCmd.kind.name.lowercase()}", languageHint = if (isFa) "fa" else "en")
++            }
++
+             // 0.1 v4.0.0 Instant Fast Paths: Draw Shape & Email/Notification Summaries
+             val drawShape = DrawShapeEngine.parseDrawShapeCommand(clean)
+             if (drawShape != null) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ProactiveCopilotEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ProactiveCopilotEngine.kt
+new file mode 100644
+index 00000000..70dded77
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ProactiveCopilotEngine.kt
+@@ -0,0 +1,118 @@
++package com.sajjad.jarvis
++
++import java.util.Locale
++
++/**
++ * Proactive Co-Pilot & Lightweight Event Watcher (v5.1.0).
++ *
++ * Strictly event-driven with ZERO idle cloud API calls:
++ * - Low battery alert (deduped once per threshold crossing, e.g. <= 15%).
++ * - Smart Clipboard Offer (classifies code/stacktrace, URL, or foreign text,
++ *   ALWAYS redacts secrets via SafetyGate.redactSensitiveData before surfacing).
++ * - Urgent Notification Gist helper (deduped and redacted).
++ */
++object ProactiveCopilotEngine {
++
++    const val LOW_BATTERY_THRESHOLD = 15
++
++    enum class ClipboardKind {
++        CODE_OR_ERROR,
++        URL,
++        FOREIGN_TEXT,
++        PLAIN_TEXT
++    }
++
++    data class ClipboardOffer(
++        val kind: ClipboardKind,
++        val redactedPreview: String,
++        val suggestionLabel: String
++    )
++
++    private val CODE_ERROR_RE = Regex(
++        """(?i)(?:exception|traceback|nullpointerexception|syntaxerror|typeerror|error:\s+|at\s+[\w.$]+\([^)]+:\d+\)|fun\s+\w+\(|def\s+\w+\(|class\s+\w+\s*[{:(]|import\s+[\w.]+)"""
++    )
++    private val URL_RE = Regex("""^https?://\S+$""", RegexOption.IGNORE_CASE)
++    private val NON_ASCII_FOREIGN_RE = Regex("""[\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]""")
++
++    @Volatile private var lowBatteryAlerted: Boolean = false
++    private val seenNotificationKeys = LinkedHashSet<String>()
++
++    /**
++     * Checks battery threshold with one-shot deduplication.
++     * Returns an alert string when dropping <= threshold; resets automatically once charged > threshold + 5.
++     */
++    @Synchronized
++    fun evaluateBatteryAlert(levelPct: Int, isCharging: Boolean, isFa: Boolean = false): String? {
++        if (isCharging || levelPct > LOW_BATTERY_THRESHOLD + 5) {
++            lowBatteryAlerted = false
++            return null
++        }
++        if (levelPct <= LOW_BATTERY_THRESHOLD && !lowBatteryAlerted) {
++            lowBatteryAlerted = true
++            return if (isFa) {
++                "هشدار باتری: شارژ گوشی به $levelPct درصد رسیده. می‌خواهید نور صفحه را کم کنم؟"
++            } else {
++                "Power warning, sir: Battery is down to $levelPct%. Shall I dim the display to conserve power?"
++            }
++        }
++        return null
++    }
++
++    /**
++     * Pure-JVM smart clipboard classifier with mandatory secret redaction.
++     * Never auto-calls cloud APIs; returns a gentle UI offer only.
++     */
++    fun classifyClipboardOffer(rawText: String, isFa: Boolean = false): ClipboardOffer? {
++        val trimmed = rawText.trim()
++        if (trimmed.length < 6) return null
++        val redacted = SafetyGate.redactSensitiveData(trimmed).take(140)
++        val kind = when {
++            URL_RE.matches(trimmed) -> ClipboardKind.URL
++            CODE_ERROR_RE.containsMatchIn(trimmed) -> ClipboardKind.CODE_OR_ERROR
++            NON_ASCII_FOREIGN_RE.containsMatchIn(trimmed) -> ClipboardKind.FOREIGN_TEXT
++            else -> ClipboardKind.PLAIN_TEXT
++        }
++        val label = when (kind) {
++            ClipboardKind.CODE_OR_ERROR -> if (isFa) "توضیح / دیباگ کد؟" else "Explain / Debug?"
++            ClipboardKind.URL -> if (isFa) "خلاصه لینک؟" else "Summarize link?"
++            ClipboardKind.FOREIGN_TEXT -> if (isFa) "ترجمه / توضیح؟" else "Translate / Explain?"
++            ClipboardKind.PLAIN_TEXT -> return null
++        }
++        return ClipboardOffer(kind = kind, redactedPreview = redacted, suggestionLabel = label)
++    }
++
++    /**
++     * Formats a deduped, redacted gist for an urgent notification.
++     * Returns null if this notification key was already surfaced.
++     */
++    @Synchronized
++    fun formatUrgentNotificationGist(
++        key: String,
++        appLabel: String,
++        sender: String,
++        body: String,
++        isFa: Boolean = false
++    ): String? {
++        if (key.isBlank() || seenNotificationKeys.contains(key)) return null
++        if (seenNotificationKeys.size >= 40) {
++            val first = seenNotificationKeys.firstOrNull()
++            if (first != null) seenNotificationKeys.remove(first)
++        }
++        seenNotificationKeys.add(key)
++
++        val safeSender = SafetyGate.redactSensitiveData(sender.trim()).take(32)
++        val safeBody = SafetyGate.redactSensitiveData(body.replace('\n', ' ').trim()).take(90)
++        val safeApp = appLabel.trim().ifBlank { "App" }.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() }
++        return if (isFa) {
++            "اعلان جدید از $safeApp ($safeSender): $safeBody"
++        } else {
++            "New alert from $safeApp ($safeSender): $safeBody"
++        }
++    }
++
++    @Synchronized
++    fun resetStateForTests() {
++        lowBatteryAlerted = false
++        seenNotificationKeys.clear()
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ProtocolManager.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ProtocolManager.kt
+new file mode 100644
+index 00000000..ed19adfb
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ProtocolManager.kt
+@@ -0,0 +1,213 @@
++package com.sajjad.jarvis
++
++import android.app.NotificationManager
++import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.hardware.camera2.CameraManager
++import android.media.AudioManager
++import android.os.BatteryManager
++import android.os.Build
++import android.provider.Settings
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++
++/**
++ * Iron Man Protocol Modes Manager (v5.1.0).
++ *
++ * One-command EN/FA routines:
++ * - Focus Protocol ("focus protocol" / "پروتکل تمرکز")
++ * - Stealth Protocol ("stealth protocol" / "پروتکل مخفی" / "پروتکل خواب")
++ * - Morning / System Briefing ("morning briefing" / "گزارش صبح" / "system report")
++ */
++object ProtocolManager {
++
++    enum class ProtocolKind {
++        FOCUS,
++        STEALTH,
++        MORNING_BRIEFING
++    }
++
++    private val FOCUS_RE = Regex(
++        """(?i)\b(?:focus\s+protocol|deep\s+work\s+mode|coding\s+protocol)\b|(?:پروتکل\s+تمرکز|حالت\s+تمرکز)"""
++    )
++    private val STEALTH_RE = Regex(
++        """(?i)\b(?:stealth\s+protocol|sleep\s+protocol|night\s+protocol|silent\s+protocol)\b|(?:پروتکل\s+مخفی|پروتکل\s+خواب|حالت\s+مخفی)"""
++    )
++    private val BRIEFING_RE = Regex(
++        """(?i)\b(?:morning\s+briefing|system\s+report|status\s+report|daily\s+briefing|jarvis\s+status)\b|(?:گزارش\s+صبح|گزارش\s+سیستم|وضعیت\s+سیستم|بریفینگ\s+صبح)"""
++    )
++
++    /** Pure-JVM EN/FA protocol command detector. */
++    fun parseProtocolCommand(raw: String): ProtocolKind? {
++        val norm = raw
++            .replace('\u200c', ' ')
++            .replace('\u064a', '\u06cc')
++            .replace('\u0643', '\u06a9')
++            .trim()
++        if (norm.isBlank()) return null
++        return when {
++            FOCUS_RE.containsMatchIn(norm) -> ProtocolKind.FOCUS
++            STEALTH_RE.containsMatchIn(norm) -> ProtocolKind.STEALTH
++            BRIEFING_RE.containsMatchIn(norm) -> ProtocolKind.MORNING_BRIEFING
++            else -> null
++        }
++    }
++
++    /** Pure-JVM briefing formatter for crisp spoken reports and unit testing. */
++    fun formatSystemBriefing(
++        timeText: String,
++        batteryPct: Int,
++        ramUsedPct: Int,
++        emailSummary: String,
++        isFa: Boolean
++    ): String {
++        val safeBattery = batteryPct.coerceIn(0, 100)
++        val safeRam = ramUsedPct.coerceIn(0, 100)
++        val cleanEmail = SafetyGate.redactSensitiveData(emailSummary.trim()).take(160)
++        return if (isFa) {
++            "گزارش سیستم قربان: ساعت $timeText، باتری $safeBattery درصد، مصرف رم $safeRam درصد. $cleanEmail"
++        } else {
++            "System briefing, sir: It is $timeText. Battery at $safeBattery percent, memory usage at $safeRam percent. $cleanEmail"
++        }
++    }
++
++    fun execute(context: Context, kind: ProtocolKind, isFa: Boolean): String {
++        return when (kind) {
++            ProtocolKind.FOCUS -> runFocusProtocol(context, isFa)
++            ProtocolKind.STEALTH -> runStealthProtocol(context, isFa)
++            ProtocolKind.MORNING_BRIEFING -> runMorningBriefing(context, isFa)
++        }
++    }
++
++    private fun runFocusProtocol(context: Context, isFa: Boolean): String {
++        val dndNote = trySetDnd(context, enable = true, isFa = isFa)
++        trySetBrightness(context, level = 70)
++        // Optionally open Termux if installed for quick coding focus
++        val termux = context.packageManager.getLaunchIntentForPackage("com.termux")
++        if (termux != null) {
++            try {
++                termux.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                context.startActivity(termux)
++            } catch (_: Throwable) {}
++        }
++        JarvisSfxEngine.playActionDoneChime()
++        DynamicIslandOverlay.show(
++            context,
++            DynamicIslandOverlay.IslandState.DONE,
++            if (isFa) "پروتکل تمرکز فعال شد" else "Focus Protocol active",
++            isFa
++        )
++        return if (isFa) {
++            "پروتکل تمرکز فعال شد قربان. روشنایی صفحه کاهش یافت.$dndNote"
++        } else {
++            "Focus Protocol engaged, sir. Screen dimmed for concentration.$dndNote"
++        }
++    }
++
++    private fun runStealthProtocol(context: Context, isFa: Boolean): String {
++        try {
++            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
++            am?.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
++            am?.setStreamVolume(AudioManager.STREAM_RING, 0, 0)
++        } catch (_: Throwable) {}
++        trySetBrightness(context, level = 20)
++        tryTurnTorchOff(context)
++        JarvisSfxEngine.isMuted = true
++        DynamicIslandOverlay.show(
++            context,
++            DynamicIslandOverlay.IslandState.DONE,
++            if (isFa) "پروتکل مخفی فعال شد" else "Stealth Protocol active",
++            isFa
++        )
++        return if (isFa) {
++            "پروتکل مخفی فعال شد قربان. صدا قطع، نور صفحه کم و چراغ‌قوه خاموش شد."
++        } else {
++            "Stealth Protocol engaged, sir. Audio muted, display dimmed, and torch extinguished."
++        }
++    }
++
++    private fun runMorningBriefing(context: Context, isFa: Boolean): String {
++        val timeFmt = SimpleDateFormat("HH:mm", Locale.ENGLISH)
++        val nowStr = timeFmt.format(Date())
++        val battery = readBatteryPercent(context)
++        val ramPct = readRamUsedPercent(context)
++        val emailSummary = JarvisNotificationListener.getRecentEmailsSummary(isFa, maxItems = 3)
++        JarvisSfxEngine.playActionDoneChime()
++        return formatSystemBriefing(nowStr, battery, ramPct, emailSummary, isFa)
++    }
++
++    private fun trySetDnd(context: Context, enable: Boolean, isFa: Boolean): String {
++        return try {
++            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return ""
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm.isNotificationPolicyAccessGranted) {
++                nm.setInterruptionFilter(
++                    if (enable) NotificationManager.INTERRUPTION_FILTER_PRIORITY
++                    else NotificationManager.INTERRUPTION_FILTER_ALL
++                )
++                if (isFa) " حالت مزاحم نشوید روشن شد." else " Do Not Disturb enabled."
++            } else {
++                if (isFa) " برای فعال کردن Do Not Disturb مجوز آن را در تنظیمات بدهید."
++                else " Grant Do Not Disturb access if you'd like notifications silenced automatically."
++            }
++        } catch (_: Throwable) {
++            ""
++        }
++    }
++
++    private fun trySetBrightness(context: Context, level: Int) {
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(context)) {
++                return
++            }
++            Settings.System.putInt(
++                context.contentResolver,
++                Settings.System.SCREEN_BRIGHTNESS_MODE,
++                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
++            )
++            Settings.System.putInt(
++                context.contentResolver,
++                Settings.System.SCREEN_BRIGHTNESS,
++                level.coerceIn(10, 255)
++            )
++        } catch (_: Throwable) {}
++    }
++
++    private fun tryTurnTorchOff(context: Context) {
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
++                val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
++                val id = cm.cameraIdList.firstOrNull() ?: return
++                cm.setTorchMode(id, false)
++            }
++        } catch (_: Throwable) {}
++    }
++
++    fun readBatteryPercent(context: Context): Int {
++        return try {
++            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
++            val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
++            if (pct in 0..100) return pct
++            val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
++            val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
++            val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
++            if (level >= 0 && scale > 0) ((level * 100f) / scale).toInt().coerceIn(0, 100) else 100
++        } catch (_: Throwable) {
++            100
++        }
++    }
++
++    fun readRamUsedPercent(context: Context): Int {
++        return try {
++            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
++                ?: return 0
++            val info = android.app.ActivityManager.MemoryInfo()
++            am.getMemoryInfo(info)
++            if (info.totalMem <= 0L) 0
++            else (((info.totalMem - info.availMem) * 100.0) / info.totalMem).toInt().coerceIn(0, 100)
++        } catch (_: Throwable) {
++            0
++        }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/SelfHealingExecutor.kt b/android-app/app/src/main/java/com/sajjad/jarvis/SelfHealingExecutor.kt
+new file mode 100644
+index 00000000..c2c01179
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/SelfHealingExecutor.kt
+@@ -0,0 +1,94 @@
++package com.sajjad.jarvis
++
++import android.view.accessibility.AccessibilityNodeInfo
++import java.util.Locale
++
++/**
++ * Self-Healing Step Loop Executor (v5.1.0).
++ *
++ * - Detects benign transient blockers (Dismiss, Not now, Skip, Allow, بعداً, رد شدن, بستن).
++ * - STRICTLY REFUSES to auto-tap destructive, payment, purchase, delete, or password confirmations!
++ * - Uses smart exponential backoff (250 ms -> 600 ms -> 1100 ms, capped at 3 retries).
++ */
++object SelfHealingExecutor {
++
++    const val MAX_RETRIES = 3
++    private val BACKOFF_SCHEDULE_MS = longArrayOf(250L, 600L, 1_100L)
++
++    private val BENIGN_BLOCKER_LABELS = setOf(
++        "dismiss", "not now", "skip", "close", "no thanks", "maybe later", "allow", "while using the app",
++        "بعداً", "بعدا", "رد شدن", "بستن", "الان نه", "فعلاً نه"
++    )
++
++    private val FORBIDDEN_DANGEROUS_RE = Regex(
++        """(?i)\b(?:pay|purchase|buy|confirm\s+payment|checkout|transfer|delete|remove|uninstall|erase|password|pin|otp|send\s+money)\b|(?:پرداخت|خرید|واریز|حذف|رمز|پاک\s*کردن\s*همه|تایید\s*پرداخت)"""
++    )
++
++    /** Pure-JVM exponential backoff schedule: 250 -> 600 -> 1100 ms. */
++    fun getBackoffDelayMs(attemptIndex: Int): Long {
++        val idx = attemptIndex.coerceIn(0, BACKOFF_SCHEDULE_MS.lastIndex)
++        return BACKOFF_SCHEDULE_MS[idx]
++    }
++
++    /**
++     * Pure-JVM safety classifier: returns true ONLY for benign transient popups,
++     * and ALWAYS false for destructive/payment/password labels.
++     */
++    fun isSafeTransientBlocker(label: String): Boolean {
++        val clean = label
++            .replace('\u200c', ' ')
++            .replace('\u064a', '\u06cc')
++            .replace('\u0643', '\u06a9')
++            .trim()
++            .lowercase(Locale.ROOT)
++        if (clean.isBlank()) return false
++        if (FORBIDDEN_DANGEROUS_RE.containsMatchIn(clean)) return false
++        return BENIGN_BLOCKER_LABELS.contains(clean)
++    }
++
++    /** Attempts to dismiss a single benign popup blocker in the active window. */
++    fun dismissSafeBlockerIfPresent(root: AccessibilityNodeInfo?): Boolean {
++        if (root == null) return false
++        val queue = ArrayDeque<AccessibilityNodeInfo>()
++        queue.add(root)
++        while (queue.isNotEmpty()) {
++            val n = queue.removeFirst()
++            val text = n.text?.toString()?.trim().orEmpty()
++            val desc = n.contentDescription?.toString()?.trim().orEmpty()
++            if ((isSafeTransientBlocker(text) || isSafeTransientBlocker(desc)) &&
++                (n.isClickable || n.parent?.isClickable == true)
++            ) {
++                val target = if (n.isClickable) n else n.parent
++                if (target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) {
++                    return true
++                }
++            }
++            for (i in 0 until n.childCount) {
++                n.getChild(i)?.let { queue.add(it) }
++            }
++        }
++        return false
++    }
++
++    /**
++     * Runs [action] with up to [MAX_RETRIES] retries, dismissing safe popups and
++     * sleeping along the exponential backoff schedule between attempts.
++     */
++    fun runWithSelfHealing(
++        rootProvider: () -> AccessibilityNodeInfo?,
++        action: () -> Boolean
++    ): Boolean {
++        for (attempt in 0 until MAX_RETRIES) {
++            if (action()) return true
++            dismissSafeBlockerIfPresent(rootProvider())
++            if (attempt < MAX_RETRIES - 1) {
++                try {
++                    Thread.sleep(getBackoffDelayMs(attempt))
++                } catch (_: InterruptedException) {
++                    return false
++                }
++            }
++        }
++        return false
++    }
++}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V510IronManTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V510IronManTest.kt
+new file mode 100644
+index 00000000..d50384ff
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V510IronManTest.kt
+@@ -0,0 +1,139 @@
++package com.sajjad.jarvis
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++
++/**
++ * Pure-JVM unit test suite for OpenJarvis v5.1.0 Iron Man Edition.
++ */
++class V510IronManTest {
++
++    @Before
++    fun setUp() {
++        ProactiveCopilotEngine.resetStateForTests()
++        JarvisMemoryStore.clearForTests()
++    }
++
++    @After
++    fun tearDown() {
++        ProactiveCopilotEngine.resetStateForTests()
++        JarvisMemoryStore.clearForTests()
++    }
++
++    @Test
++    fun protocolManager_parsesEnAndFaProtocolsAndFormatsBriefing() {
++        assertEquals(ProtocolManager.ProtocolKind.FOCUS, ProtocolManager.parseProtocolCommand("focus protocol"))
++        assertEquals(ProtocolManager.ProtocolKind.FOCUS, ProtocolManager.parseProtocolCommand("پروتکل تمرکز"))
++        assertEquals(ProtocolManager.ProtocolKind.STEALTH, ProtocolManager.parseProtocolCommand("stealth protocol"))
++        assertEquals(ProtocolManager.ProtocolKind.STEALTH, ProtocolManager.parseProtocolCommand("پروتکل خواب"))
++        assertEquals(ProtocolManager.ProtocolKind.MORNING_BRIEFING, ProtocolManager.parseProtocolCommand("morning briefing"))
++        assertEquals(ProtocolManager.ProtocolKind.MORNING_BRIEFING, ProtocolManager.parseProtocolCommand("گزارش سیستم"))
++        assertNull(ProtocolManager.parseProtocolCommand("open calculator"))
++
++        val brief = ProtocolManager.formatSystemBriefing("08:30", 88, 54, "API key sk-or-v1-1234567890abcdef1234567890abcdef", isFa = false)
++        assertTrue(brief.contains("08:30"))
++        assertTrue(brief.contains("88 percent"))
++        assertFalse(brief.contains("sk-or-v1-1234567890abcdef"))
++        assertTrue(brief.contains("[hidden]"))
++    }
++
++    @Test
++    fun proactiveCopilot_dedupesBatteryAlertsAndRedactsClipboardOffers() {
++        val alert1 = ProactiveCopilotEngine.evaluateBatteryAlert(14, isCharging = false)
++        assertNotNull(alert1)
++        assertNull(ProactiveCopilotEngine.evaluateBatteryAlert(13, isCharging = false))
++        assertNull(ProactiveCopilotEngine.evaluateBatteryAlert(50, isCharging = true))
++        assertNotNull(ProactiveCopilotEngine.evaluateBatteryAlert(15, isCharging = false))
++
++        val codeOffer = ProactiveCopilotEngine.classifyClipboardOffer("NullPointerException: token sk-or-v1-1234567890abcdef1234567890abcdef")
++        assertNotNull(codeOffer)
++        assertEquals(ProactiveCopilotEngine.ClipboardKind.CODE_OR_ERROR, codeOffer!!.kind)
++        assertFalse(codeOffer.redactedPreview.contains("sk-or-v1-1234567890abcdef"))
++
++        val urlOffer = ProactiveCopilotEngine.classifyClipboardOffer("https://github.com/example/repo")
++        assertEquals(ProactiveCopilotEngine.ClipboardKind.URL, urlOffer?.kind)
++
++        val faOffer = ProactiveCopilotEngine.classifyClipboardOffer("سلام حال شما چطوره")
++        assertEquals(ProactiveCopilotEngine.ClipboardKind.FOREIGN_TEXT, faOffer?.kind)
++
++        val gist1 = ProactiveCopilotEngine.formatUrgentNotificationGist("n1", "gmail", "Boss", "OTP: 583920")
++        assertNotNull(gist1)
++        assertFalse(gist1!!.contains("583920"))
++        assertNull(ProactiveCopilotEngine.formatUrgentNotificationGist("n1", "gmail", "Boss", "duplicate"))
++    }
++
++    @Test
++    fun arcReactorOverlay_normalizesRmsAndFormatsDiagnostics() {
++        assertEquals(0f, ArcReactorOverlay.normalizeRmsAmplitude(-10f), 0.001f)
++        assertEquals(0f, ArcReactorOverlay.normalizeRmsAmplitude(Float.NaN), 0.001f)
++        assertEquals(1f, ArcReactorOverlay.normalizeRmsAmplitude(30f), 0.001f)
++        val mid = ArcReactorOverlay.normalizeRmsAmplitude(5f)
++        assertTrue(mid in 0.4f..0.6f)
++
++        assertEquals("BAT 82% • RAM 47% • ONLINE", ArcReactorOverlay.formatDiagnostics(82, 47, "online"))
++        assertEquals("BAT 100% • RAM 0% • IDLE", ArcReactorOverlay.formatDiagnostics(140, -5, "idle"))
++    }
++
++    @Test
++    fun jarvisMemoryStore_remembersRecallsForgetsAndRedactsSecrets() {
++        val remCmd = JarvisMemoryStore.parseMemoryCommand("remember that my coffee order is latte")
++        assertEquals(JarvisMemoryStore.MemoryActionKind.REMEMBER, remCmd?.kind)
++        val remFa = JarvisMemoryStore.parseMemoryCommand("یادت باشه فردا جلسه دارم")
++        assertEquals(JarvisMemoryStore.MemoryActionKind.REMEMBER, remFa?.kind)
++        val recallFa = JarvisMemoryStore.parseMemoryCommand("چی یادت هست درباره جلسه؟")
++        assertEquals(JarvisMemoryStore.MemoryActionKind.RECALL, recallFa?.kind)
++        val forgetEn = JarvisMemoryStore.parseMemoryCommand("forget about coffee")
++        assertEquals(JarvisMemoryStore.MemoryActionKind.FORGET, forgetEn?.kind)
++
++        JarvisMemoryStore.remember("Project token sk-or-v1-1234567890abcdef1234567890abcdef")
++        val hits = JarvisMemoryStore.recall("Project")
++        assertEquals(1, hits.size)
++        assertFalse(hits[0].text.contains("sk-or-v1-1234567890abcdef"))
++        assertTrue(hits[0].text.contains("[hidden]"))
++
++        val ctx = JarvisMemoryStore.buildCompactMemoryContext()
++        assertTrue(ctx.contains("User Local Notes:"))
++        assertEquals(1, JarvisMemoryStore.forget("Project"))
++        assertTrue(JarvisMemoryStore.recall("Project").isEmpty())
++    }
++
++    @Test
++    fun ghostCursorOverlay_normalizesHighlightBounds() {
++        val norm = GhostCursorOverlay.normalizeHighlightBox(300f, 500f, 100f, 200f)
++        assertEquals(100f, norm.left, 0.01f)
++        assertEquals(200f, norm.top, 0.01f)
++        assertEquals(300f, norm.right, 0.01f)
++        assertEquals(500f, norm.bottom, 0.01f)
++
++        val tiny = GhostCursorOverlay.normalizeHighlightBox(50f, 50f, 52f, 52f, minSizePx = 24f)
++        assertEquals(74f, tiny.right, 0.01f)
++        assertEquals(74f, tiny.bottom, 0.01f)
++    }
++
++    @Test
++    fun selfHealingExecutor_filtersBlockersAndUsesExponentialBackoff() {
++        assertTrue(SelfHealingExecutor.isSafeTransientBlocker("Dismiss"))
++        assertTrue(SelfHealingExecutor.isSafeTransientBlocker("Not now"))
++        assertTrue(SelfHealingExecutor.isSafeTransientBlocker("Skip"))
++        assertTrue(SelfHealingExecutor.isSafeTransientBlocker("بعداً"))
++        assertTrue(SelfHealingExecutor.isSafeTransientBlocker("رد شدن"))
++
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("Pay now"))
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("Confirm Payment"))
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("Delete all"))
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("پرداخت"))
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("حذف"))
++        assertFalse(SelfHealingExecutor.isSafeTransientBlocker("Enter password"))
++
++        assertEquals(250L, SelfHealingExecutor.getBackoffDelayMs(0))
++        assertEquals(600L, SelfHealingExecutor.getBackoffDelayMs(1))
++        assertEquals(1_100L, SelfHealingExecutor.getBackoffDelayMs(2))
++        assertEquals(1_100L, SelfHealingExecutor.getBackoffDelayMs(9))
++    }
++}

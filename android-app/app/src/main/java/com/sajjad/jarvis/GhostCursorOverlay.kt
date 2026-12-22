@@ -104,6 +104,59 @@ object GhostCursorOverlay {
         }
     }
 
+    data class HighlightBounds(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    /** Pure-JVM bounds normalizer ensuring valid non-inverted screen rectangles. */
+    fun normalizeHighlightBox(
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        minSizePx: Float = 24f
+    ): HighlightBounds {
+        val l = minOf(left, right)
+        val r = maxOf(left, right)
+        val t = minOf(top, bottom)
+        val b = maxOf(top, bottom)
+        val adjR = if (r - l < minSizePx) l + minSizePx else r
+        val adjB = if (b - t < minSizePx) t + minSizePx else b
+        return HighlightBounds(l, t, adjR, adjB)
+    }
+
+    /** Draws a glowing cyan arc-reactor ring around a target point while explaining it. */
+    fun showHighlightRing(
+        context: Context,
+        x: Float,
+        y: Float,
+        radiusPx: Float = 64f,
+        durationMs: Long = 1_800L,
+        label: String = ""
+    ) {
+        val r = radiusPx.coerceAtLeast(18f)
+        showHighlightBox(context, x - r, y - r, x + r, y + r, durationMs, label, isCircle = true)
+    }
+
+    /** Draws a glowing cyan bracket/box around a target button, error line, or item. */
+    fun showHighlightBox(
+        context: Context,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        durationMs: Long = 1_800L,
+        label: String = "",
+        isCircle: Boolean = false
+    ) {
+        val appCtx = context.applicationContext
+        val box = normalizeHighlightBox(left, top, right, bottom)
+        mainHandler.post {
+            try {
+                val view = ensureAttached(appCtx, useAccessibilityOverlay = true) ?: return@post
+                view.showHighlight(box, durationMs.coerceIn(400L, 6_000L), label.take(36), isCircle)
+            } catch (_: Throwable) {}
+        }
+    }
+
     fun clear() {
         mainHandler.post {
             try {
@@ -238,9 +291,52 @@ object GhostCursorOverlay {
             postDelayed(hideRunnable, totalMs + 30L)
         }
 
+        private var hlBox: HighlightBounds? = null
+        private var hlIsCircle: Boolean = false
+        private var hlLabel: String = ""
+        private val hlPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(230, 0, 229, 255)
+            style = Paint.Style.STROKE
+            strokeWidth = 3f * density
+        }
+        private val hlTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.rgb(224, 242, 254)
+            textSize = 11.5f * density
+            isFakeBoldText = true
+        }
+        private val hlClearRunnable = Runnable {
+            hlBox = null
+            hlLabel = ""
+            invalidate()
+        }
+
+        fun showHighlight(box: HighlightBounds, durationMs: Long, label: String, isCircle: Boolean) {
+            removeCallbacks(hlClearRunnable)
+            hlBox = box
+            hlIsCircle = isCircle
+            hlLabel = label
+            visible = true
+            invalidate()
+            postDelayed(hlClearRunnable, durationMs)
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (!visible) return
+
+            hlBox?.let { b ->
+                if (hlIsCircle) {
+                    val cx = (b.left + b.right) / 2f
+                    val cy = (b.top + b.bottom) / 2f
+                    val rad = (b.right - b.left) / 2f
+                    canvas.drawCircle(cx, cy, rad, hlPaint)
+                } else {
+                    canvas.drawRoundRect(b.left, b.top, b.right, b.bottom, 12f * density, 12f * density, hlPaint)
+                }
+                if (hlLabel.isNotBlank()) {
+                    canvas.drawText(hlLabel, b.left, (b.top - 8f * density).coerceAtLeast(18f * density), hlTextPaint)
+                }
+            }
 
             // Subtle trailing arc during flight
             if (rippleProgress == 0f) {

@@ -708,7 +708,8 @@ class JarvisVoiceService : Service() {
             ACTION_STOP -> {
                 Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
                 proVoiceEngine?.stop()
-                DynamicIslandOverlay.hide()
+                ArcReactorOverlay.hide()
+        DynamicIslandOverlay.hide()
         SpotlightAnswerOverlay.dismiss()
         stopCurrentPlayback()
                 releaseLocks()

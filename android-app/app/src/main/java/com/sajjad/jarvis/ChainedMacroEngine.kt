@@ -220,14 +220,19 @@ object ChainedMacroEngine {
     }
 
     fun tapCameraShutter(context: Context, service: JarvisAccessibilityService): Boolean {
-        val root = service.rootInActiveWindow ?: return false
         val labels = listOf("shutter", "take photo", "take picture", "capture", "دکمه شاتر", "عکس")
-        val target = findClickableByLabelsOrIds(
-            root = root,
-            labels = labels,
-            idFragments = listOf("shutter", "btn_capture", "camera_button", "capture_button")
-        ) ?: return false
-        return tapNodeWithCursor(context, service, target, "Taking photo...")
+        return SelfHealingExecutor.runWithSelfHealing(
+            rootProvider = { service.rootInActiveWindow },
+            action = {
+                val root = service.rootInActiveWindow ?: return@runWithSelfHealing false
+                val target = findClickableByLabelsOrIds(
+                    root = root,
+                    labels = labels,
+                    idFragments = listOf("shutter", "btn_capture", "camera_button", "capture_button")
+                ) ?: return@runWithSelfHealing false
+                tapNodeWithCursor(context, service, target, "Taking photo...")
+            }
+        )
     }
 
     fun tapCalculatorClear(context: Context, service: JarvisAccessibilityService): Boolean {

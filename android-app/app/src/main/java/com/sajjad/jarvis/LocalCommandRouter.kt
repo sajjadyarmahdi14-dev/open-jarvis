@@ -59,6 +59,40 @@ object LocalCommandRouter {
                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
             }
 
+            // 0.05 v5.1.0 Iron Man Edition: Protocols & Local Memory Fast Paths
+            val protocol = ProtocolManager.parseProtocolCommand(clean)
+            if (protocol != null) {
+                val reply = ProtocolManager.execute(context, protocol, isFa)
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "protocol_${protocol.name.lowercase()}", languageHint = if (isFa) "fa" else "en")
+            }
+            val memCmd = JarvisMemoryStore.parseMemoryCommand(clean)
+            if (memCmd != null) {
+                val reply = when (memCmd.kind) {
+                    JarvisMemoryStore.MemoryActionKind.REMEMBER -> {
+                        val saved = JarvisMemoryStore.remember(memCmd.payload, context)
+                        if (isFa) "ذخیره شد قربان: ${saved.text}" else "Remembered, sir: ${saved.text}"
+                    }
+                    JarvisMemoryStore.MemoryActionKind.RECALL -> {
+                        val hits = JarvisMemoryStore.recall(memCmd.payload, context)
+                        if (hits.isEmpty()) {
+                            if (isFa) "موردی در حافظه محلی پیدا نشد قربان." else "Nothing matching that in local memory, sir."
+                        } else {
+                            val joined = hits.take(3).joinToString(" | ") { it.text }
+                            if (isFa) "این موارد یادم هست: $joined" else "Here is what I recall: $joined"
+                        }
+                    }
+                    JarvisMemoryStore.MemoryActionKind.FORGET -> {
+                        val count = JarvisMemoryStore.forget(memCmd.payload, context)
+                        if (count > 0) {
+                            if (isFa) "$count مورد از حافظه محلی پاک شد قربان." else "Removed $count matching item(s) from local memory, sir."
+                        } else {
+                            if (isFa) "مورد مشابهی برای حذف پیدا نشد." else "I didn't find anything matching that to forget."
+                        }
+                    }
+                }
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "local_memory_${memCmd.kind.name.lowercase()}", languageHint = if (isFa) "fa" else "en")
+            }
+
             // 0.1 v4.0.0 Instant Fast Paths: Draw Shape & Email/Notification Summaries
             val drawShape = DrawShapeEngine.parseDrawShapeCommand(clean)
             if (drawShape != null) {

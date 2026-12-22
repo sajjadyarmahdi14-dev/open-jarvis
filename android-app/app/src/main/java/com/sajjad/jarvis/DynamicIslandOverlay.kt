@@ -205,7 +205,7 @@ object DynamicIslandOverlay {
             color = Color.rgb(34, 211, 238)
             style = Paint.Style.STROKE
             strokeWidth = 2.2f * density
-            strokeCap = Paint.StrokeCap.ROUND
+            strokeCap = Paint.Cap.ROUND
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.rgb(241, 245, 249)

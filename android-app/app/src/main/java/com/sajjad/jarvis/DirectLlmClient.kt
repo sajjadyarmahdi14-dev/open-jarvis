@@ -135,6 +135,8 @@ object DirectLlmClient {
             append("Current local date and time ($safeTzId): $dateStr at $timeStr.\n")
             append("Reply directly in the user's language (English or Persian). Keep spoken answers brief, clear, and natural.\n")
             append(JarvisPersona.personaPromptDirective()).append("\n")
+            val memCtx = JarvisMemoryStore.buildCompactMemoryContext()
+            if (memCtx.isNotBlank()) append(memCtx).append("\n")
             append("Never output <thought>, <think>, or internal reasoning tags.")
         }
     }
