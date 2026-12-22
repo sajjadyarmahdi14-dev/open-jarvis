@@ -1,0 +1,504 @@
+package com.sajjad.jarvis
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+
+/**
+ * Interactive Jarvis v5.3.0 Hub Dialog — reachable directly from the main top bar.
+ *
+ * Exposes live interactive controls for EVERY v4.0–v5.3 feature:
+ * 1. Always-On Permissions + Eye toggle
+ * 2. Multi-Key API Pool (Add / Remove / Provider / Status / Latency)
+ * 3. Live Overlays & SFX (Dynamic Island, Arc-Reactor, SFX Mute, Spotlight Preview)
+ * 4. One-Tap Protocols (Focus, Stealth, Morning Briefing)
+ * 5. Wake-on-LAN PC Profile (MAC, Broadcast IP, Save, Wake Now)
+ * 6. Local Long-Term Memory (Add, List, Delete)
+ */
+@Composable
+fun JarvisHubDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scroll = rememberScrollState()
+
+    val accOn = JarvisAccessibilityService.instance != null
+    val overlayOn = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    val micOn = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    val notifOn = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+    val camOn = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    var alwaysOnEye by remember { mutableStateOf(AlwaysOnScreenContext.isAlwaysOnEyeEnabled) }
+    var islandEnabled by remember { mutableStateOf(DynamicIslandOverlay.getCurrentState() != DynamicIslandOverlay.IslandState.IDLE) }
+    var reactorEnabled by remember { mutableStateOf(false) }
+    var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
+    var hubStatusBanner by remember { mutableStateOf<String?>(null) }
+
+    // Multi-Key Pool state
+    var poolKeys by remember { mutableStateOf(ApiKeyPool.listKeys(context)) }
+    var newKeyProvider by remember { mutableStateOf("google_ai") }
+    var newKeyLabel by remember { mutableStateOf("") }
+    var newKeyValue by remember { mutableStateOf("") }
+
+    // Wake-on-LAN state
+    val initialWol = remember { WakeOnLanHelper.loadProfile(context) }
+    var wolMac by remember { mutableStateOf(initialWol?.macAddress ?: "") }
+    var wolBroadcast by remember { mutableStateOf(initialWol?.broadcastIp ?: WakeOnLanHelper.DEFAULT_BROADCAST_IP) }
+
+    // Local Memory state
+    var memoryItems by remember { mutableStateOf(JarvisMemoryStore.recall("", context)) }
+    var newMemoryText by remember { mutableStateOf("") }
+
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = Color(0xFF00E5FF),
+        unfocusedBorderColor = Color(0xFF28415E),
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        focusedLabelColor = Color(0xFF00E5FF),
+        unfocusedLabelColor = Color(0xFF8CA4BE)
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF0B1422),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "J.A.R.V.I.S. Control Hub",
+                    color = Color(0xFF00E5FF),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "v5.3.0",
+                    color = Color(0xFF2EE59D),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 500.dp)
+                    .verticalScroll(scroll),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                hubStatusBanner?.let { banner ->
+                    Text(
+                        text = banner,
+                        color = Color(0xFF2EE59D),
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF102A28), RoundedCornerShape(8.dp))
+                            .padding(8.dp)
+                    )
+                }
+
+                // 1. Live Overlays & SFX Controls
+                HubSectionCard("Live Overlays & SFX") {
+                    HubSwitchRow("Dynamic Island Pill", islandEnabled) { enabled ->
+                        islandEnabled = enabled
+                        if (enabled) {
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.LISTENING, "Island Live • v5.3.0")
+                        } else {
+                            DynamicIslandOverlay.hide()
+                        }
+                    }
+                    HubSwitchRow("Arc-Reactor Ring + Diagnostics", reactorEnabled) { enabled ->
+                        reactorEnabled = enabled
+                        if (enabled) {
+                            ArcReactorOverlay.show(context, showDiagnostics = true, status = "V5.3.0")
+                        } else {
+                            ArcReactorOverlay.hide()
+                        }
+                    }
+                    HubSwitchRow("Mute Jarvis Chimes (SFX)", sfxMuted) { muted ->
+                        sfxMuted = muted
+                        JarvisSfxEngine.isMuted = muted
+                        if (!muted) JarvisSfxEngine.playActionDoneChime()
+                    }
+                    Button(
+                        onClick = {
+                            JarvisSfxEngine.playActionDoneChime()
+                            SpotlightAnswerOverlay.show(
+                                context = context,
+                                question = "What's new in OpenJarvis v5.3.0?",
+                                answer = "All v4.0–v5.3 features are now live: Dynamic Island, Arc-Reactor HUD, Multi-Key Pool, Protocols, Wake-on-LAN, Local Memory, and Swarm Orchestrator."
+                            )
+                            hubStatusBanner = "Spotlight Answer Card displayed over screen."
+                        },
+                        modifier = Modifier.fillMaxWidth().height(36.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E7490)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Preview Spotlight Card", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                // 2. Quick Protocols
+                HubSectionCard("Quick Protocols") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ProtocolChip("Focus", Modifier.weight(1f)) {
+                            hubStatusBanner = ProtocolManager.execute(context, ProtocolManager.ProtocolKind.FOCUS, isFa = false)
+                        }
+                        ProtocolChip("Stealth", Modifier.weight(1f)) {
+                            hubStatusBanner = ProtocolManager.execute(context, ProtocolManager.ProtocolKind.STEALTH, isFa = false)
+                            sfxMuted = JarvisSfxEngine.isMuted
+                        }
+                        ProtocolChip("Briefing", Modifier.weight(1f)) {
+                            val report = ProtocolManager.execute(context, ProtocolManager.ProtocolKind.MORNING_BRIEFING, isFa = false)
+                            hubStatusBanner = report
+                            SpotlightAnswerOverlay.show(context, "Morning Briefing", report)
+                        }
+                    }
+                }
+
+                // 3. Multi-Key API Pool (Full Add/Remove Form)
+                HubSectionCard("Multi-Key API Pool (${poolKeys.size} saved)") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf("google_ai" to "Google", "openrouter" to "OR", "groq" to "Groq", "custom" to "Custom").forEach { (id, label) ->
+                            val selected = newKeyProvider == id
+                            Button(
+                                onClick = { newKeyProvider = id },
+                                modifier = Modifier.weight(1f).height(30.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selected) Color(0xFF00E5FF) else Color(0xFF15263B)
+                                ),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color(0xFF04101B) else Color(0xFFB7CAE0),
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = newKeyLabel,
+                        onValueChange = { newKeyLabel = it },
+                        label = { Text("Label (e.g. Fast Key #1)", fontSize = 10.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newKeyValue,
+                        onValueChange = { newKeyValue = it },
+                        label = { Text("API Key", fontSize = 10.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = newKeyValue.trim()
+                            if (trimmed.isNotEmpty()) {
+                                ApiKeyPool.addKey(
+                                    provider = newKeyProvider,
+                                    label = newKeyLabel.trim().ifBlank { "$newKeyProvider key" },
+                                    apiKey = trimmed,
+                                    context = context
+                                )
+                                poolKeys = ApiKeyPool.listKeys(context)
+                                newKeyLabel = ""
+                                newKeyValue = ""
+                                JarvisSfxEngine.playActionDoneChime()
+                                hubStatusBanner = "Added API key to pool (${poolKeys.size} total)."
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(34.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("+ Add Key to Pool", color = Color(0xFF04101B), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    poolKeys.forEach { entry ->
+                        val masked = if (entry.apiKey.length > 8) "${entry.apiKey.take(4)}…${entry.apiKey.takeLast(4)}" else "••••"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0F1D30), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("${entry.label} (${entry.provider})", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("$masked • ${entry.statusBadge()} • ${entry.avgLatencyMs}ms", color = if (entry.isHealthy()) Color(0xFF2EE59D) else Color(0xFFFFB74D), fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                            }
+                            TextButton(onClick = {
+                                ApiKeyPool.removeKey(entry.id, context)
+                                poolKeys = ApiKeyPool.listKeys(context)
+                            }) {
+                                Text("×", color = Color(0xFFF87171), fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                // 4. Wake-on-LAN PC Profile
+                HubSectionCard("Wake-on-LAN PC Control") {
+                    OutlinedTextField(
+                        value = wolMac,
+                        onValueChange = { wolMac = it },
+                        label = { Text("MAC (AA:BB:CC:DD:EE:FF)", fontSize = 10.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = wolBroadcast,
+                        onValueChange = { wolBroadcast = it },
+                        label = { Text("Broadcast IP", fontSize = 10.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (WakeOnLanHelper.isValidMac(wolMac)) {
+                                    WakeOnLanHelper.saveProfile(context, WakeOnLanHelper.PcProfile(wolMac.trim(), wolBroadcast.trim()))
+                                    hubStatusBanner = "Saved PC profile: ${wolMac.trim()}"
+                                } else {
+                                    hubStatusBanner = "Invalid MAC format (use AA:BB:CC:DD:EE:FF)."
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(34.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Save PC", color = Color.White, fontSize = 11.sp)
+                        }
+                        Button(
+                            onClick = {
+                                val prof = WakeOnLanHelper.loadProfile(context)
+                                    ?: if (WakeOnLanHelper.isValidMac(wolMac)) WakeOnLanHelper.PcProfile(wolMac.trim(), wolBroadcast.trim()) else null
+                                if (prof != null) {
+                                    val sent = WakeOnLanHelper.sendMagicPacket(prof)
+                                    hubStatusBanner = if (sent) "Wake-on-LAN packet sent!" else "Failed to send UDP packet."
+                                } else {
+                                    hubStatusBanner = "Enter a valid MAC address first."
+                                }
+                            },
+                            modifier = Modifier.weight(1f).height(34.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Wake PC", color = Color(0xFF04101B), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                // 5. Local Long-Term Memory
+                HubSectionCard("Local Memory (${memoryItems.size})") {
+                    OutlinedTextField(
+                        value = newMemoryText,
+                        onValueChange = { newMemoryText = it },
+                        label = { Text("Note to remember locally", fontSize = 10.sp) },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Button(
+                        onClick = {
+                            if (newMemoryText.trim().isNotEmpty()) {
+                                JarvisMemoryStore.remember(newMemoryText.trim(), context)
+                                memoryItems = JarvisMemoryStore.recall("", context)
+                                newMemoryText = ""
+                                hubStatusBanner = "Saved to local encrypted memory."
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(34.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Save Memory", color = Color.White, fontSize = 11.sp)
+                    }
+                    memoryItems.take(5).forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF0F1D30), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(item.text, color = Color(0xFFE2E8F0), fontSize = 10.sp, modifier = Modifier.weight(1f))
+                            TextButton(onClick = {
+                                JarvisMemoryStore.forget(item.text, context)
+                                memoryItems = JarvisMemoryStore.recall("", context)
+                            }) {
+                                Text("×", color = Color(0xFFF87171), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                // 6. Always-On Permissions Quick Check
+                HubSectionCard("Always-On Permissions") {
+                    HubSwitchRow("Always-On Screen Eye", alwaysOnEye) {
+                        alwaysOnEye = it
+                        AlwaysOnScreenContext.isAlwaysOnEyeEnabled = it
+                    }
+                    HubPermRow("Accessibility", accOn) { openHubSettings(context, Settings.ACTION_ACCESSIBILITY_SETTINGS) }
+                    HubPermRow("Overlay (Island / Arc-Reactor)", overlayOn) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            openHubSettings(context, Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                        }
+                    }
+                    HubPermRow("Microphone", micOn) {
+                        openHubSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    }
+                    HubPermRow("Notifications (Email Reader)", notifOn) {
+                        openHubSettings(context, Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    }
+                    HubPermRow("Camera", camOn) {
+                        openHubSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close", color = Color(0xFF00E5FF), fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun HubSectionCard(title: String, content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF102036), RoundedCornerShape(10.dp))
+            .border(1.dp, Color(0xFF1F3854), RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(text = title, color = Color(0xFF00E5FF), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+        content()
+    }
+}
+
+@Composable
+private fun HubSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = label, color = Color.White, fontSize = 11.sp)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun ProtocolChip(label: String, modifier: Modifier, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        modifier = modifier.height(34.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15314F)),
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Text(text = label, color = Color(0xFF7DD3FC), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun HubPermRow(label: String, granted: Boolean, onGrant: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, color = Color.White, fontSize = 10.5.sp)
+            Text(
+                text = if (granted) "● Granted" else "○ Needs setup",
+                color = if (granted) Color(0xFF2EE59D) else Color(0xFFFFB74D),
+                fontSize = 9.5.sp
+            )
+        }
+        if (!granted) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Button(
+                onClick = onGrant,
+                modifier = Modifier.height(28.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text("Grant", color = Color(0xFF04101B), fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+private fun openHubSettings(context: Context, action: String, data: Uri? = null) {
+    try {
+        val intent = Intent(action).apply {
+            if (data != null) this.data = data
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: Throwable) {}
+}

@@ -59,6 +59,17 @@ object LocalCommandRouter {
                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
             }
 
+            // 0.01 v5.3.0 Live Swarm Status Feedback on Dynamic Island
+            val activeAgents = JarvisSwarmOrchestrator.selectAgents(clean)
+            if (activeAgents.size > 1) {
+                DynamicIslandOverlay.show(
+                    context,
+                    DynamicIslandOverlay.IslandState.WORKING,
+                    JarvisSwarmOrchestrator.formatStatusLabel(activeAgents.size, isFa),
+                    isFa
+                )
+            }
+
             // 0.02 v5.2.0 Wake-on-LAN PC Control
             if (WakeOnLanHelper.isWakePcCommand(clean)) {
                 val profile = WakeOnLanHelper.loadProfile(context)

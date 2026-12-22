@@ -57,6 +57,13 @@ object DirectLlmClient {
     }
 
     /** Pre-warms the OkHttp client pool in the background for snappier first-token latency. */
+    /** Resolves fastest healthy API key from ApiKeyPool for the requested provider (falls back to provided key). */
+    fun resolveFastestPoolKey(provider: String, fallbackKey: String): Pair<String?, String> {
+        val ranked = ApiKeyPool.getRankedHealthyKeys(providerFilter = provider)
+        val best = ranked.firstOrNull()
+        return if (best != null && best.apiKey.isNotBlank()) best.id to best.apiKey else null to fallbackKey
+    }
+
     fun preWarmConnectionPool() {
         try {
             httpClient.dispatcher.maxRequestsPerHost = 8

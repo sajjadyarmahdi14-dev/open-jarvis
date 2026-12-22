@@ -242,6 +242,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
         setContent {
             JarvisTheme {
                 var showSettings by remember { mutableStateOf(false) }
+                var showJarvisHub by remember { mutableStateOf(false) }
 
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -271,6 +272,28 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                 onToggleTtsMute = { toggleTtsMute() },
                                 onOpenSettings = { showSettings = true }
                             )
+
+                            // Visible top-level Jarvis v5.3.0 Control Hub launcher
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { showJarvisHub = true },
+                                    modifier = Modifier.weight(1f).height(36.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E334B))
+                                ) {
+                                    Text(
+                                        text = "⚡ OpenJarvis v5.3 Hub",
+                                        color = CyanNeon,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
 
                             // Animated Voice Orb & Real-Time Status Indicator
                             JarvisVoiceOrbSection(
@@ -327,6 +350,10 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                         }
 
                         // Native Settings Screen Dialog
+                        if (showJarvisHub) {
+                            JarvisHubDialog(onDismiss = { showJarvisHub = false })
+                        }
+
                         if (showSettings) {
                             JarvisSettingsDialog(
                                 currentUrl = serverUrlState.value,
@@ -1292,6 +1319,17 @@ private fun JarvisTopBar(
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 1.sp
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "v5.3.0",
+                        color = GreenActive,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .background(Color(0xFF0E2A22), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Box(

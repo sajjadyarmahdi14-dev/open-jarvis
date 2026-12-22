@@ -572,6 +572,15 @@ class JarvisVoiceService : Service() {
         }
     }
 
+    private val copilotClipListener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return@OnPrimaryClipChangedListener
+            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(applicationContext)?.toString().orEmpty()
+            val offer = ProactiveCopilotEngine.classifyClipboardOffer(text) ?: return@OnPrimaryClipChangedListener
+            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.WORKING, offer.suggestionLabel)
+        } catch (_: Throwable) {}
+    }
+
     private val batteryWatchdogReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_BATTERY_CHANGED) {
@@ -582,6 +591,12 @@ class JarvisVoiceService : Service() {
                 val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
                 val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
                 ProactiveWatchdog.evaluateBatteryIntent(applicationContext, pct, isCharging, tempTenths)
+                if (pct in 0..100) {
+                    val lowAlert = ProactiveCopilotEngine.evaluateBatteryAlert(pct, isCharging)
+                    if (lowAlert != null) {
+                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Battery $pct%")
+                    }
+                }
             }
         }
     }
@@ -614,6 +629,11 @@ class JarvisVoiceService : Service() {
         acquireLocks(this)
         createNotificationChannel()
         initSpeechQueue()
+        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE)
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.addPrimaryClipChangedListener(copilotClipListener)
+        } catch (_: Throwable) {}
         // v2.9.0: Pre-initialize native Android TextToSpeech for zero cold-start delay
         scope.launch { ensureFallbackTtsReady() }
         if (ServerConfig.isStandaloneMode(applicationContext)) {
@@ -708,10 +728,7 @@ class JarvisVoiceService : Service() {
             ACTION_STOP -> {
                 Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
                 proVoiceEngine?.stop()
-                ArcReactorOverlay.hide()
-        DynamicIslandOverlay.hide()
-        SpotlightAnswerOverlay.dismiss()
-        stopCurrentPlayback()
+                stopCurrentPlayback()
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -3530,6 +3547,13 @@ class JarvisVoiceService : Service() {
                 am?.unregisterAudioDeviceCallback(cb)
             }
         } catch (_: Exception) {}
+        ArcReactorOverlay.hide()
+        DynamicIslandOverlay.hide()
+        SpotlightAnswerOverlay.dismiss()
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.removePrimaryClipChangedListener(copilotClipListener)
+        } catch (_: Throwable) {}
         ProactiveWatchdog.stopVpsWatchdogLoop()
         speechPipeline?.stop()
         proVoiceEngine?.stop()
@@ -3658,6 +3682,8 @@ class JarvisVoiceService : Service() {
             return
         }
         val isFa = isPersianOrArabic(goal)
+        val selectedAgents = JarvisSwarmOrchestrator.selectAgents(goal)
+        val swarmLabel = JarvisSwarmOrchestrator.formatStatusLabel(selectedAgents.size, isFa)
         DynamicIslandOverlay.onStopRequested = {
             triggerHardStop(speakAck = false)
             SpotlightAnswerOverlay.dismiss()
@@ -3666,7 +3692,7 @@ class JarvisVoiceService : Service() {
         DynamicIslandOverlay.show(
             applicationContext,
             DynamicIslandOverlay.IslandState.WORKING,
-            if (isFa) "در حال بررسی صفحه..." else "Checking screen...",
+            swarmLabel,
             isFa
         )
         scope.launch(Dispatchers.IO) {
