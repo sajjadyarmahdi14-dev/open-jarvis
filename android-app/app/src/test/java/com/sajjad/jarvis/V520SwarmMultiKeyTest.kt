@@ -67,7 +67,7 @@ class V520SwarmMultiKeyTest {
         val after429 = ApiKeyPool.getRankedHealthyKeys(nowMs = 2_000L)
         assertEquals(1, after429.size)
         assertEquals("k1", after429[0].id)
-        assertEquals("COOLDOWN", ApiKeyPool.listKeys().first { it.id == "k2" }.statusBadge(2_000L))
+        assertTrue(ApiKeyPool.listKeys().first { it.id == "k2" }.statusBadge(2_000L).startsWith("COOLDOWN"))
 
         // After cooldown expires -> both healthy
         assertEquals(2, ApiKeyPool.getRankedHealthyKeys(nowMs = 35_000L).size)

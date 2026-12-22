@@ -32,6 +32,25 @@ object UnifiedAgentBrain {
 
     const val MAX_STEPS = 12
 
+    // Live Vision Proof Metadata (v6.3.0)
+    @Volatile var lastPackage: String = ""
+    @Volatile var lastNodeCount: Int = 0
+    @Volatile var lastShotTimestampMs: Long = 0L
+    @Volatile var lastShotBytes: Int = 0
+    @Volatile var lastShotError: String = ""
+
+    fun formatVisionStatusBadge(accessibilityConnected: Boolean): String {
+        if (!accessibilityConnected) return "EYE OFF · Tap to enable"
+        val nodes = lastNodeCount
+        return if (lastShotBytes > 0 && lastShotError.isBlank()) {
+            val kb = ((lastShotBytes + 512) / 1024).coerceAtLeast(1)
+            "EYE ON · $nodes nodes · IMG ${kb}KB"
+        } else {
+            "EYE TEXT · $nodes nodes"
+        }
+    }
+
+
     private val VISUAL_APP_KEYWORDS = listOf(
         "camera", "gallery", "photos", "instagram", "tiktok", "youtube",
         "video", "editor", "capcut", "snapseed", "lightroom", "game", "maps"
@@ -544,40 +563,92 @@ object UnifiedAgentBrain {
             val screenJson = readRedactedScreenJson(context)
             val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
 
-            // Pick fastest healthy key from ApiKeyPool when configured
-            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
-            val ranked = ApiKeyPool.getRankedHealthyKeys()
-            val activeCfg = if (ranked.isNotEmpty()) {
-                val best = ranked.first()
-                baseCfg.copy(provider = best.provider, apiKey = best.apiKey)
-            } else {
-                baseCfg
-            }
-
-            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
+            // Capture live redacted screen context metadata for visible Eye Proof badge
             val latestEntry = AlwaysOnScreenContext.getLatest()
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
-            val screenshotB64 = if (shouldAttachPixelVision(nodeCount, latestEntry?.packageName.orEmpty(), goal)) {
-                JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+            lastPackage = latestEntry?.packageName.orEmpty()
+            lastNodeCount = nodeCount
+
+            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
+            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal)
+            val screenshotB64 = if (wantsShot) {
+                val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+                if (!b64.isNullOrBlank()) {
+                    lastShotTimestampMs = System.currentTimeMillis()
+                    lastShotBytes = (b64.length * 3) / 4
+                    lastShotError = ""
+                } else {
+                    lastShotError = if (JarvisAccessibilityService.instance == null) "Accessibility off" else "Screenshot unavailable"
+                }
+                b64
             } else {
                 null
             }
 
-            val startMs = System.currentTimeMillis()
-            val result = DirectLlmClient.completeVisionJson(
-                prompt = prompt,
-                screenshotBase64Jpeg = screenshotB64,
-                config = activeCfg,
-                allowTextOnlyFallback = true
-            )
-            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
-
-            if (!result.ok) {
-                if (ranked.isNotEmpty()) {
-                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = result.httpCode, context = context)
+            // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
+            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+            val ranked = ApiKeyPool.getRankedHealthyKeys()
+            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
+                ranked.map { entry ->
+                    entry to baseCfg.copy(
+                        provider = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey),
+                        apiKey = entry.apiKey,
+                        model = DirectLlmClient.defaultModelForProvider(entry.provider),
+                        customBaseUrl = entry.baseUrl.ifBlank { baseCfg.customBaseUrl }
+                    )
                 }
-                val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
-                if (step == 0 && NetworkMonitor.isNetworkDropError(errMsg) && onNetworkDrop != null) {
+            } else {
+                listOf(null to baseCfg)
+            }
+
+            var result: DirectLlmClient.LlmResult? = null
+            var winningEntry: ApiKeyPool.KeyEntry? = null
+            var winningLatencyMs = 0L
+            var allNetworkDrop = true
+
+            for ((entry, candidateCfg) in candidates) {
+                val modelQueue = listOf(candidateCfg.model) +
+                    DirectLlmClient.fallbackChatModelsForProvider(candidateCfg.provider)
+                        .filterNot { it.equals(candidateCfg.model, ignoreCase = true) }
+
+                var succeededOnKey = false
+                for (tryModel in modelQueue) {
+                    val tryCfg = candidateCfg.copy(model = tryModel)
+                    val startMs = System.currentTimeMillis()
+                    val r = DirectLlmClient.completeVisionJson(
+                        prompt = prompt,
+                        screenshotBase64Jpeg = screenshotB64,
+                        config = tryCfg,
+                        allowTextOnlyFallback = true
+                    )
+                    val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    result = r
+                    if (r.ok) {
+                        winningEntry = entry
+                        winningLatencyMs = latencyMs
+                        allNetworkDrop = false
+                        succeededOnKey = true
+                        break
+                    }
+                    val kind = DirectLlmClient.classifyError(r.httpCode, r.errorMessage)
+                    if (kind != DirectLlmClient.PoolErrorKind.NETWORK_DROP) {
+                        allNetworkDrop = false
+                    }
+                    if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
+                        continue
+                    }
+                    if (entry != null) {
+                        ApiKeyPool.recordFailure(id = entry.id, httpCode = r.httpCode, context = context)
+                    }
+                    break
+                }
+                if (succeededOnKey) break
+            }
+
+            val finalRes = result
+            if (finalRes == null || !finalRes.ok) {
+                val errMsg = stripRawActionTags(finalRes?.errorMessage ?: "Unable to reach AI provider.")
+                if (step == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(errMsg)) && onNetworkDrop != null) {
                     onNetworkDrop(errMsg)
                     return AgentDecision(reply = "", action = "none", done = true)
                 }
@@ -585,11 +656,12 @@ object UnifiedAgentBrain {
                 return AgentDecision(reply = errMsg, action = "none", done = true)
             }
 
-            if (ranked.isNotEmpty()) {
-                ApiKeyPool.recordSuccess(id = ranked.first().id, latencyMs = latencyMs, context = context)
+            if (winningEntry != null) {
+                ApiKeyPool.recordSuccess(id = winningEntry.id, latencyMs = winningLatencyMs, context = context)
             }
+            val resultOkText = finalRes.text
 
-            val decision = parseResponse(result.text)
+            val decision = parseResponse(resultOkText)
             lastDecision = decision
             val safeReply = stripRawActionTags(decision.reply)
             if (safeReply.isNotBlank()) {

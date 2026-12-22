@@ -37,13 +37,22 @@ object ApiKeyPool {
         val avgLatencyMs: Long = 800L,
         val successCount: Int = 0,
         val failureCount: Int = 0,
-        val cooldownUntilMs: Long = 0L
+        val cooldownUntilMs: Long = 0L,
+        val lastErrorCode: Int = 0,
+        val lastErrorMsg: String = "",
+        val lastModel: String = "",
+        val lastTestedAtMs: Long = 0L
     ) {
         fun isHealthy(nowMs: Long = System.currentTimeMillis()): Boolean =
-            apiKey.isNotBlank() && nowMs >= cooldownUntilMs
+            apiKey.isNotBlank() && nowMs >= cooldownUntilMs && lastErrorCode != 401 && lastErrorCode != 403
 
-        fun statusBadge(nowMs: Long = System.currentTimeMillis()): String =
-            if (isHealthy(nowMs)) "READY" else "COOLDOWN"
+        fun statusBadge(nowMs: Long = System.currentTimeMillis()): String = when {
+            lastErrorCode == 401 || lastErrorCode == 403 -> "ERROR $lastErrorCode"
+            lastErrorCode == 404 -> "MODEL 404"
+            nowMs < cooldownUntilMs -> if (lastErrorCode == 429) "COOLDOWN 429" else "COOLDOWN"
+            isHealthy(nowMs) -> "READY"
+            else -> "ERROR"
+        }
     }
 
     private val pool = mutableListOf<KeyEntry>()
@@ -58,7 +67,7 @@ object ApiKeyPool {
         id: String = UUID.randomUUID().toString()
     ): KeyEntry {
         val cleanKey = apiKey.trim()
-        val cleanProvider = provider.trim().lowercase(Locale.ROOT).ifBlank { "google_ai" }
+        val cleanProvider = DirectLlmClient.resolveProvider(provider, cleanKey)
         val entry = KeyEntry(
             id = id,
             provider = cleanProvider,
@@ -114,8 +123,49 @@ object ApiKeyPool {
         val shouldCooldown = httpCode == 429 || httpCode >= 500 || httpCode == 0
         pool[idx] = cur.copy(
             failureCount = cur.failureCount + 1,
-            cooldownUntilMs = if (shouldCooldown) nowMs + cooldownMs.coerceAtLeast(1_000L) else cur.cooldownUntilMs
+            cooldownUntilMs = if (shouldCooldown) nowMs + cooldownMs.coerceAtLeast(1_000L) else cur.cooldownUntilMs,
+            lastErrorCode = httpCode,
+            lastTestedAtMs = nowMs
         )
+        context?.let { persist(it) }
+    }
+
+
+    @Synchronized
+    fun recordProbeResult(
+        id: String,
+        ok: Boolean,
+        httpCode: Int,
+        model: String,
+        latencyMs: Long,
+        errorMsg: String,
+        nowMs: Long = System.currentTimeMillis(),
+        context: Context? = null
+    ) {
+        val idx = pool.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val cur = pool[idx]
+        pool[idx] = if (ok) {
+            cur.copy(
+                avgLatencyMs = latencyMs.coerceAtLeast(1L),
+                successCount = cur.successCount + 1,
+                cooldownUntilMs = 0L,
+                lastErrorCode = 0,
+                lastErrorMsg = "",
+                lastModel = model,
+                lastTestedAtMs = nowMs
+            )
+        } else {
+            val shouldCooldown = httpCode == 429 || httpCode >= 500 || httpCode == 0
+            cur.copy(
+                failureCount = cur.failureCount + 1,
+                cooldownUntilMs = if (shouldCooldown) nowMs + DEFAULT_COOLDOWN_MS else cur.cooldownUntilMs,
+                lastErrorCode = httpCode,
+                lastErrorMsg = errorMsg.take(140),
+                lastModel = model,
+                lastTestedAtMs = nowMs
+            )
+        }
         context?.let { persist(it) }
     }
 
@@ -198,7 +248,11 @@ object ApiKeyPool {
                         avgLatencyMs = o.optLong("avgLatencyMs", 800L),
                         successCount = o.optInt("successCount", 0),
                         failureCount = o.optInt("failureCount", 0),
-                        cooldownUntilMs = o.optLong("cooldownUntilMs", 0L)
+                        cooldownUntilMs = o.optLong("cooldownUntilMs", 0L),
+                        lastErrorCode = o.optInt("lastErrorCode", 0),
+                        lastErrorMsg = o.optString("lastErrorMsg", ""),
+                        lastModel = o.optString("lastModel", ""),
+                        lastTestedAtMs = o.optLong("lastTestedAtMs", 0L)
                     )
                 )
             }
@@ -220,6 +274,10 @@ object ApiKeyPool {
                         .put("successCount", e.successCount)
                         .put("failureCount", e.failureCount)
                         .put("cooldownUntilMs", e.cooldownUntilMs)
+                        .put("lastErrorCode", e.lastErrorCode)
+                        .put("lastErrorMsg", e.lastErrorMsg)
+                        .put("lastModel", e.lastModel)
+                        .put("lastTestedAtMs", e.lastTestedAtMs)
                 )
             }
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

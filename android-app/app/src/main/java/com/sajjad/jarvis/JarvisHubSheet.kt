@@ -34,6 +34,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -60,6 +64,8 @@ import androidx.core.content.ContextCompat
 fun JarvisHubDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var testingKeyId by remember { mutableStateOf<String?>(null) }
 
     val accOn = JarvisAccessibilityService.instance != null
     val overlayOn = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
@@ -113,7 +119,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Ready",
+                    text = UnifiedAgentBrain.formatVisionStatusBadge(accOn),
                     color = Color(0xFF2EE59D),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -280,6 +286,43 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("${entry.label} (${entry.provider})", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                                 Text("$masked • ${entry.statusBadge()} • ${entry.avgLatencyMs}ms", color = if (entry.isHealthy()) Color(0xFF2EE59D) else Color(0xFFFFB74D), fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                                if (entry.lastModel.isNotBlank() || entry.lastErrorMsg.isNotBlank()) {
+                                    val detail = if (entry.lastErrorCode != 0) "HTTP ${entry.lastErrorCode} • ${entry.lastModel} • ${entry.lastErrorMsg}" else "OK • ${entry.lastModel}"
+                                    Text(detail.take(72), color = if (entry.lastErrorCode == 0) Color(0xFF8CE9C0) else Color(0xFFFCA5A5), fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                            TextButton(
+                                enabled = testingKeyId != entry.id,
+                                onClick = {
+                                    testingKeyId = entry.id
+                                    scope.launch {
+                                        val probe = withContext(Dispatchers.IO) {
+                                            DirectLlmClient.probeKeyConnection(
+                                                provider = entry.provider,
+                                                apiKey = entry.apiKey,
+                                                baseUrl = entry.baseUrl
+                                            )
+                                        }
+                                        ApiKeyPool.recordProbeResult(
+                                            id = entry.id,
+                                            ok = probe.ok,
+                                            httpCode = probe.httpCode,
+                                            model = probe.model,
+                                            latencyMs = probe.latencyMs,
+                                            errorMsg = probe.errorMessage,
+                                            context = context
+                                        )
+                                        poolKeys = ApiKeyPool.listKeys(context)
+                                        testingKeyId = null
+                                        hubStatusBanner = if (probe.ok) {
+                                            "OK • ${probe.provider} • ${probe.model} • ${probe.latencyMs}ms"
+                                        } else {
+                                            "HTTP ${probe.httpCode} • ${probe.model} • ${probe.latencyMs}ms • ${probe.errorMessage.take(60)}"
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(if (testingKeyId == entry.id) "..." else "Test", color = Color(0xFF00E5FF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                             TextButton(onClick = {
                                 ApiKeyPool.removeKey(entry.id, context)

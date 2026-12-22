@@ -1,0 +1,741 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 7db0f9ec..ed100017 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 64
+-        versionName = "6.2.0"
++        versionCode = 65
++        versionName = "6.3.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+index fe19e751..5bdb9b5a 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+@@ -37,13 +37,22 @@ object ApiKeyPool {
+         val avgLatencyMs: Long = 800L,
+         val successCount: Int = 0,
+         val failureCount: Int = 0,
+-        val cooldownUntilMs: Long = 0L
++        val cooldownUntilMs: Long = 0L,
++        val lastErrorCode: Int = 0,
++        val lastErrorMsg: String = "",
++        val lastModel: String = "",
++        val lastTestedAtMs: Long = 0L
+     ) {
+         fun isHealthy(nowMs: Long = System.currentTimeMillis()): Boolean =
+-            apiKey.isNotBlank() && nowMs >= cooldownUntilMs
++            apiKey.isNotBlank() && nowMs >= cooldownUntilMs && lastErrorCode != 401 && lastErrorCode != 403
+ 
+-        fun statusBadge(nowMs: Long = System.currentTimeMillis()): String =
+-            if (isHealthy(nowMs)) "READY" else "COOLDOWN"
++        fun statusBadge(nowMs: Long = System.currentTimeMillis()): String = when {
++            lastErrorCode == 401 || lastErrorCode == 403 -> "ERROR $lastErrorCode"
++            lastErrorCode == 404 -> "MODEL 404"
++            nowMs < cooldownUntilMs -> if (lastErrorCode == 429) "COOLDOWN 429" else "COOLDOWN"
++            isHealthy(nowMs) -> "READY"
++            else -> "ERROR"
++        }
+     }
+ 
+     private val pool = mutableListOf<KeyEntry>()
+@@ -58,7 +67,7 @@ object ApiKeyPool {
+         id: String = UUID.randomUUID().toString()
+     ): KeyEntry {
+         val cleanKey = apiKey.trim()
+-        val cleanProvider = provider.trim().lowercase(Locale.ROOT).ifBlank { "google_ai" }
++        val cleanProvider = DirectLlmClient.resolveProvider(provider, cleanKey)
+         val entry = KeyEntry(
+             id = id,
+             provider = cleanProvider,
+@@ -114,11 +123,52 @@ object ApiKeyPool {
+         val shouldCooldown = httpCode == 429 || httpCode >= 500 || httpCode == 0
+         pool[idx] = cur.copy(
+             failureCount = cur.failureCount + 1,
+-            cooldownUntilMs = if (shouldCooldown) nowMs + cooldownMs.coerceAtLeast(1_000L) else cur.cooldownUntilMs
++            cooldownUntilMs = if (shouldCooldown) nowMs + cooldownMs.coerceAtLeast(1_000L) else cur.cooldownUntilMs,
++            lastErrorCode = httpCode,
++            lastTestedAtMs = nowMs
+         )
+         context?.let { persist(it) }
+     }
+ 
++
++    @Synchronized
++    fun recordProbeResult(
++        id: String,
++        ok: Boolean,
++        httpCode: Int,
++        model: String,
++        latencyMs: Long,
++        errorMsg: String,
++        nowMs: Long = System.currentTimeMillis(),
++        context: Context? = null
++    ) {
++        val idx = pool.indexOfFirst { it.id == id }
++        if (idx < 0) return
++        val cur = pool[idx]
++        pool[idx] = if (ok) {
++            cur.copy(
++                avgLatencyMs = latencyMs.coerceAtLeast(1L),
++                successCount = cur.successCount + 1,
++                cooldownUntilMs = 0L,
++                lastErrorCode = 0,
++                lastErrorMsg = "",
++                lastModel = model,
++                lastTestedAtMs = nowMs
++            )
++        } else {
++            val shouldCooldown = httpCode == 429 || httpCode >= 500 || httpCode == 0
++            cur.copy(
++                failureCount = cur.failureCount + 1,
++                cooldownUntilMs = if (shouldCooldown) nowMs + DEFAULT_COOLDOWN_MS else cur.cooldownUntilMs,
++                lastErrorCode = httpCode,
++                lastErrorMsg = errorMsg.take(140),
++                lastModel = model,
++                lastTestedAtMs = nowMs
++            )
++        }
++        context?.let { persist(it) }
++    }
++
+     @Synchronized
+     fun hasHealthyKey(context: Context? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+         if (context != null) loadIfNeeded(context)
+@@ -198,7 +248,11 @@ object ApiKeyPool {
+                         avgLatencyMs = o.optLong("avgLatencyMs", 800L),
+                         successCount = o.optInt("successCount", 0),
+                         failureCount = o.optInt("failureCount", 0),
+-                        cooldownUntilMs = o.optLong("cooldownUntilMs", 0L)
++                        cooldownUntilMs = o.optLong("cooldownUntilMs", 0L),
++                        lastErrorCode = o.optInt("lastErrorCode", 0),
++                        lastErrorMsg = o.optString("lastErrorMsg", ""),
++                        lastModel = o.optString("lastModel", ""),
++                        lastTestedAtMs = o.optLong("lastTestedAtMs", 0L)
+                     )
+                 )
+             }
+@@ -220,6 +274,10 @@ object ApiKeyPool {
+                         .put("successCount", e.successCount)
+                         .put("failureCount", e.failureCount)
+                         .put("cooldownUntilMs", e.cooldownUntilMs)
++                        .put("lastErrorCode", e.lastErrorCode)
++                        .put("lastErrorMsg", e.lastErrorMsg)
++                        .put("lastModel", e.lastModel)
++                        .put("lastTestedAtMs", e.lastTestedAtMs)
+                 )
+             }
+             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index f9e07de6..be7ce373 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -31,14 +31,17 @@ object DirectLlmClient {
+ 
+     const val PROVIDER_GOOGLE_AI_STUDIO = "google_ai_studio"
+     const val PROVIDER_OPENROUTER = "openrouter"
++    const val PROVIDER_GROQ = "groq"
+     const val PROVIDER_CUSTOM_OPENAI = "custom_openai"
+ 
+     const val DEFAULT_TIMEZONE_ID = "Asia/Tehran"
+     const val DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+     const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
++    const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+ 
+     private const val GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+     private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
++    private const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+ 
+     private val THOUGHT_BLOCK_RE = Regex("""<(?:thought|think|thinking)\b[^>]*>[\s\S]*?</(?:thought|think|thinking)>""", RegexOption.IGNORE_CASE)
+@@ -151,17 +154,114 @@ object DirectLlmClient {
+     /**
+      * Infers provider from API key prefix when user hasn't explicitly chosen one.
+      */
++    enum class PoolErrorKind {
++        OK,
++        RATE_LIMIT_429,
++        AUTH_401_403,
++        MODEL_404,
++        NETWORK_DROP,
++        OTHER
++    }
++
++    data class KeyProbeResult(
++        val ok: Boolean,
++        val httpCode: Int,
++        val provider: String,
++        val model: String,
++        val latencyMs: Long,
++        val errorMessage: String = ""
++    )
++
++    /**
++     * Supports BOTH classic Google AI Studio keys (`AIza...`) AND new Google Auth keys (`AQ....`).
++     */
++    fun isGoogleApiKey(apiKey: String): Boolean {
++        val clean = apiKey.trim()
++        return clean.startsWith("AIza") || clean.startsWith("AQ.")
++    }
++
++    fun normalizeProviderId(rawProvider: String): String {
++        return when (rawProvider.trim().lowercase(Locale.ROOT)) {
++            PROVIDER_GOOGLE_AI_STUDIO, "google", "google_ai", "gemini", "go" -> PROVIDER_GOOGLE_AI_STUDIO
++            PROVIDER_OPENROUTER, "or" -> PROVIDER_OPENROUTER
++            PROVIDER_GROQ, "gr" -> PROVIDER_GROQ
++            PROVIDER_CUSTOM_OPENAI, "custom", "cu" -> PROVIDER_CUSTOM_OPENAI
++            else -> ""
++        }
++    }
++
+     fun resolveProvider(configuredProvider: String, apiKey: String): String {
+         val cleanKey = apiKey.trim()
++        val norm = normalizeProviderId(configuredProvider)
+         return when {
+-            configuredProvider == PROVIDER_CUSTOM_OPENAI -> PROVIDER_CUSTOM_OPENAI
+-            cleanKey.startsWith("AIza") -> PROVIDER_GOOGLE_AI_STUDIO
++            norm == PROVIDER_CUSTOM_OPENAI -> PROVIDER_CUSTOM_OPENAI
++            norm == PROVIDER_GROQ -> PROVIDER_GROQ
++            norm == PROVIDER_OPENROUTER -> PROVIDER_OPENROUTER
++            norm == PROVIDER_GOOGLE_AI_STUDIO -> PROVIDER_GOOGLE_AI_STUDIO
++            isGoogleApiKey(cleanKey) -> PROVIDER_GOOGLE_AI_STUDIO
+             cleanKey.startsWith("sk-or-") -> PROVIDER_OPENROUTER
+-            configuredProvider.isNotBlank() -> configuredProvider
++            cleanKey.startsWith("gsk_") -> PROVIDER_GROQ
+             else -> PROVIDER_GOOGLE_AI_STUDIO
+         }
+     }
+ 
++    fun defaultModelForProvider(provider: String): String = when (normalizeProviderId(provider)) {
++        PROVIDER_GOOGLE_AI_STUDIO -> DEFAULT_GEMINI_MODEL
++        PROVIDER_OPENROUTER -> DEFAULT_OPENROUTER_MODEL
++        PROVIDER_GROQ -> DEFAULT_GROQ_MODEL
++        else -> DEFAULT_OPENROUTER_MODEL
++    }
++
++    fun fallbackChatModelsForProvider(provider: String): List<String> = when (normalizeProviderId(provider)) {
++        PROVIDER_GOOGLE_AI_STUDIO -> listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
++        PROVIDER_OPENROUTER -> listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free")
++        PROVIDER_GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
++        else -> listOf(DEFAULT_OPENROUTER_MODEL)
++    }
++
++    fun classifyError(httpCode: Int, errorMessage: String?): PoolErrorKind {
++        if (httpCode in 200..299) return PoolErrorKind.OK
++        if (httpCode == 429) return PoolErrorKind.RATE_LIMIT_429
++        if (httpCode == 401 || httpCode == 403) return PoolErrorKind.AUTH_401_403
++        if (httpCode == 404) return PoolErrorKind.MODEL_404
++        val msg = errorMessage?.lowercase(Locale.ROOT).orEmpty()
++        if (msg.contains("quota") || msg.contains("rate limit")) return PoolErrorKind.RATE_LIMIT_429
++        if (NetworkMonitor.isNetworkDropError(msg)) return PoolErrorKind.NETWORK_DROP
++        return PoolErrorKind.OTHER
++    }
++
++    /**
++     * Minimal live probe for a single key+provider (shows exact HTTP code, model, latency, error).
++     */
++    fun probeKeyConnection(
++        provider: String,
++        apiKey: String,
++        model: String = "",
++        baseUrl: String = ""
++    ): KeyProbeResult {
++        val resolved = resolveProvider(provider, apiKey)
++        val cleanModel = model.trim().ifBlank { defaultModelForProvider(resolved) }
++        val cfg = LlmConfig(
++            provider = resolved,
++            apiKey = apiKey.trim(),
++            model = cleanModel,
++            customBaseUrl = baseUrl.trim(),
++            maxTokens = 8,
++            temperature = 0.0
++        )
++        val startMs = System.currentTimeMillis()
++        val res = sendChat(userMessage = "ping", config = cfg)
++        val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
++        return KeyProbeResult(
++            ok = res.ok,
++            httpCode = res.httpCode,
++            provider = resolved,
++            model = cleanModel,
++            latencyMs = latencyMs,
++            errorMessage = if (res.ok) "" else (res.errorMessage ?: "HTTP ${res.httpCode}")
++        )
++    }
++
+     fun formatHttpError(code: Int, bodySnippet: String, provider: String): String {
+         val cleanSnippet = bodySnippet.replace("\n", " ").trim().take(160)
+         return when (code) {
+@@ -347,6 +447,14 @@ object DirectLlmClient {
+                     "X-Title" to "OpenJarvis Android"
+                 )
+             )
++            PROVIDER_GROQ -> buildOpenAiRequest(
++                url = "$GROQ_BASE_URL/chat/completions",
++                userMessage = userMessage,
++                config = config.copy(model = config.model.ifBlank { DEFAULT_GROQ_MODEL }),
++                systemPrompt = systemPrompt,
++                history = conversationHistory,
++                extraHeaders = emptyMap()
++            )
+             PROVIDER_CUSTOM_OPENAI -> {
+                 val base = config.customBaseUrl.trim().removeSuffix("/")
+                 if (base.isBlank()) {
+@@ -461,7 +569,7 @@ object DirectLlmClient {
+         return when (resolved) {
+             PROVIDER_GOOGLE_AI_STUDIO -> {
+                 if (cleanKey.isBlank()) {
+-                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Google AI Studio API key (AIza...) first.")
++                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Google AI Studio API key (AIza... or AQ....) first.")
+                 } else {
+                     ModelsRequestSpec(true, resolved, label, url = "$GOOGLE_BASE_URL/models?key=$cleanKey")
+                 }
+@@ -756,12 +864,15 @@ object DirectLlmClient {
+             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+             val payload = buildGoogleVisionPayload(prompt, screenshotBase64Jpeg)
+             Request.Builder()
+-                .url("$GOOGLE_BASE_URL/models/$model:generateContent?key=$cleanKey")
++                .url("$GOOGLE_BASE_URL/models/$model:generateContent")
++                .header("x-goog-api-key", cleanKey)
+                 .post(payload.toString().toRequestBody(JSON_MEDIA))
+                 .build()
+         } else {
+             val url = if (provider == PROVIDER_OPENROUTER) {
+                 "$OPENROUTER_BASE_URL/chat/completions"
++            } else if (provider == PROVIDER_GROQ) {
++                "$GROQ_BASE_URL/chat/completions"
+             } else {
+                 val base = config.customBaseUrl.trim().removeSuffix("/")
+                 if (base.isBlank()) {
+@@ -819,7 +930,7 @@ object DirectLlmClient {
+         history: List<Pair<String, String>>
+     ): Request {
+         val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+-        val url = "$GOOGLE_BASE_URL/models/$model:generateContent?key=${config.apiKey.trim()}"
++        val url = "$GOOGLE_BASE_URL/models/$model:generateContent"
+         val contents = JSONArray()
+         for ((role, text) in history.takeLast(8)) {
+             if (text.isBlank()) continue
+@@ -847,6 +958,7 @@ object DirectLlmClient {
+ 
+         return Request.Builder()
+             .url(url)
++            .header("x-goog-api-key", config.apiKey.trim())
+             .post(payload.toString().toRequestBody(JSON_MEDIA))
+             .build()
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index ba63b537..8e85eaac 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -34,6 +34,10 @@ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.remember
+ import androidx.compose.runtime.setValue
++import androidx.compose.runtime.rememberCoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.Color
+@@ -60,6 +64,8 @@ import androidx.core.content.ContextCompat
+ fun JarvisHubDialog(onDismiss: () -> Unit) {
+     val context = LocalContext.current
+     val scroll = rememberScrollState()
++    val scope = rememberCoroutineScope()
++    var testingKeyId by remember { mutableStateOf<String?>(null) }
+ 
+     val accOn = JarvisAccessibilityService.instance != null
+     val overlayOn = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+@@ -113,7 +119,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                     fontWeight = FontWeight.Bold
+                 )
+                 Text(
+-                    text = "Ready",
++                    text = UnifiedAgentBrain.formatVisionStatusBadge(accOn),
+                     color = Color(0xFF2EE59D),
+                     fontSize = 11.sp,
+                     fontFamily = FontFamily.Monospace,
+@@ -280,6 +286,43 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                             Column(modifier = Modifier.weight(1f)) {
+                                 Text("${entry.label} (${entry.provider})", color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                 Text("$masked • ${entry.statusBadge()} • ${entry.avgLatencyMs}ms", color = if (entry.isHealthy()) Color(0xFF2EE59D) else Color(0xFFFFB74D), fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
++                                if (entry.lastModel.isNotBlank() || entry.lastErrorMsg.isNotBlank()) {
++                                    val detail = if (entry.lastErrorCode != 0) "HTTP ${entry.lastErrorCode} • ${entry.lastModel} • ${entry.lastErrorMsg}" else "OK • ${entry.lastModel}"
++                                    Text(detail.take(72), color = if (entry.lastErrorCode == 0) Color(0xFF8CE9C0) else Color(0xFFFCA5A5), fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
++                                }
++                            }
++                            TextButton(
++                                enabled = testingKeyId != entry.id,
++                                onClick = {
++                                    testingKeyId = entry.id
++                                    scope.launch {
++                                        val probe = withContext(Dispatchers.IO) {
++                                            DirectLlmClient.probeKeyConnection(
++                                                provider = entry.provider,
++                                                apiKey = entry.apiKey,
++                                                baseUrl = entry.baseUrl
++                                            )
++                                        }
++                                        ApiKeyPool.recordProbeResult(
++                                            id = entry.id,
++                                            ok = probe.ok,
++                                            httpCode = probe.httpCode,
++                                            model = probe.model,
++                                            latencyMs = probe.latencyMs,
++                                            errorMsg = probe.errorMessage,
++                                            context = context
++                                        )
++                                        poolKeys = ApiKeyPool.listKeys(context)
++                                        testingKeyId = null
++                                        hubStatusBanner = if (probe.ok) {
++                                            "OK • ${probe.provider} • ${probe.model} • ${probe.latencyMs}ms"
++                                        } else {
++                                            "HTTP ${probe.httpCode} • ${probe.model} • ${probe.latencyMs}ms • ${probe.errorMessage.take(60)}"
++                                        }
++                                    }
++                                }
++                            ) {
++                                Text(if (testingKeyId == entry.id) "..." else "Test", color = Color(0xFF00E5FF), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                             }
+                             TextButton(onClick = {
+                                 ApiKeyPool.removeKey(entry.id, context)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+index fb47356c..90c65f6f 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+@@ -1325,10 +1325,11 @@ private fun JarvisTopBar(
+                 }
+                 val modeBadge = NetworkMonitor.formatModeBadge(NetworkMonitor.currentMode(LocalContext.current))
+                 val isOnlineMode = modeBadge == NetworkMonitor.BADGE_ONLINE
++                val eyeBadge = UnifiedAgentBrain.formatVisionStatusBadge(JarvisAccessibilityService.instance != null)
+                 Text(
+-                    text = modeBadge,
++                    text = "$modeBadge  ·  $eyeBadge",
+                     color = if (isOnlineMode) GreenActive else Color(0xFFFFB74D),
+-                    fontSize = 10.sp,
++                    fontSize = 9.5.sp,
+                     fontFamily = FontFamily.Monospace,
+                     maxLines = 1,
+                     overflow = TextOverflow.Ellipsis
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 79274e14..fca970cd 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -32,6 +32,25 @@ object UnifiedAgentBrain {
+ 
+     const val MAX_STEPS = 12
+ 
++    // Live Vision Proof Metadata (v6.3.0)
++    @Volatile var lastPackage: String = ""
++    @Volatile var lastNodeCount: Int = 0
++    @Volatile var lastShotTimestampMs: Long = 0L
++    @Volatile var lastShotBytes: Int = 0
++    @Volatile var lastShotError: String = ""
++
++    fun formatVisionStatusBadge(accessibilityConnected: Boolean): String {
++        if (!accessibilityConnected) return "EYE OFF · Tap to enable"
++        val nodes = lastNodeCount
++        return if (lastShotBytes > 0 && lastShotError.isBlank()) {
++            val kb = ((lastShotBytes + 512) / 1024).coerceAtLeast(1)
++            "EYE ON · $nodes nodes · IMG ${kb}KB"
++        } else {
++            "EYE TEXT · $nodes nodes"
++        }
++    }
++
++
+     private val VISUAL_APP_KEYWORDS = listOf(
+         "camera", "gallery", "photos", "instagram", "tiktok", "youtube",
+         "video", "editor", "capcut", "snapseed", "lightroom", "game", "maps"
+@@ -544,40 +563,92 @@ object UnifiedAgentBrain {
+             val screenJson = readRedactedScreenJson(context)
+             val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
+ 
+-            // Pick fastest healthy key from ApiKeyPool when configured
+-            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+-            val ranked = ApiKeyPool.getRankedHealthyKeys()
+-            val activeCfg = if (ranked.isNotEmpty()) {
+-                val best = ranked.first()
+-                baseCfg.copy(provider = best.provider, apiKey = best.apiKey)
+-            } else {
+-                baseCfg
+-            }
+-
+-            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
++            // Capture live redacted screen context metadata for visible Eye Proof badge
+             val latestEntry = AlwaysOnScreenContext.getLatest()
+             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+-            val screenshotB64 = if (shouldAttachPixelVision(nodeCount, latestEntry?.packageName.orEmpty(), goal)) {
+-                JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
++            lastPackage = latestEntry?.packageName.orEmpty()
++            lastNodeCount = nodeCount
++
++            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
++            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal)
++            val screenshotB64 = if (wantsShot) {
++                val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
++                if (!b64.isNullOrBlank()) {
++                    lastShotTimestampMs = System.currentTimeMillis()
++                    lastShotBytes = (b64.length * 3) / 4
++                    lastShotError = ""
++                } else {
++                    lastShotError = if (JarvisAccessibilityService.instance == null) "Accessibility off" else "Screenshot unavailable"
++                }
++                b64
+             } else {
+                 null
+             }
+ 
+-            val startMs = System.currentTimeMillis()
+-            val result = DirectLlmClient.completeVisionJson(
+-                prompt = prompt,
+-                screenshotBase64Jpeg = screenshotB64,
+-                config = activeCfg,
+-                allowTextOnlyFallback = true
+-            )
+-            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+-
+-            if (!result.ok) {
+-                if (ranked.isNotEmpty()) {
+-                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = result.httpCode, context = context)
++            // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
++            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
++            val ranked = ApiKeyPool.getRankedHealthyKeys()
++            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
++                ranked.map { entry ->
++                    entry to baseCfg.copy(
++                        provider = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey),
++                        apiKey = entry.apiKey,
++                        model = DirectLlmClient.defaultModelForProvider(entry.provider),
++                        customBaseUrl = entry.baseUrl.ifBlank { baseCfg.customBaseUrl }
++                    )
+                 }
+-                val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
+-                if (step == 0 && NetworkMonitor.isNetworkDropError(errMsg) && onNetworkDrop != null) {
++            } else {
++                listOf(null to baseCfg)
++            }
++
++            var result: DirectLlmClient.LlmResult? = null
++            var winningEntry: ApiKeyPool.KeyEntry? = null
++            var winningLatencyMs = 0L
++            var allNetworkDrop = true
++
++            for ((entry, candidateCfg) in candidates) {
++                val modelQueue = listOf(candidateCfg.model) +
++                    DirectLlmClient.fallbackChatModelsForProvider(candidateCfg.provider)
++                        .filterNot { it.equals(candidateCfg.model, ignoreCase = true) }
++
++                var succeededOnKey = false
++                for (tryModel in modelQueue) {
++                    val tryCfg = candidateCfg.copy(model = tryModel)
++                    val startMs = System.currentTimeMillis()
++                    val r = DirectLlmClient.completeVisionJson(
++                        prompt = prompt,
++                        screenshotBase64Jpeg = screenshotB64,
++                        config = tryCfg,
++                        allowTextOnlyFallback = true
++                    )
++                    val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
++                    result = r
++                    if (r.ok) {
++                        winningEntry = entry
++                        winningLatencyMs = latencyMs
++                        allNetworkDrop = false
++                        succeededOnKey = true
++                        break
++                    }
++                    val kind = DirectLlmClient.classifyError(r.httpCode, r.errorMessage)
++                    if (kind != DirectLlmClient.PoolErrorKind.NETWORK_DROP) {
++                        allNetworkDrop = false
++                    }
++                    if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
++                        continue
++                    }
++                    if (entry != null) {
++                        ApiKeyPool.recordFailure(id = entry.id, httpCode = r.httpCode, context = context)
++                    }
++                    break
++                }
++                if (succeededOnKey) break
++            }
++
++            val finalRes = result
++            if (finalRes == null || !finalRes.ok) {
++                val errMsg = stripRawActionTags(finalRes?.errorMessage ?: "Unable to reach AI provider.")
++                if (step == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(errMsg)) && onNetworkDrop != null) {
+                     onNetworkDrop(errMsg)
+                     return AgentDecision(reply = "", action = "none", done = true)
+                 }
+@@ -585,11 +656,12 @@ object UnifiedAgentBrain {
+                 return AgentDecision(reply = errMsg, action = "none", done = true)
+             }
+ 
+-            if (ranked.isNotEmpty()) {
+-                ApiKeyPool.recordSuccess(id = ranked.first().id, latencyMs = latencyMs, context = context)
++            if (winningEntry != null) {
++                ApiKeyPool.recordSuccess(id = winningEntry.id, latencyMs = winningLatencyMs, context = context)
+             }
++            val resultOkText = finalRes.text
+ 
+-            val decision = parseResponse(result.text)
++            val decision = parseResponse(resultOkText)
+             lastDecision = decision
+             val safeReply = stripRawActionTags(decision.reply)
+             if (safeReply.isNotBlank()) {
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt
+index 080f1038..2ffecff3 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt
+@@ -67,7 +67,7 @@ class V520SwarmMultiKeyTest {
+         val after429 = ApiKeyPool.getRankedHealthyKeys(nowMs = 2_000L)
+         assertEquals(1, after429.size)
+         assertEquals("k1", after429[0].id)
+-        assertEquals("COOLDOWN", ApiKeyPool.listKeys().first { it.id == "k2" }.statusBadge(2_000L))
++        assertTrue(ApiKeyPool.listKeys().first { it.id == "k2" }.statusBadge(2_000L).startsWith("COOLDOWN"))
+ 
+         // After cooldown expires -> both healthy
+         assertEquals(2, ApiKeyPool.getRankedHealthyKeys(nowMs = 35_000L).size)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V630PoolVisionDiagnosticsTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V630PoolVisionDiagnosticsTest.kt
+new file mode 100644
+index 00000000..6594f6e0
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V630PoolVisionDiagnosticsTest.kt
+@@ -0,0 +1,130 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM verification suite for OpenJarvis v6.3.0 Pool Auto-Switch, AQ. Keys, Per-Key Probe & Vision Proof.
++ */
++class V630PoolVisionDiagnosticsTest {
++
++    @Test
++    fun googleAqAndAizaKeysRouteToNativeGeminiProvider() {
++        assertTrue(DirectLlmClient.isGoogleApiKey("AIzaSyFakeClassicKey123"))
++        assertTrue(DirectLlmClient.isGoogleApiKey("AQ.Ab8RN6FakeAuthKey999"))
++        assertFalse(DirectLlmClient.isGoogleApiKey("sk-or-v1-abc"))
++        assertFalse(DirectLlmClient.isGoogleApiKey("gsk_abc"))
++
++        assertEquals(
++            DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO,
++            DirectLlmClient.resolveProvider("", "AQ.Ab8RN6FakeAuthKey999")
++        )
++        assertEquals(
++            DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO,
++            DirectLlmClient.resolveProvider("google_ai", "AQ.Ab8RN6FakeAuthKey999")
++        )
++        assertEquals(
++            DirectLlmClient.PROVIDER_GROQ,
++            DirectLlmClient.resolveProvider("groq", "gsk_test123")
++        )
++        assertEquals(
++            DirectLlmClient.PROVIDER_GROQ,
++            DirectLlmClient.resolveProvider("", "gsk_test123")
++        )
++        assertEquals(
++            DirectLlmClient.PROVIDER_OPENROUTER,
++            DirectLlmClient.resolveProvider("or", "sk-or-v1-test")
++        )
++        assertEquals(
++            DirectLlmClient.PROVIDER_CUSTOM_OPENAI,
++            DirectLlmClient.resolveProvider("cu", "my-custom-key")
++        )
++    }
++
++    @Test
++    fun errorClassifierDistinguishes429Auth404AndNetwork() {
++        assertEquals(DirectLlmClient.PoolErrorKind.OK, DirectLlmClient.classifyError(200, ""))
++        assertEquals(DirectLlmClient.PoolErrorKind.RATE_LIMIT_429, DirectLlmClient.classifyError(429, "rate limit"))
++        assertEquals(DirectLlmClient.PoolErrorKind.AUTH_401_403, DirectLlmClient.classifyError(401, "unauthorized"))
++        assertEquals(DirectLlmClient.PoolErrorKind.AUTH_401_403, DirectLlmClient.classifyError(403, "forbidden"))
++        assertEquals(DirectLlmClient.PoolErrorKind.MODEL_404, DirectLlmClient.classifyError(404, "model not found"))
++        assertEquals(
++            DirectLlmClient.PoolErrorKind.NETWORK_DROP,
++            DirectLlmClient.classifyError(0, "Unable to resolve host generativelanguage.googleapis.com")
++        )
++    }
++
++    @Test
++    fun pool429And401AutoSwitchAcrossProviders() {
++        ApiKeyPool.clearForTests()
++        val orKey = ApiKeyPool.addKey(provider = "openrouter", label = "OR #1", apiKey = "sk-or-1")
++        val goKey = ApiKeyPool.addKey(provider = "google_ai", label = "Google AQ", apiKey = "AQ.test2")
++        val grKey = ApiKeyPool.addKey(provider = "groq", label = "Groq #1", apiKey = "gsk_test3")
++
++        // Normalize saved provider IDs
++        assertEquals(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, goKey.provider)
++        assertEquals(DirectLlmClient.PROVIDER_GROQ, grKey.provider)
++
++        // OR hits 429 -> cooled down immediately; Google AQ & Groq stay healthy & ranked
++        val now = 1_000_000L
++        ApiKeyPool.recordProbeResult(
++            id = orKey.id,
++            ok = false,
++            httpCode = 429,
++            model = "meta-llama/llama-3.3-70b-instruct:free",
++            latencyMs = 240L,
++            errorMsg = "Rate limit exceeded",
++            nowMs = now
++        )
++        val healthyAfter429 = ApiKeyPool.getRankedHealthyKeys(nowMs = now)
++        assertEquals(2, healthyAfter429.size)
++        assertFalse(healthyAfter429.any { it.id == orKey.id })
++
++        val updatedOr = ApiKeyPool.listKeys().first { it.id == orKey.id }
++        assertEquals("COOLDOWN 429", updatedOr.statusBadge(now))
++
++        // Google hits 401 -> marked ERROR 401 and skipped; Groq remains READY
++        ApiKeyPool.recordProbeResult(
++            id = goKey.id,
++            ok = false,
++            httpCode = 401,
++            model = "gemini-2.0-flash",
++            latencyMs = 180L,
++            errorMsg = "API key invalid",
++            nowMs = now
++        )
++        val updatedGo = ApiKeyPool.listKeys().first { it.id == goKey.id }
++        assertEquals("ERROR 401", updatedGo.statusBadge(now))
++        assertFalse(updatedGo.isHealthy(now))
++
++        val remaining = ApiKeyPool.getRankedHealthyKeys(nowMs = now)
++        assertEquals(1, remaining.size)
++        assertEquals(grKey.id, remaining.first().id)
++
++        ApiKeyPool.clearForTests()
++    }
++
++    @Test
++    fun model404FallbackQueuesProvideMultipleChatModels() {
++        assertTrue(DirectLlmClient.fallbackChatModelsForProvider("google_ai_studio").size >= 2)
++        assertTrue(DirectLlmClient.fallbackChatModelsForProvider("openrouter").size >= 2)
++        assertTrue(DirectLlmClient.fallbackChatModelsForProvider("groq").size >= 2)
++    }
++
++    @Test
++    fun visionStatusBadgeReflectsAccessibilityAndScreenshotBytes() {
++        UnifiedAgentBrain.lastNodeCount = 0
++        UnifiedAgentBrain.lastShotBytes = 0
++        UnifiedAgentBrain.lastShotError = ""
++        assertEquals("EYE OFF · Tap to enable", UnifiedAgentBrain.formatVisionStatusBadge(accessibilityConnected = false))
++
++        UnifiedAgentBrain.lastNodeCount = 14
++        assertEquals("EYE TEXT · 14 nodes", UnifiedAgentBrain.formatVisionStatusBadge(accessibilityConnected = true))
++
++        UnifiedAgentBrain.lastShotBytes = 42 * 1024
++        UnifiedAgentBrain.lastShotError = ""
++        assertEquals("EYE ON · 14 nodes · IMG 42KB", UnifiedAgentBrain.formatVisionStatusBadge(accessibilityConnected = true))
++    }
++}

@@ -31,14 +31,17 @@ object DirectLlmClient {
 
     const val PROVIDER_GOOGLE_AI_STUDIO = "google_ai_studio"
     const val PROVIDER_OPENROUTER = "openrouter"
+    const val PROVIDER_GROQ = "groq"
     const val PROVIDER_CUSTOM_OPENAI = "custom_openai"
 
     const val DEFAULT_TIMEZONE_ID = "Asia/Tehran"
     const val DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
     const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+    const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
     private const val GOOGLE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     private const val OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+    private const val GROQ_BASE_URL = "https://api.groq.com/openai/v1"
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     private val THOUGHT_BLOCK_RE = Regex("""<(?:thought|think|thinking)\b[^>]*>[\s\S]*?</(?:thought|think|thinking)>""", RegexOption.IGNORE_CASE)
@@ -151,15 +154,112 @@ object DirectLlmClient {
     /**
      * Infers provider from API key prefix when user hasn't explicitly chosen one.
      */
+    enum class PoolErrorKind {
+        OK,
+        RATE_LIMIT_429,
+        AUTH_401_403,
+        MODEL_404,
+        NETWORK_DROP,
+        OTHER
+    }
+
+    data class KeyProbeResult(
+        val ok: Boolean,
+        val httpCode: Int,
+        val provider: String,
+        val model: String,
+        val latencyMs: Long,
+        val errorMessage: String = ""
+    )
+
+    /**
+     * Supports BOTH classic Google AI Studio keys (`AIza...`) AND new Google Auth keys (`AQ....`).
+     */
+    fun isGoogleApiKey(apiKey: String): Boolean {
+        val clean = apiKey.trim()
+        return clean.startsWith("AIza") || clean.startsWith("AQ.")
+    }
+
+    fun normalizeProviderId(rawProvider: String): String {
+        return when (rawProvider.trim().lowercase(Locale.ROOT)) {
+            PROVIDER_GOOGLE_AI_STUDIO, "google", "google_ai", "gemini", "go" -> PROVIDER_GOOGLE_AI_STUDIO
+            PROVIDER_OPENROUTER, "or" -> PROVIDER_OPENROUTER
+            PROVIDER_GROQ, "gr" -> PROVIDER_GROQ
+            PROVIDER_CUSTOM_OPENAI, "custom", "cu" -> PROVIDER_CUSTOM_OPENAI
+            else -> ""
+        }
+    }
+
     fun resolveProvider(configuredProvider: String, apiKey: String): String {
         val cleanKey = apiKey.trim()
+        val norm = normalizeProviderId(configuredProvider)
         return when {
-            configuredProvider == PROVIDER_CUSTOM_OPENAI -> PROVIDER_CUSTOM_OPENAI
-            cleanKey.startsWith("AIza") -> PROVIDER_GOOGLE_AI_STUDIO
+            norm == PROVIDER_CUSTOM_OPENAI -> PROVIDER_CUSTOM_OPENAI
+            norm == PROVIDER_GROQ -> PROVIDER_GROQ
+            norm == PROVIDER_OPENROUTER -> PROVIDER_OPENROUTER
+            norm == PROVIDER_GOOGLE_AI_STUDIO -> PROVIDER_GOOGLE_AI_STUDIO
+            isGoogleApiKey(cleanKey) -> PROVIDER_GOOGLE_AI_STUDIO
             cleanKey.startsWith("sk-or-") -> PROVIDER_OPENROUTER
-            configuredProvider.isNotBlank() -> configuredProvider
+            cleanKey.startsWith("gsk_") -> PROVIDER_GROQ
             else -> PROVIDER_GOOGLE_AI_STUDIO
         }
+    }
+
+    fun defaultModelForProvider(provider: String): String = when (normalizeProviderId(provider)) {
+        PROVIDER_GOOGLE_AI_STUDIO -> DEFAULT_GEMINI_MODEL
+        PROVIDER_OPENROUTER -> DEFAULT_OPENROUTER_MODEL
+        PROVIDER_GROQ -> DEFAULT_GROQ_MODEL
+        else -> DEFAULT_OPENROUTER_MODEL
+    }
+
+    fun fallbackChatModelsForProvider(provider: String): List<String> = when (normalizeProviderId(provider)) {
+        PROVIDER_GOOGLE_AI_STUDIO -> listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+        PROVIDER_OPENROUTER -> listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free")
+        PROVIDER_GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+        else -> listOf(DEFAULT_OPENROUTER_MODEL)
+    }
+
+    fun classifyError(httpCode: Int, errorMessage: String?): PoolErrorKind {
+        if (httpCode in 200..299) return PoolErrorKind.OK
+        if (httpCode == 429) return PoolErrorKind.RATE_LIMIT_429
+        if (httpCode == 401 || httpCode == 403) return PoolErrorKind.AUTH_401_403
+        if (httpCode == 404) return PoolErrorKind.MODEL_404
+        val msg = errorMessage?.lowercase(Locale.ROOT).orEmpty()
+        if (msg.contains("quota") || msg.contains("rate limit")) return PoolErrorKind.RATE_LIMIT_429
+        if (NetworkMonitor.isNetworkDropError(msg)) return PoolErrorKind.NETWORK_DROP
+        return PoolErrorKind.OTHER
+    }
+
+    /**
+     * Minimal live probe for a single key+provider (shows exact HTTP code, model, latency, error).
+     */
+    fun probeKeyConnection(
+        provider: String,
+        apiKey: String,
+        model: String = "",
+        baseUrl: String = ""
+    ): KeyProbeResult {
+        val resolved = resolveProvider(provider, apiKey)
+        val cleanModel = model.trim().ifBlank { defaultModelForProvider(resolved) }
+        val cfg = LlmConfig(
+            provider = resolved,
+            apiKey = apiKey.trim(),
+            model = cleanModel,
+            customBaseUrl = baseUrl.trim(),
+            maxTokens = 8,
+            temperature = 0.0
+        )
+        val startMs = System.currentTimeMillis()
+        val res = sendChat(userMessage = "ping", config = cfg)
+        val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        return KeyProbeResult(
+            ok = res.ok,
+            httpCode = res.httpCode,
+            provider = resolved,
+            model = cleanModel,
+            latencyMs = latencyMs,
+            errorMessage = if (res.ok) "" else (res.errorMessage ?: "HTTP ${res.httpCode}")
+        )
     }
 
     fun formatHttpError(code: Int, bodySnippet: String, provider: String): String {
@@ -347,6 +447,14 @@ object DirectLlmClient {
                     "X-Title" to "OpenJarvis Android"
                 )
             )
+            PROVIDER_GROQ -> buildOpenAiRequest(
+                url = "$GROQ_BASE_URL/chat/completions",
+                userMessage = userMessage,
+                config = config.copy(model = config.model.ifBlank { DEFAULT_GROQ_MODEL }),
+                systemPrompt = systemPrompt,
+                history = conversationHistory,
+                extraHeaders = emptyMap()
+            )
             PROVIDER_CUSTOM_OPENAI -> {
                 val base = config.customBaseUrl.trim().removeSuffix("/")
                 if (base.isBlank()) {
@@ -461,7 +569,7 @@ object DirectLlmClient {
         return when (resolved) {
             PROVIDER_GOOGLE_AI_STUDIO -> {
                 if (cleanKey.isBlank()) {
-                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Google AI Studio API key (AIza...) first.")
+                    ModelsRequestSpec(false, resolved, label, errorMessage = "Enter a Google AI Studio API key (AIza... or AQ....) first.")
                 } else {
                     ModelsRequestSpec(true, resolved, label, url = "$GOOGLE_BASE_URL/models?key=$cleanKey")
                 }
@@ -756,12 +864,15 @@ object DirectLlmClient {
             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
             val payload = buildGoogleVisionPayload(prompt, screenshotBase64Jpeg)
             Request.Builder()
-                .url("$GOOGLE_BASE_URL/models/$model:generateContent?key=$cleanKey")
+                .url("$GOOGLE_BASE_URL/models/$model:generateContent")
+                .header("x-goog-api-key", cleanKey)
                 .post(payload.toString().toRequestBody(JSON_MEDIA))
                 .build()
         } else {
             val url = if (provider == PROVIDER_OPENROUTER) {
                 "$OPENROUTER_BASE_URL/chat/completions"
+            } else if (provider == PROVIDER_GROQ) {
+                "$GROQ_BASE_URL/chat/completions"
             } else {
                 val base = config.customBaseUrl.trim().removeSuffix("/")
                 if (base.isBlank()) {
@@ -819,7 +930,7 @@ object DirectLlmClient {
         history: List<Pair<String, String>>
     ): Request {
         val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
-        val url = "$GOOGLE_BASE_URL/models/$model:generateContent?key=${config.apiKey.trim()}"
+        val url = "$GOOGLE_BASE_URL/models/$model:generateContent"
         val contents = JSONArray()
         for ((role, text) in history.takeLast(8)) {
             if (text.isBlank()) continue
@@ -847,6 +958,7 @@ object DirectLlmClient {
 
         return Request.Builder()
             .url(url)
+            .header("x-goog-api-key", config.apiKey.trim())
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
     }

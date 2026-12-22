@@ -1325,10 +1325,11 @@ private fun JarvisTopBar(
                 }
                 val modeBadge = NetworkMonitor.formatModeBadge(NetworkMonitor.currentMode(LocalContext.current))
                 val isOnlineMode = modeBadge == NetworkMonitor.BADGE_ONLINE
+                val eyeBadge = UnifiedAgentBrain.formatVisionStatusBadge(JarvisAccessibilityService.instance != null)
                 Text(
-                    text = modeBadge,
+                    text = "$modeBadge  ·  $eyeBadge",
                     color = if (isOnlineMode) GreenActive else Color(0xFFFFB74D),
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
