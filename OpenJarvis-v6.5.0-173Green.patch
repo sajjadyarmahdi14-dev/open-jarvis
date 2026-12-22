@@ -1,0 +1,526 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 0eac80b2..c2c25953 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 66
+-        versionName = "6.4.0"
++        versionCode = 67
++        versionName = "6.5.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+index 87899e52..cf94e500 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+@@ -64,9 +64,10 @@ object DynamicIslandOverlay {
+             IslandState.DONE -> if (isFa) "انجام شد" else "Done"
+             IslandState.ERROR -> if (isFa) "خطا رخ داد" else "Something went wrong"
+         }
+-        val cleanCaption = rawCaption.trim().ifBlank { defaultCaption }.take(34)
++        val sanitizedCaption = UnifiedAgentBrain.stripRawActionTags(rawCaption)
++        val cleanCaption = sanitizedCaption.trim().ifBlank { defaultCaption }.take(34)
+         val widthDp = when (state) {
+-            IslandState.IDLE -> 84f
++            IslandState.IDLE -> 44f
+             IslandState.LISTENING -> 212f
+             IslandState.WORKING -> 236f
+             IslandState.SPEAKING -> 196f
+@@ -137,7 +138,7 @@ object DynamicIslandOverlay {
+                         PixelFormat.TRANSLUCENT
+                     ).apply {
+                         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+-                        y = dp(appCtx, 8f).roundToInt()
++                        y = dp(appCtx, 4f).roundToInt()
+                     }
+                     created.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                     wm.addView(created, lp)
+@@ -282,15 +283,22 @@ object DynamicIslandOverlay {
+             val r = (h - pad * 2f) / 2f
+ 
+             pillRect.set(pad, pad, w - pad, h - pad)
++            if (snapshot.state == IslandState.IDLE) {
++                pillPaint.color = Color.argb(120, 11, 14, 20)
++                borderPaint.color = Color.argb(45, 56, 189, 248)
++            } else {
++                pillPaint.color = Color.argb(236, 11, 14, 20)
++                borderPaint.color = Color.argb(95, 56, 189, 248)
++            }
+             canvas.drawRoundRect(pillRect, r, r, pillPaint)
+             canvas.drawRoundRect(pillRect, r, r, borderPaint)
+ 
+             val cy = h / 2f
+             when (snapshot.state) {
+                 IslandState.IDLE -> {
+-                    val pulse = 0.7f + 0.3f * abs(sin(phase * Math.PI)).toFloat()
+-                    accentPaint.color = Color.argb((pulse * 220).roundToInt(), 34, 211, 238)
+-                    canvas.drawCircle(w / 2f, cy, (4.2f + pulse * 1.4f) * density, accentPaint)
++                    val pulse = 0.65f + 0.35f * abs(sin(phase * Math.PI)).toFloat()
++                    accentPaint.color = Color.argb((pulse * 170).roundToInt(), 34, 211, 238)
++                    canvas.drawCircle(w / 2f, cy, (3.0f + pulse * 0.9f) * density, accentPaint)
+                 }
+                 IslandState.LISTENING -> {
+                     accentPaint.color = Color.rgb(34, 211, 238)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 5c276109..3a6b0a2a 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -1163,8 +1163,25 @@ class JarvisVoiceService : Service() {
+                     updateNotification("Processing speech: $transcript")
+ 
+                     // -------------------------------------------------------------
+-                    // Check Zero-Token LocalCommandRouter FIRST on Dispatchers.IO!
++                    // v6.5.0 Strict Dual-Mode Routing:
++                    // - ONLINE: NEVER hijack via LocalCommandRouter or legacy [ACTION:...] chat stream!
++                    //   Route EVERY utterance straight into UnifiedAgentBrain.runAutonomousGoalLoop.
++                    // - OFFLINE: fall back to LocalCommandRouter only.
+                     // -------------------------------------------------------------
++                    if (BargeInController.isExplicitStopPhrase(transcript)) {
++                        emitCommandTrace(transcript, "STOP", SystemClock.elapsedRealtime() - turnStartMs)
++                        executeAtomicBargeIn(isFa = isFa)
++                        return@withTimeout
++                    }
++                    val activeRoutingMode = NetworkMonitor.currentMode(applicationContext)
++                    if (activeRoutingMode == NetworkMonitor.RoutingMode.ONLINE_AI) {
++                        emitCommandTrace(transcript, "AGENT", SystemClock.elapsedRealtime() - turnStartMs)
++                        Log.i(TAG, "ONLINE mode: bypassing LocalCommandRouter & legacy chat stream -> UnifiedAgentBrain for '$transcript'")
++                        handleStandaloneCommand(transcript)
++                        return@withTimeout
++                    }
++
++                    // OFFLINE_LOCAL fallback ONLY
+                     val localResult = withContext(Dispatchers.IO) {
+                         LocalCommandRouter.route(applicationContext, transcript)
+                     }
+@@ -2910,6 +2927,8 @@ class JarvisVoiceService : Service() {
+         // Strip raw URLs
+         clean = clean.replace(Regex("https?://\\S+"), "")
+         clean = clean.replace(Regex("www\\.\\S+"), "")
++        // v6.5.0: Defensively strip any raw [ACTION:...] or internal bracket tags before TTS
++        clean = UnifiedAgentBrain.stripRawActionTags(clean)
+         // Strip markdown formatting (*, #, `, ~, _)
+         clean = clean.replace(Regex("[*_#~]"), "")
+         return clean.trim()
+@@ -3088,32 +3107,34 @@ class JarvisVoiceService : Service() {
+     }
+ 
+     fun speakBritish(text: String, onFinished: (() -> Unit)? = null) {
+-        val clean = UtteranceStitcher.sanitizeLiteralText(text)
++        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
++        val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
+         if (clean.isNotBlank()) {
+             lastSpokenText = clean
+         }
+-        if (text.isBlank()) {
++        if (sanitized.isBlank()) {
+             isProcessing = false
+             acousticState = AcousticState.IDLE
+             onFinished?.invoke()
+             return
+         }
+-        enqueueSpeech(text, onFinished)
++        enqueueSpeech(sanitized, onFinished)
+     }
+ 
+     fun speakWithLanguage(text: String, languageHint: String?, onFinished: (() -> Unit)? = null) {
+-        val clean = UtteranceStitcher.sanitizeLiteralText(text)
++        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
++        val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
+         if (clean.isNotBlank()) {
+             lastSpokenText = clean
+         }
+-        if (text.isBlank()) {
++        if (sanitized.isBlank()) {
+             isProcessing = false
+             acousticState = AcousticState.IDLE
+             onFinished?.invoke()
+             return
+         }
+         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.SPEAKING, isFa = languageHint == "fa")
+-        enqueueSpeech(text, onFinished, languageHint)
++        enqueueSpeech(sanitized, onFinished, languageHint)
+     }
+ 
+     private fun stopCurrentPlayback() {
+@@ -3612,6 +3633,12 @@ class JarvisVoiceService : Service() {
+             },
+             onInterruptCue = { cue ->
+                 if (BargeInController.isExplicitStopPhrase(cue)) {
++                    activeTurnJob?.cancel()
++                    activeTurnJob = null
++                    isProcessingUserTurn.set(false)
++                    isCommandInFlight.set(false)
++                    isProcessing = false
++                    proVoiceEngine?.notifyProcessing(false)
+                     executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
+                     runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
+                 }
+@@ -3661,43 +3688,79 @@ class JarvisVoiceService : Service() {
+         }
+ 
+         // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
+-        scope.launch(Dispatchers.IO) {
+-            DynamicIslandOverlay.show(
+-                applicationContext,
+-                DynamicIslandOverlay.IslandState.WORKING,
+-                if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
+-                isFa
+-            )
+-            UnifiedAgentBrain.runAutonomousGoalLoop(
+-                context = applicationContext,
+-                goal = clean,
+-                maxSteps = UnifiedAgentBrain.MAX_STEPS,
+-                onNetworkDrop = { _ ->
+-                    // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
+-                    val fallback = LocalCommandRouter.route(applicationContext, clean)
+-                    val fbReply = if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
+-                        fallback.spokenFeedback
+-                    } else {
+-                        if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
+-                    }
+-                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
+-                    broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
+-                    enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
+-                }
+-            ) { progressReply, step, isDone ->
+-                val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
+-                if (cleanReply.isNotBlank()) {
+-                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
+-                    enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+-                }
++        activeTurnJob?.cancel()
++        val agentJob = scope.launch(Dispatchers.IO) {
++            isProcessingUserTurn.set(true)
++            isCommandInFlight.set(true)
++            isProcessing = true
++            try {
+                 DynamicIslandOverlay.show(
+                     applicationContext,
+-                    if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
+-                    cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
++                    DynamicIslandOverlay.IslandState.WORKING,
++                    if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
+                     isFa
+                 )
++                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
++                withTimeout(60_000L) {
++                    UnifiedAgentBrain.runAutonomousGoalLoop(
++                        context = applicationContext,
++                        goal = clean,
++                        maxSteps = UnifiedAgentBrain.MAX_STEPS,
++                        onNetworkDrop = { _ ->
++                            // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
++                            val fallback = LocalCommandRouter.route(applicationContext, clean)
++                            val fbReply = UnifiedAgentBrain.stripRawActionTags(
++                                if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
++                                    fallback.spokenFeedback
++                                } else {
++                                    if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
++                                }
++                            )
++                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
++                            broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
++                            enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
++                        }
++                    ) { progressReply, step, isDone ->
++                        val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
++                        if (cleanReply.isNotBlank()) {
++                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
++                            enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
++                        }
++                        DynamicIslandOverlay.show(
++                            applicationContext,
++                            if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
++                            cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
++                            isFa
++                        )
++                    }
++                }
++            } catch (e: TimeoutCancellationException) {
++                val msg = if (isFa) "زمان انجام دستور تمام شد قربان." else "That took too long, sir. Ready for your next command."
++                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Timed out")
++                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Timed out", isFa)
++                broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
++                enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
++            } catch (_: kotlinx.coroutines.CancellationException) {
++                Log.i(TAG, "Standalone agent turn cancelled cleanly for '$clean'")
++            } catch (e: Exception) {
++                val msg = UnifiedAgentBrain.stripRawActionTags(
++                    e.message?.take(60) ?: if (isFa) "خطایی رخ داد قربان." else "Something went wrong, sir."
++                )
++                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Error")
++                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Error", isFa)
++                broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
++                enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
++            } finally {
++                isProcessingUserTurn.set(false)
++                isCommandInFlight.set(false)
++                isProcessing = false
++                proVoiceEngine?.notifyProcessing(false)
++                if (activeTurnJob === coroutineContext[Job]) {
++                    activeTurnJob = null
++                }
+             }
+         }
++        activeTurnJob = agentJob
+     }
+ 
+     /**
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+index eaf3d0b1..252fe521 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+@@ -82,11 +82,26 @@ class NativeSpeechRecognizerManager(
+         const val INITIAL_BACKOFF_MS = 300L
+         const val MAX_BACKOFF_MS = 4_000L
+         const val MAX_FOLLOW_UP_LISTENS = 1
+-        // v4.0.0 Patient end-of-speech silence tolerance (never cuts off mid-sentence)
+-        const val DEFAULT_COMPLETE_SILENCE_MS = 3000L
+-        const val PERSIAN_COMPLETE_SILENCE_MS = 3000L
+-        const val POSSIBLY_COMPLETE_SILENCE_MS = 2500L
+-        const val MIN_SPEECH_LENGTH_MS = 1500L
++        // v6.5.0 Patient end-of-speech silence tolerance for long multi-clause commands
++        const val DEFAULT_COMPLETE_SILENCE_MS = 3500L
++        const val PERSIAN_COMPLETE_SILENCE_MS = 3500L
++        const val POSSIBLY_COMPLETE_SILENCE_MS = 3000L
++        const val MIN_SPEECH_LENGTH_MS = 2000L
++
++        /**
++         * Preserves earlier spoken clauses when Android resets partial recognition buffers mid-sentence.
++         */
++        fun accumulatePartialTranscript(previous: String, incoming: String): String {
++            val prev = previous.trim()
++            val next = incoming.trim()
++            if (next.isBlank()) return prev
++            if (prev.isBlank()) return next
++            val prevLow = prev.lowercase(Locale.ROOT)
++            val nextLow = next.lowercase(Locale.ROOT)
++            if (nextLow.startsWith(prevLow) || nextLow.contains(prevLow)) return next
++            if (prevLow.startsWith(nextLow)) return prev
++            return if (prev.length >= 12 && next.length < prev.length / 2) "$prev $next" else next
++        }
+ 
+         fun resolveSilenceLengthMs(languageCode: String): Long {
+             val lang = languageCode.trim().lowercase(Locale.ROOT)
+@@ -360,8 +375,8 @@ class NativeSpeechRecognizerManager(
+             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+             val text = matches?.firstOrNull()?.trim().orEmpty()
+             if (text.isBlank()) return
+-            lastPartialTranscript = text
+-            onPartialTranscript?.invoke(text)
++            lastPartialTranscript = accumulatePartialTranscript(lastPartialTranscript, text)
++            onPartialTranscript?.invoke(lastPartialTranscript)
+ 
+             // Instant barge-in if speaking when wake word or stop phrase appears in partial transcript
+             if (isSpeakingProvider() && BargeInController.isInstantInterruptPhrase(text)) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 160b0172..ed18664e 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -110,11 +110,17 @@ object UnifiedAgentBrain {
+         if (raw.isBlank()) return ""
+         var clean = DirectLlmClient.stripThinkingTags(raw)
+         clean = RAW_BRACKET_ACTION_RE.replace(clean, " ")
++        clean = UNCLOSED_ACTION_TAG_RE.replace(clean, " ")
+         clean = GENERIC_UPPER_TAG_RE.replace(clean, " ")
+         clean = clean.replace(Regex("""\s{2,}"""), " ").trim()
+         return clean
+     }
+ 
++    private val UNCLOSED_ACTION_TAG_RE = Regex(
++        """\[\s*(?:ACTION|CMD|TOOL|CALL|SYSTEM|OPEN_?CAMERA|OPEN_?APP|OPEN_?URL|TAP|TYPE|SWIPE|SCROLL)\b[^\]]*$""",
++        RegexOption.IGNORE_CASE
++    )
++
+     /**
+      * Parses a structured JSON response from the LLM:
+      * `{ "reply": "...", "action": "none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape", "x": 0, "y": 0, "text": "", "label": "" }`
+@@ -593,6 +599,8 @@ object UnifiedAgentBrain {
+                 null
+             }
+ 
++            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "Thinking...")
++
+             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
+             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+             val ranked = ApiKeyPool.getRankedHealthyKeys()
+@@ -707,7 +715,16 @@ object UnifiedAgentBrain {
+         val rect = Rect()
+         found.getBoundsInScreen(rect)
+         if (!rect.isEmpty) {
+-            GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
++            val cx = rect.centerX().toFloat()
++            val cy = rect.centerY().toFloat()
++            StickerPilotOverlay.glideTo(
++                context,
++                cx,
++                cy,
++                StickerPilotOverlay.BuddyState.TAPPING,
++                "Tapping ${rawLabel.trim().take(16)}"
++            )
++            GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+         }
+         return if (found.isClickable) {
+             found.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+index bdbfcdd3..cb8433df 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+@@ -101,11 +101,11 @@ class UltimateV400Test {
+ 
+     @Test
+     fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
+-        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
+-        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+-        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
+-        assertEquals(1500L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
++        assertEquals(2000L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
+index f359a3b3..7a7ab784 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
+@@ -31,7 +31,7 @@ class V500Phase1Test {
+     fun dynamicIsland_resolvesAllStatesAndWidths() {
+         val idle = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.IDLE)
+         assertEquals("", idle.caption)
+-        assertEquals(84f, idle.targetWidthDp, 0.01f)
++        assertEquals(44f, idle.targetWidthDp, 0.01f)
+         assertNull(idle.autoCollapseMs)
+ 
+         val listeningEn = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.LISTENING, isFa = false)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+index 56317c63..fd1c3883 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+@@ -92,10 +92,10 @@ class V600RedesignTest {
+ 
+     @Test
+     fun nativeSpeechRecognizerUsesPatientSilenceThresholds() {
+-        assertEquals(3000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
+-        assertEquals(3000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+-        assertEquals(2500L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
+-        assertEquals(1500L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(3500L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(3500L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(3000L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(2000L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+new file mode 100644
+index 00000000..9e72a2af
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+@@ -0,0 +1,99 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM tests for OpenJarvis v6.5.0 real-device fixes:
++ * 1. Raw `[ACTION:...]` tag sanitization for TTS and Dynamic Island captions.
++ * 2. Strict ONLINE routing (bypassing LocalCommandRouter / legacy chat stream) for "go to images", "google hello", and multi-clause goals.
++ * 3. Patient silence tolerance (>= 3000ms) and segmented partial transcript accumulation.
++ * 4. Compact subtle idle Dynamic Island pill and Sticker Pilot label-tap bubble text.
++ */
++class V650RealRoutingAndMicTest {
++
++    @Test
++    fun stripRawActionTags_removesLaunchAppAndUnclosedTags() {
++        val raw = "[ACTION:launchApp|target=Gallery]"
++        assertEquals("", UnifiedAgentBrain.stripRawActionTags(raw))
++
++        val mixed = "Opening it now. [ACTION:launchApp|target=Gallery]"
++        assertEquals("Opening it now.", UnifiedAgentBrain.stripRawActionTags(mixed))
++
++        val unclosed = "One moment [ACTION:launchApp|target=Gallery"
++        assertEquals("One moment", UnifiedAgentBrain.stripRawActionTags(unclosed))
++    }
++
++    @Test
++    fun dynamicIsland_sanitizesRawActionCaptionAndUsesCompactIdleWidth() {
++        val working = DynamicIslandOverlay.resolveSnapshot(
++            DynamicIslandOverlay.IslandState.WORKING,
++            "[ACTION:launchApp|target=Gallery]"
++        )
++        assertFalse(working.caption.contains("ACTION"))
++        assertFalse(working.caption.contains("launchApp"))
++        assertEquals("Checking screen...", working.caption)
++
++        val idle = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.IDLE)
++        assertEquals(44f, idle.targetWidthDp, 0.01f)
++    }
++
++    @Test
++    fun onlineRoutingMode_bypassesLocalShortcutsForAllUtterances() {
++        assertEquals(
++            NetworkMonitor.RoutingMode.ONLINE_AI,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = true, hasHealthyApiKey = true)
++        )
++        assertEquals(
++            NetworkMonitor.RoutingMode.OFFLINE_LOCAL,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = false, hasHealthyApiKey = true)
++        )
++        assertEquals(
++            NetworkMonitor.RoutingMode.OFFLINE_LOCAL,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = true, hasHealthyApiKey = false)
++        )
++    }
++
++    @Test
++    fun speechRecognizer_hasPatientSilenceThresholdsForMultiClauseCommands() {
++        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 3000L)
++        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 3000L)
++        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 3000L)
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++    }
++
++    @Test
++    fun accumulatePartialTranscript_preservesEarlierClauseOnReset() {
++        val first = "open chrome and google the song hello"
++        val resetTail = "go to images"
++        val merged = NativeSpeechRecognizerManager.accumulatePartialTranscript(first, resetTail)
++        assertTrue(merged.contains("open chrome"))
++        assertTrue(merged.contains("go to images"))
++
++        val growing = "open chrome and google the song hello and go to images"
++        assertEquals(growing, NativeSpeechRecognizerManager.accumulatePartialTranscript(first, growing))
++    }
++
++    @Test
++    fun stickerPilot_formatsLabelTapBubbleText() {
++        assertEquals(
++            "Tapping Images",
++            StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.TAPPING, "Tapping Images")
++        )
++        assertEquals(
++            "Thinking...",
++            StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.THINKING, "Thinking...")
++        )
++    }
++
++    @Test
++    fun bargeIn_recognizesEnglishAndPersianStopPhrases() {
++        assertTrue(BargeInController.isExplicitStopPhrase("stop"))
++        assertTrue(BargeInController.isExplicitStopPhrase("jarvis"))
++        assertTrue(BargeInController.isExplicitStopPhrase("بایست"))
++        assertTrue(BargeInController.isExplicitStopPhrase("وایسا"))
++    }
++}

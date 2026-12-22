@@ -93,9 +93,9 @@ class V600RedesignTest {
     @Test
     fun nativeSpeechRecognizerUsesPatientSilenceThresholds() {
         assertEquals(3500L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
-        assertEquals(3000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+        assertEquals(3500L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
         assertEquals(3000L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
-        assertEquals(1500L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+        assertEquals(2000L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
     }
 
     @Test
