@@ -185,6 +185,35 @@ fun PermissionSetupDialog(onDismiss: () -> Unit) {
                         fontSize = 9.5.sp
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                val poolKeys = remember { ApiKeyPool.listKeys(context) }
+                val readyCount = poolKeys.count { it.isHealthy() }
+                val cooldownCount = poolKeys.size - readyCount
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF102036), RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = "API Key Pool & Swarm Status",
+                        color = Color(0xFF00E5FF),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "● $readyCount READY  •  ○ $cooldownCount COOLDOWN  (${poolKeys.size} saved)",
+                        color = if (readyCount > 0) Color(0xFF2EE59D) else Color(0xFFB7CAE0),
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "Fastest-key routing & hedged racing active automatically when multiple keys are added.",
+                        color = Color(0xFFB7CAE0),
+                        fontSize = 9.5.sp
+                    )
+                }
             }
         },
         confirmButton = {

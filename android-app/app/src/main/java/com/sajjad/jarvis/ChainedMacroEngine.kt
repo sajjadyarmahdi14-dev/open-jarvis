@@ -127,6 +127,20 @@ object ChainedMacroEngine {
     }
 
     /** Already-Done check: skip redundant Clear/Reset when display text is already empty or "0". */
+    /**
+     * Pure-JVM check indicating whether two macro steps can safely execute concurrently
+     * (e.g., launching an app while saving a quick note or memory entry).
+     */
+    fun areStepsIndependent(stepA: String, stepB: String): Boolean {
+        val a = normalize(stepA).lowercase(Locale.ROOT)
+        val b = normalize(stepB).lowercase(Locale.ROOT)
+        if (a.isBlank() || b.isBlank()) return false
+        val uiDependentKeywords = listOf("play first", "scroll", "tap", "click", "clear", "shutter", "type", "پخش", "بزن", "پاک")
+        val aUi = uiDependentKeywords.any { a.contains(it) }
+        val bUi = uiDependentKeywords.any { b.contains(it) }
+        return !(aUi || bUi)
+    }
+
     fun shouldSkipClearCalculator(currentDisplayText: String): Boolean {
         val t = currentDisplayText.trim()
         return t.isEmpty() || t == "0" || t == "۰"

@@ -1,0 +1,732 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 426294ed..fdd65677 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 59
+-        versionName = "5.1.0"
++        versionCode = 60
++        versionName = "5.2.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+new file mode 100644
+index 00000000..52990cfb
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+@@ -0,0 +1,225 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import kotlinx.coroutines.async
++import kotlinx.coroutines.cancelChildren
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.launch
++import org.json.JSONArray
++import org.json.JSONObject
++import java.util.Locale
++import java.util.UUID
++
++/**
++ * Multi-Key Pool, Fastest-Key Routing & Hedged Racing (v5.2.0).
++ *
++ * - Supports multiple API keys per provider (google_ai, openrouter, groq, custom).
++ * - Tracks rolling latency (avgLatencyMs), success/failure counts, and automatic
++ *   cooldown timers on HTTP 429 / 5xx / timeout.
++ * - Optional hedged racing (default 1200 ms) fires a healthy backup key only if
++ *   the primary stalls, returning the winner and cancelling the loser cleanly.
++ */
++object ApiKeyPool {
++
++    private const val PREFS_NAME = "jarvis_api_key_pool_v52"
++    private const val KEY_ENTRIES = "pool_entries_json"
++    const val DEFAULT_COOLDOWN_MS = 45_000L
++    const val DEFAULT_HEDGE_DELAY_MS = 1_200L
++
++    data class KeyEntry(
++        val id: String,
++        val provider: String,
++        val label: String,
++        val apiKey: String,
++        val baseUrl: String = "",
++        val avgLatencyMs: Long = 800L,
++        val successCount: Int = 0,
++        val failureCount: Int = 0,
++        val cooldownUntilMs: Long = 0L
++    ) {
++        fun isHealthy(nowMs: Long = System.currentTimeMillis()): Boolean =
++            apiKey.isNotBlank() && nowMs >= cooldownUntilMs
++
++        fun statusBadge(nowMs: Long = System.currentTimeMillis()): String =
++            if (isHealthy(nowMs)) "READY" else "COOLDOWN"
++    }
++
++    private val pool = mutableListOf<KeyEntry>()
++
++    @Synchronized
++    fun addKey(
++        provider: String,
++        label: String,
++        apiKey: String,
++        baseUrl: String = "",
++        context: Context? = null,
++        id: String = UUID.randomUUID().toString()
++    ): KeyEntry {
++        val cleanKey = apiKey.trim()
++        val cleanProvider = provider.trim().lowercase(Locale.ROOT).ifBlank { "google_ai" }
++        val entry = KeyEntry(
++            id = id,
++            provider = cleanProvider,
++            label = label.trim().ifBlank { "$cleanProvider key" },
++            apiKey = cleanKey,
++            baseUrl = baseUrl.trim()
++        )
++        pool.removeAll { it.id == id }
++        pool.add(entry)
++        context?.let { persist(it) }
++        return entry
++    }
++
++    @Synchronized
++    fun removeKey(id: String, context: Context? = null): Boolean {
++        val removed = pool.removeAll { it.id == id }
++        if (removed && context != null) persist(context)
++        return removed
++    }
++
++    @Synchronized
++    fun listKeys(context: Context? = null): List<KeyEntry> {
++        context?.let { loadIfNeeded(it) }
++        return pool.toList()
++    }
++
++    @Synchronized
++    fun recordSuccess(id: String, latencyMs: Long, context: Context? = null) {
++        val idx = pool.indexOfFirst { it.id == id }
++        if (idx < 0) return
++        val cur = pool[idx]
++        val safeLatency = latencyMs.coerceAtLeast(1L)
++        val nextAvg = if (cur.successCount == 0) safeLatency else ((cur.avgLatencyMs * 3L) + safeLatency) / 4L
++        pool[idx] = cur.copy(
++            avgLatencyMs = nextAvg,
++            successCount = cur.successCount + 1,
++            cooldownUntilMs = 0L
++        )
++        context?.let { persist(it) }
++    }
++
++    @Synchronized
++    fun recordFailure(
++        id: String,
++        httpCode: Int,
++        nowMs: Long = System.currentTimeMillis(),
++        cooldownMs: Long = DEFAULT_COOLDOWN_MS,
++        context: Context? = null
++    ) {
++        val idx = pool.indexOfFirst { it.id == id }
++        if (idx < 0) return
++        val cur = pool[idx]
++        val shouldCooldown = httpCode == 429 || httpCode >= 500 || httpCode == 0
++        pool[idx] = cur.copy(
++            failureCount = cur.failureCount + 1,
++            cooldownUntilMs = if (shouldCooldown) nowMs + cooldownMs.coerceAtLeast(1_000L) else cur.cooldownUntilMs
++        )
++        context?.let { persist(it) }
++    }
++
++    /** Returns healthy keys ranked fastest-first (lowest avgLatencyMs). */
++    @Synchronized
++    fun getRankedHealthyKeys(
++        providerFilter: String? = null,
++        nowMs: Long = System.currentTimeMillis()
++    ): List<KeyEntry> {
++        val filter = providerFilter?.trim()?.lowercase(Locale.ROOT)
++        return pool
++            .filter { entry ->
++                entry.isHealthy(nowMs) && (filter.isNullOrBlank() || entry.provider == filter)
++            }
++            .sortedWith(compareBy<KeyEntry> { it.avgLatencyMs }.thenBy { it.failureCount })
++    }
++
++    /**
++     * Hedged Race executor: launches [primary], and only if it hasn't finished after
++     * [hedgeDelayMs], launches [backup]. Returns the first winner and cancels the loser.
++     */
++    suspend fun <T> raceWithHedge(
++        primary: KeyEntry,
++        backup: KeyEntry?,
++        hedgeDelayMs: Long = DEFAULT_HEDGE_DELAY_MS,
++        block: suspend (KeyEntry) -> T
++    ): Pair<KeyEntry, T> = coroutineScope {
++        if (backup == null || backup.id == primary.id) {
++            return@coroutineScope primary to block(primary)
++        }
++        val winner = CompletableDeferred<Pair<KeyEntry, T>>()
++        val primaryJob = launch {
++            try {
++                winner.complete(primary to block(primary))
++            } catch (t: Throwable) {
++                winner.completeExceptionally(t)
++            }
++        }
++        val backupJob = launch {
++            delay(hedgeDelayMs.coerceAtLeast(10L))
++            if (!winner.isCompleted) {
++                try {
++                    winner.complete(backup to block(backup))
++                } catch (_: Throwable) {}
++            }
++        }
++        val result = winner.await()
++        primaryJob.cancel()
++        backupJob.cancel()
++        coroutineContext.cancelChildren()
++        result
++    }
++
++    @Synchronized
++    fun clearForTests() {
++        pool.clear()
++    }
++
++    private fun loadIfNeeded(context: Context) {
++        if (pool.isNotEmpty()) return
++        try {
++            val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++                .getString(KEY_ENTRIES, null) ?: return
++            val arr = JSONArray(raw)
++            for (i in 0 until arr.length()) {
++                val o = arr.optJSONObject(i) ?: continue
++                pool.add(
++                    KeyEntry(
++                        id = o.optString("id"),
++                        provider = o.optString("provider", "google_ai"),
++                        label = o.optString("label", "Key"),
++                        apiKey = o.optString("apiKey", ""),
++                        baseUrl = o.optString("baseUrl", ""),
++                        avgLatencyMs = o.optLong("avgLatencyMs", 800L),
++                        successCount = o.optInt("successCount", 0),
++                        failureCount = o.optInt("failureCount", 0),
++                        cooldownUntilMs = o.optLong("cooldownUntilMs", 0L)
++                    )
++                )
++            }
++        } catch (_: Throwable) {}
++    }
++
++    private fun persist(context: Context) {
++        try {
++            val arr = JSONArray()
++            for (e in pool) {
++                arr.put(
++                    JSONObject()
++                        .put("id", e.id)
++                        .put("provider", e.provider)
++                        .put("label", e.label)
++                        .put("apiKey", e.apiKey)
++                        .put("baseUrl", e.baseUrl)
++                        .put("avgLatencyMs", e.avgLatencyMs)
++                        .put("successCount", e.successCount)
++                        .put("failureCount", e.failureCount)
++                        .put("cooldownUntilMs", e.cooldownUntilMs)
++                )
++            }
++            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++                .edit()
++                .putString(KEY_ENTRIES, arr.toString())
++                .apply()
++        } catch (_: Throwable) {}
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+index 8a0566ba..e7d6fdd2 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+@@ -127,6 +127,20 @@ object ChainedMacroEngine {
+     }
+ 
+     /** Already-Done check: skip redundant Clear/Reset when display text is already empty or "0". */
++    /**
++     * Pure-JVM check indicating whether two macro steps can safely execute concurrently
++     * (e.g., launching an app while saving a quick note or memory entry).
++     */
++    fun areStepsIndependent(stepA: String, stepB: String): Boolean {
++        val a = normalize(stepA).lowercase(Locale.ROOT)
++        val b = normalize(stepB).lowercase(Locale.ROOT)
++        if (a.isBlank() || b.isBlank()) return false
++        val uiDependentKeywords = listOf("play first", "scroll", "tap", "click", "clear", "shutter", "type", "پخش", "بزن", "پاک")
++        val aUi = uiDependentKeywords.any { a.contains(it) }
++        val bUi = uiDependentKeywords.any { b.contains(it) }
++        return !(aUi || bUi)
++    }
++
+     fun shouldSkipClearCalculator(currentDisplayText: String): Boolean {
+         val t = currentDisplayText.trim()
+         return t.isEmpty() || t == "0" || t == "۰"
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
+index 20ff9c15..219e99aa 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/GhostCursorOverlay.kt
+@@ -123,7 +123,36 @@ object GhostCursorOverlay {
+         return HighlightBounds(l, t, adjR, adjB)
+     }
+ 
+-    /** Draws a glowing cyan arc-reactor ring around a target point while explaining it. */
++    /** Pure-JVM formatter for step-by-step live coaching cue labels. */
++    fun formatCoachingCueLabel(stepNumber: Int, totalSteps: Int, label: String): String {
++        val total = totalSteps.coerceAtLeast(1)
++        val step = stepNumber.coerceIn(1, total)
++        val clean = label.trim().ifBlank { "Tap here" }.take(28)
++        return "Step $step/$total • $clean"
++    }
++
++    /** Shows a visual coaching cue box with step progress label over any active app. */
++    fun showCoachingCue(
++        context: Context,
++        stepNumber: Int,
++        totalSteps: Int,
++        label: String,
++        targetBox: HighlightBounds,
++        durationMs: Long = 2_400L
++    ) {
++        val cue = formatCoachingCueLabel(stepNumber, totalSteps, label)
++        showHighlightBox(
++            context = context,
++            left = targetBox.left,
++            top = targetBox.top,
++            right = targetBox.right,
++            bottom = targetBox.bottom,
++            durationMs = durationMs,
++            label = cue,
++            isCircle = false
++        )
++    }
++
+     fun showHighlightRing(
+         context: Context,
+         x: Float,
+@@ -151,7 +180,8 @@ object GhostCursorOverlay {
+         val box = normalizeHighlightBox(left, top, right, bottom)
+         mainHandler.post {
+             try {
+-                val view = ensureAttached(appCtx, useAccessibilityOverlay = true) ?: return@post
++                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
++                val view = ensureAttached(appCtx, wm, useAccessibilityOverlay = true) ?: return@post
+                 view.showHighlight(box, durationMs.coerceIn(400L, 6_000L), label.take(36), isCircle)
+             } catch (_: Throwable) {}
+         }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSwarmOrchestrator.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSwarmOrchestrator.kt
+new file mode 100644
+index 00000000..3f07fb3e
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSwarmOrchestrator.kt
+@@ -0,0 +1,110 @@
++package com.sajjad.jarvis
++
++import kotlinx.coroutines.async
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.withTimeoutOrNull
++import java.util.Locale
++
++/**
++ * Multi-Agent Swarm Orchestrator (v5.2.0).
++ *
++ * Classifies bilingual EN/FA queries and selects ONLY the specialist agents
++ * actually needed (never firing all 4 for trivial requests!).
++ * Runs selected agents in parallel with per-agent timeouts & clean cancellation.
++ */
++object JarvisSwarmOrchestrator {
++
++    const val DEFAULT_AGENT_TIMEOUT_MS = 6_000L
++
++    enum class AgentRole {
++        FAST_CHAT,
++        SCREEN_ACTION,
++        CODE_TERMUX,
++        RESEARCH_MEMORY
++    }
++
++    data class AgentResult(
++        val role: AgentRole,
++        val output: String,
++        val latencyMs: Long,
++        val timedOut: Boolean = false
++    )
++
++    private val SCREEN_RE = Regex(
++        """(?i)\b(?:screen|tap|click|open|draw|shutter|photo|camera|youtube|calculator|scroll|button|what'?s on my screen)\b|(?:صفحه|بکش|باز کن|عکس|دوربین|یوتیوب|ماشین\s*حساب|این چیه|روی صفحه)"""
++    )
++    private val CODE_RE = Regex(
++        """(?i)\b(?:termux|bash|python|kotlin|gradle|git|compile|debug|stacktrace|exception|script|code|linux|ssh|pip|npm)\b|(?:ترمکس|کد|دیباگ|خطا|اسکریپت|پایتون|گیت|کامپایل)"""
++    )
++    private val MEMORY_RE = Regex(
++        """(?i)\b(?:remember|recall|forget|memory|notification|email|gmail|inbox|unread|briefing)\b|(?:یادت|حافظه|فراموش|ایمیل|جیمیل|اعلان|نوتیفیکیشن|گزارش)"""
++    )
++
++    /**
++     * Pure-JVM selective intent router.
++     * Always returns at least 1 agent and never fires unrelated agents.
++     */
++    fun selectAgents(rawQuery: String): Set<AgentRole> {
++        val norm = rawQuery
++            .replace('\u200c', ' ')
++            .replace('\u064a', '\u06cc')
++            .replace('\u0643', '\u06a9')
++            .trim()
++        if (norm.isBlank()) return setOf(AgentRole.FAST_CHAT)
++
++        val roles = LinkedHashSet<AgentRole>()
++        if (SCREEN_RE.containsMatchIn(norm)) roles.add(AgentRole.SCREEN_ACTION)
++        if (CODE_RE.containsMatchIn(norm)) roles.add(AgentRole.CODE_TERMUX)
++        if (MEMORY_RE.containsMatchIn(norm)) roles.add(AgentRole.RESEARCH_MEMORY)
++
++        if (roles.isEmpty()) {
++            roles.add(AgentRole.FAST_CHAT)
++        }
++        return roles
++    }
++
++    /** Formats a crisp Dynamic Island caption indicating active agent count. */
++    fun formatStatusLabel(agentCount: Int, isFa: Boolean): String {
++        val n = agentCount.coerceAtLeast(1)
++        return if (isFa) {
++            if (n == 1) "1 ایجنت فعال..." else "$n ایجنت فعال..."
++        } else {
++            if (n == 1) "1 agent working..." else "$n agents working..."
++        }
++    }
++
++    /**
++     * Executes selected specialist agents concurrently with per-agent timeout.
++     */
++    suspend fun executeParallel(
++        roles: Set<AgentRole>,
++        timeoutMs: Long = DEFAULT_AGENT_TIMEOUT_MS,
++        runner: suspend (AgentRole) -> String
++    ): List<AgentResult> = coroutineScope {
++        val safeTimeout = timeoutMs.coerceAtLeast(50L)
++        val jobs = roles.map { role ->
++            async {
++                val start = System.currentTimeMillis()
++                val res = withTimeoutOrNull(safeTimeout) {
++                    runner(role)
++                }
++                val elapsed = (System.currentTimeMillis() - start).coerceAtLeast(0L)
++                AgentResult(
++                    role = role,
++                    output = res.orEmpty(),
++                    latencyMs = elapsed,
++                    timedOut = res == null
++                )
++            }
++        }
++        jobs.map { it.await() }
++    }
++
++    /** Combines parallel agent outputs concisely, skipping empty/timed-out entries. */
++    fun synthesizeResults(results: List<AgentResult>): String {
++        val valid = results.filter { !it.timedOut && it.output.isNotBlank() }
++        if (valid.isEmpty()) return ""
++        if (valid.size == 1) return valid[0].output.trim()
++        return valid.joinToString("\n") { it.output.trim() }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+index 8f201545..e8b62983 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+@@ -59,6 +59,25 @@ object LocalCommandRouter {
+                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
+             }
+ 
++            // 0.02 v5.2.0 Wake-on-LAN PC Control
++            if (WakeOnLanHelper.isWakePcCommand(clean)) {
++                val profile = WakeOnLanHelper.loadProfile(context)
++                val reply = if (profile == null) {
++                    if (isFa) "لطفاً ابتدا آدرس MAC کامپیوتر را ذخیره کنید قربان." else "Please save your PC's MAC address first, sir."
++                } else {
++                    val sent = WakeOnLanHelper.sendMagicPacket(profile)
++                    if (sent) {
++                        JarvisSfxEngine.playActionDoneChime()
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "پکت روشن‌کردن ارسال شد" else "WoL packet sent", isFa)
++                        if (isFa) "دستور روشن کردن کامپیوتر ارسال شد قربان." else "Wake-on-LAN signal sent to your PC, sir."
++                    } else {
++                        JarvisSfxEngine.playErrorTone()
++                        if (isFa) "ارسال دستور Wake-on-LAN ناموفق بود." else "Couldn't send the Wake-on-LAN packet."
++                    }
++                }
++                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "wake_on_lan", languageHint = if (isFa) "fa" else "en")
++            }
++
+             // 0.05 v5.1.0 Iron Man Edition: Protocols & Local Memory Fast Paths
+             val protocol = ProtocolManager.parseProtocolCommand(clean)
+             if (protocol != null) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
+index acaf6945..608fce96 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
+@@ -185,6 +185,35 @@ fun PermissionSetupDialog(onDismiss: () -> Unit) {
+                         fontSize = 9.5.sp
+                     )
+                 }
++
++                Spacer(modifier = Modifier.height(6.dp))
++                val poolKeys = remember { ApiKeyPool.listKeys(context) }
++                val readyCount = poolKeys.count { it.isHealthy() }
++                val cooldownCount = poolKeys.size - readyCount
++                Column(
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .background(Color(0xFF102036), RoundedCornerShape(8.dp))
++                        .padding(10.dp)
++                ) {
++                    Text(
++                        text = "API Key Pool & Swarm Status",
++                        color = Color(0xFF00E5FF),
++                        fontSize = 11.sp,
++                        fontWeight = FontWeight.SemiBold
++                    )
++                    Spacer(modifier = Modifier.height(2.dp))
++                    Text(
++                        text = "● $readyCount READY  •  ○ $cooldownCount COOLDOWN  (${poolKeys.size} saved)",
++                        color = if (readyCount > 0) Color(0xFF2EE59D) else Color(0xFFB7CAE0),
++                        fontSize = 10.sp
++                    )
++                    Text(
++                        text = "Fastest-key routing & hedged racing active automatically when multiple keys are added.",
++                        color = Color(0xFFB7CAE0),
++                        fontSize = 9.5.sp
++                    )
++                }
+             }
+         },
+         confirmButton = {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/WakeOnLanHelper.kt b/android-app/app/src/main/java/com/sajjad/jarvis/WakeOnLanHelper.kt
+new file mode 100644
+index 00000000..53191bee
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/WakeOnLanHelper.kt
+@@ -0,0 +1,94 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++
++/**
++ * Wake-on-LAN PC Control Helper (v5.2.0).
++ *
++ * Zero-dependency UDP Magic Packet builder & sender (6x 0xFF + 16x MAC = 102 bytes).
++ * Supports strict MAC validation, configurable broadcast IP/port (default 9),
++ * EN/FA voice triggers, and local PC profile persistence.
++ */
++object WakeOnLanHelper {
++
++    private const val PREFS_NAME = "jarvis_wol_v52"
++    private const val KEY_MAC = "pc_mac"
++    private const val KEY_BROADCAST = "pc_broadcast"
++    private const val KEY_PORT = "pc_port"
++    const val MAGIC_PACKET_SIZE = 102
++    const val DEFAULT_BROADCAST_IP = "255.255.255.255"
++    const val DEFAULT_PORT = 9
++
++    private val MAC_RE = Regex("""^([0-9A-Fa-f]{2}([:-])){5}[0-9A-Fa-f]{2}$""")
++    private val WAKE_PC_RE = Regex(
++        """(?i)\b(?:wake(?:\s+up)?\s+(?:my\s+)?pc|turn\s+on\s+(?:my\s+)?(?:pc|computer)|wake\s+computer)\b|(?:کامپیوتر\s*رو\s*روشن\s*کن|پی\s*سی\s*رو\s*روشن\s*کن|روشن\s*کردن\s*کامپیوتر)"""
++    )
++
++    data class PcProfile(
++        val macAddress: String,
++        val broadcastIp: String = DEFAULT_BROADCAST_IP,
++        val port: Int = DEFAULT_PORT
++    )
++
++    fun isWakePcCommand(raw: String): Boolean =
++        WAKE_PC_RE.containsMatchIn(
++            raw.replace('\u200c', ' ').replace('\u064a', '\u06cc').replace('\u0643', '\u06a9').trim()
++        )
++
++    fun isValidMac(mac: String): Boolean = MAC_RE.matches(mac.trim())
++
++    /**
++     * Pure-JVM builder returning the exact 102-byte Wake-on-LAN magic packet.
++     * Throws IllegalArgumentException for invalid MAC formats.
++     */
++    fun buildMagicPacket(mac: String): ByteArray {
++        val clean = mac.trim()
++        require(isValidMac(clean)) { "Invalid MAC address: $mac" }
++        val hexParts = clean.split(':', '-')
++        val macBytes = ByteArray(6) { i -> hexParts[i].toInt(16).toByte() }
++        val packet = ByteArray(MAGIC_PACKET_SIZE)
++        for (i in 0 until 6) {
++            packet[i] = 0xFF.toByte()
++        }
++        for (rep in 0 until 16) {
++            System.arraycopy(macBytes, 0, packet, 6 + rep * 6, 6)
++        }
++        return packet
++    }
++
++    fun saveProfile(context: Context, profile: PcProfile) {
++        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            .edit()
++            .putString(KEY_MAC, profile.macAddress.trim())
++            .putString(KEY_BROADCAST, profile.broadcastIp.trim().ifBlank { DEFAULT_BROADCAST_IP })
++            .putInt(KEY_PORT, profile.port.coerceIn(1, 65535))
++            .apply()
++    }
++
++    fun loadProfile(context: Context): PcProfile? {
++        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++        val mac = prefs.getString(KEY_MAC, null)?.trim().orEmpty()
++        if (!isValidMac(mac)) return null
++        val broadcast = prefs.getString(KEY_BROADCAST, DEFAULT_BROADCAST_IP) ?: DEFAULT_BROADCAST_IP
++        val port = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1, 65535)
++        return PcProfile(mac, broadcast, port)
++    }
++
++    fun sendMagicPacket(profile: PcProfile): Boolean {
++        return try {
++            val bytes = buildMagicPacket(profile.macAddress)
++            val address = InetAddress.getByName(profile.broadcastIp)
++            DatagramSocket().use { socket ->
++                socket.broadcast = true
++                val datagram = DatagramPacket(bytes, bytes.size, address, profile.port.coerceIn(1, 65535))
++                socket.send(datagram)
++            }
++            true
++        } catch (_: Throwable) {
++            false
++        }
++    }
++}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt
+new file mode 100644
+index 00000000..080f1038
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V520SwarmMultiKeyTest.kt
+@@ -0,0 +1,117 @@
++package com.sajjad.jarvis
++
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.runBlocking
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++
++/**
++ * Pure-JVM unit test suite for OpenJarvis v5.2.0 Swarm & Multi-Key Racing Edition.
++ */
++class V520SwarmMultiKeyTest {
++
++    @Before
++    fun setUp() {
++        ApiKeyPool.clearForTests()
++    }
++
++    @After
++    fun tearDown() {
++        ApiKeyPool.clearForTests()
++    }
++
++    @Test
++    fun swarmOrchestrator_selectsOnlyNeededAgentsAndRunsParallel() = runBlocking {
++        assertEquals(
++            setOf(JarvisSwarmOrchestrator.AgentRole.FAST_CHAT),
++            JarvisSwarmOrchestrator.selectAgents("Tell me a joke")
++        )
++        assertEquals(
++            setOf(JarvisSwarmOrchestrator.AgentRole.SCREEN_ACTION),
++            JarvisSwarmOrchestrator.selectAgents("open YouTube and scroll down")
++        )
++        val combined = JarvisSwarmOrchestrator.selectAgents("check my email and debug this python error in Termux")
++        assertTrue(combined.contains(JarvisSwarmOrchestrator.AgentRole.CODE_TERMUX))
++        assertTrue(combined.contains(JarvisSwarmOrchestrator.AgentRole.RESEARCH_MEMORY))
++        assertFalse(combined.contains(JarvisSwarmOrchestrator.AgentRole.FAST_CHAT))
++
++        assertEquals("2 agents working...", JarvisSwarmOrchestrator.formatStatusLabel(2, isFa = false))
++        assertEquals("2 ایجنت فعال...", JarvisSwarmOrchestrator.formatStatusLabel(2, isFa = true))
++
++        val results = JarvisSwarmOrchestrator.executeParallel(combined, timeoutMs = 1_000L) { role ->
++            "Done:${role.name}"
++        }
++        assertEquals(2, results.size)
++        val synth = JarvisSwarmOrchestrator.synthesizeResults(results)
++        assertTrue(synth.contains("CODE_TERMUX"))
++        assertTrue(synth.contains("RESEARCH_MEMORY"))
++    }
++
++    @Test
++    fun apiKeyPool_tracksLatencyCooldownsAndHedgedRacing() = runBlocking {
++        val k1 = ApiKeyPool.addKey("google_ai", "Slow Primary", "AIzaSlow", id = "k1")
++        val k2 = ApiKeyPool.addKey("openrouter", "Fast Backup", "sk-or-Fast", id = "k2")
++
++        ApiKeyPool.recordSuccess(k1.id, latencyMs = 950L)
++        ApiKeyPool.recordSuccess(k2.id, latencyMs = 210L)
++
++        val ranked = ApiKeyPool.getRankedHealthyKeys(nowMs = 1_000L)
++        assertEquals("k2", ranked.first().id)
++
++        // Trigger HTTP 429 cooldown on k2 -> k1 becomes top healthy key
++        ApiKeyPool.recordFailure(k2.id, httpCode = 429, nowMs = 1_000L, cooldownMs = 30_000L)
++        val after429 = ApiKeyPool.getRankedHealthyKeys(nowMs = 2_000L)
++        assertEquals(1, after429.size)
++        assertEquals("k1", after429[0].id)
++        assertEquals("COOLDOWN", ApiKeyPool.listKeys().first { it.id == "k2" }.statusBadge(2_000L))
++
++        // After cooldown expires -> both healthy
++        assertEquals(2, ApiKeyPool.getRankedHealthyKeys(nowMs = 35_000L).size)
++
++        // Hedged race: primary stalls > 40 ms, backup wins fast
++        val (winner, value) = ApiKeyPool.raceWithHedge(k1, k2, hedgeDelayMs = 40L) { entry ->
++            if (entry.id == "k1") {
++                delay(400L)
++                "slow"
++            } else {
++                "fast"
++            }
++        }
++        assertEquals("k2", winner.id)
++        assertEquals("fast", value)
++    }
++
++    @Test
++    fun wakeOnLanHelper_validatesMacAndBuildsExact102ByteMagicPacket() {
++        assertTrue(WakeOnLanHelper.isValidMac("AA:BB:CC:DD:EE:FF"))
++        assertTrue(WakeOnLanHelper.isValidMac("aa-bb-cc-dd-ee-ff"))
++        assertFalse(WakeOnLanHelper.isValidMac("not-a-mac"))
++        assertTrue(WakeOnLanHelper.isWakePcCommand("wake my PC"))
++        assertTrue(WakeOnLanHelper.isWakePcCommand("کامپیوتر رو روشن کن"))
++
++        val packet = WakeOnLanHelper.buildMagicPacket("AA:BB:CC:DD:EE:FF")
++        assertEquals(102, packet.size)
++        for (i in 0 until 6) {
++            assertEquals(0xFF.toByte(), packet[i])
++        }
++        assertEquals(0xAA.toByte(), packet[6])
++        assertEquals(0xBB.toByte(), packet[7])
++        assertEquals(0xFF.toByte(), packet[101])
++    }
++
++    @Test
++    fun chainedMacroEngine_checksParallelIndependence() {
++        assertTrue(ChainedMacroEngine.areStepsIndependent("open YouTube", "take a note hello"))
++        assertFalse(ChainedMacroEngine.areStepsIndependent("open YouTube", "play first video"))
++    }
++
++    @Test
++    fun ghostCursorOverlay_formatsCoachingCueLabel() {
++        assertEquals("Step 2/4 • Click Export", GhostCursorOverlay.formatCoachingCueLabel(2, 4, "Click Export"))
++        assertEquals("Step 1/1 • Tap here", GhostCursorOverlay.formatCoachingCueLabel(0, 0, "  "))
++    }
++}

@@ -59,6 +59,25 @@ object LocalCommandRouter {
                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
             }
 
+            // 0.02 v5.2.0 Wake-on-LAN PC Control
+            if (WakeOnLanHelper.isWakePcCommand(clean)) {
+                val profile = WakeOnLanHelper.loadProfile(context)
+                val reply = if (profile == null) {
+                    if (isFa) "لطفاً ابتدا آدرس MAC کامپیوتر را ذخیره کنید قربان." else "Please save your PC's MAC address first, sir."
+                } else {
+                    val sent = WakeOnLanHelper.sendMagicPacket(profile)
+                    if (sent) {
+                        JarvisSfxEngine.playActionDoneChime()
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "پکت روشن‌کردن ارسال شد" else "WoL packet sent", isFa)
+                        if (isFa) "دستور روشن کردن کامپیوتر ارسال شد قربان." else "Wake-on-LAN signal sent to your PC, sir."
+                    } else {
+                        JarvisSfxEngine.playErrorTone()
+                        if (isFa) "ارسال دستور Wake-on-LAN ناموفق بود." else "Couldn't send the Wake-on-LAN packet."
+                    }
+                }
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "wake_on_lan", languageHint = if (isFa) "fa" else "en")
+            }
+
             // 0.05 v5.1.0 Iron Man Edition: Protocols & Local Memory Fast Paths
             val protocol = ProtocolManager.parseProtocolCommand(clean)
             if (protocol != null) {

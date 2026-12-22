@@ -123,7 +123,36 @@ object GhostCursorOverlay {
         return HighlightBounds(l, t, adjR, adjB)
     }
 
-    /** Draws a glowing cyan arc-reactor ring around a target point while explaining it. */
+    /** Pure-JVM formatter for step-by-step live coaching cue labels. */
+    fun formatCoachingCueLabel(stepNumber: Int, totalSteps: Int, label: String): String {
+        val total = totalSteps.coerceAtLeast(1)
+        val step = stepNumber.coerceIn(1, total)
+        val clean = label.trim().ifBlank { "Tap here" }.take(28)
+        return "Step $step/$total • $clean"
+    }
+
+    /** Shows a visual coaching cue box with step progress label over any active app. */
+    fun showCoachingCue(
+        context: Context,
+        stepNumber: Int,
+        totalSteps: Int,
+        label: String,
+        targetBox: HighlightBounds,
+        durationMs: Long = 2_400L
+    ) {
+        val cue = formatCoachingCueLabel(stepNumber, totalSteps, label)
+        showHighlightBox(
+            context = context,
+            left = targetBox.left,
+            top = targetBox.top,
+            right = targetBox.right,
+            bottom = targetBox.bottom,
+            durationMs = durationMs,
+            label = cue,
+            isCircle = false
+        )
+    }
+
     fun showHighlightRing(
         context: Context,
         x: Float,
@@ -151,7 +180,8 @@ object GhostCursorOverlay {
         val box = normalizeHighlightBox(left, top, right, bottom)
         mainHandler.post {
             try {
-                val view = ensureAttached(appCtx, useAccessibilityOverlay = true) ?: return@post
+                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+                val view = ensureAttached(appCtx, wm, useAccessibilityOverlay = true) ?: return@post
                 view.showHighlight(box, durationMs.coerceIn(400L, 6_000L), label.take(36), isCircle)
             } catch (_: Throwable) {}
         }
