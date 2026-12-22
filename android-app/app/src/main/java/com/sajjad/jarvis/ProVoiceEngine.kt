@@ -194,14 +194,18 @@ class ProVoiceEngine(
         }
 
         fun shouldEmitSttDiagnostic(error: String?, isDirectTap: Boolean): Boolean {
-            if (isDirectTap) return true
             val cleanErr = error?.trim().orEmpty()
             if (cleanErr.isBlank()) return false
             val low = cleanErr.lowercase(Locale.ROOT)
-            val isNoSpeechNoise = low.contains("no speech detected") ||
+            val isCalmTimeoutOrSilence = low.contains("no speech") ||
+                low.contains("no_speech") ||
+                low.contains("no_match") ||
                 low.contains("empty") ||
-                low == "no_speech"
-            return !isNoSpeechNoise
+                low.contains("timeout") ||
+                low.contains("timed out") ||
+                low.contains("silence")
+            if (isCalmTimeoutOrSilence) return false
+            return isDirectTap || cleanErr.isNotBlank()
         }
 
         /**
@@ -1754,7 +1758,7 @@ class ProVoiceEngine(
             if (transcript.isBlank()) {
                 val emitToUi = shouldEmitSttDiagnostic(sttRes.error, isDirectTap)
                 val diagMsg = if (!sttRes.error.isNullOrBlank()) {
-                    "STT err: ${sttRes.error} ($durStr)"
+                    if (sttRes.error.orEmpty().lowercase(Locale.ROOT).contains("timeout")) "" else "Mic issue: ${sttRes.error}"
                 } else {
                     "STT empty ($durStr)"
                 }

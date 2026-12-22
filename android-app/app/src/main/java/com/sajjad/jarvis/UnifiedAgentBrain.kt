@@ -1,0 +1,568 @@
+package com.sajjad.jarvis
+
+import android.content.Context
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import com.sajjad.jarvis.router.NlpNormalizer
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+import java.util.Locale
+
+/**
+ * Unified Screen-First JSON Agent Brain (v6.0.0).
+ *
+ * Replaces fragile raw-tag LLM replies (e.g. stray "[OPENCAMERA]") with:
+ * 1. Strict raw bracket-tag sanitization (`stripRawActionTags`) so internal tokens never leak into chat or TTS.
+ * 2. Fast zero-LLM EN/FA handlers for everyday screen queries & controls ("where am I", "switch camera", "enter", "type ...").
+ * 3. Structured JSON decision parser & executor with live redacted `AlwaysOnScreenContext` and animated `GhostCursorOverlay`.
+ */
+object UnifiedAgentBrain {
+
+    private val RAW_BRACKET_ACTION_RE = Regex(
+        """\[\s*(?:OPEN_?CAMERA|OPEN_?APP|OPEN_?URL|SWITCH_?CAMERA|FLIP_?CAMERA|TAKE_?PHOTO|TAP|TYPE|SWIPE|SCROLL|BACK|HOME|ENTER|PRESS_?ENTER|HIGHLIGHT|DRAW_?SHAPE|ACTION|CMD|TOOL|CALL|SYSTEM)(?:\s*:[^\]]*)?\s*\]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val GENERIC_UPPER_TAG_RE = Regex("""\[[A-Z][A-Z0-9_]{2,28}\]""")
+
+    val VALID_ACTIONS = setOf(
+        "none", "tap", "type", "press_enter", "swipe", "back", "home",
+        "open_app", "open_camera", "switch_camera", "take_photo",
+        "highlight", "draw_shape"
+    )
+
+    const val MAX_STEPS = 6
+    const val STEP_SETTLE_DELAY_MS = 650L
+
+    data class AgentDecision(
+        val reply: String,
+        val action: String = "none",
+        val done: Boolean = true,
+        val x: Int = 0,
+        val y: Int = 0,
+        val x2: Int = 0,
+        val y2: Int = 0,
+        val text: String = "",
+        val label: String = "",
+        val direction: String = ""
+    )
+
+    enum class ZeroLlmKind {
+        WHERE_AM_I,
+        SWITCH_CAMERA,
+        PRESS_ENTER,
+        TYPE_TEXT
+    }
+
+    data class ZeroLlmMatch(
+        val kind: ZeroLlmKind,
+        val payload: String = "",
+        val preferFront: Boolean? = null
+    )
+
+    /**
+     * Strips any raw internal bracket action tags (such as `[OPENCAMERA]`, `[OPEN_APP]`, `[TAP]`, `[ACTION: ...]`)
+     * and reasoning blocks so they are NEVER shown in chat bubbles or spoken aloud.
+     */
+    fun stripRawActionTags(raw: String): String {
+        if (raw.isBlank()) return ""
+        var clean = DirectLlmClient.stripThinkingTags(raw)
+        clean = RAW_BRACKET_ACTION_RE.replace(clean, " ")
+        clean = GENERIC_UPPER_TAG_RE.replace(clean, " ")
+        clean = clean.replace(Regex("""\s{2,}"""), " ").trim()
+        return clean
+    }
+
+    /**
+     * Parses a structured JSON response from the LLM:
+     * `{ "reply": "...", "action": "none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape", "x": 0, "y": 0, "text": "", "label": "" }`
+     * Falls back safely to sanitized plain-text reply with `action = "none"`.
+     */
+    fun parseResponse(raw: String): AgentDecision {
+        val stripped = DirectLlmClient.stripThinkingTags(raw).trim()
+        val unwrapped = stripped
+            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = unwrapped.indexOf('{')
+        val end = unwrapped.lastIndexOf('}')
+        if (start != -1 && end > start) {
+            val candidate = unwrapped.substring(start, end + 1)
+            val parsed = runCatching {
+                val json = JSONObject(candidate)
+                val rawAction = json.optString("action", "none").trim().lowercase(Locale.ROOT)
+                val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
+                val reply = stripRawActionTags(json.optString("reply", ""))
+                val rawDir = json.optString("direction", "").trim().lowercase(Locale.ROOT)
+                val defaultDone = safeAction == "none"
+                AgentDecision(
+                    reply = reply,
+                    action = safeAction,
+                    done = json.optBoolean("done", defaultDone),
+                    x = json.optInt("x", 0),
+                    y = json.optInt("y", 0),
+                    x2 = json.optInt("x2", 0),
+                    y2 = json.optInt("y2", 0),
+                    text = json.optString("text", "").trim(),
+                    label = json.optString("label", "").trim(),
+                    direction = rawDir
+                )
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return AgentDecision(reply = stripRawActionTags(raw), action = "none")
+    }
+
+    /**
+     * Fast, zero-LLM EN/FA matcher for direct screen awareness and hands-free controls.
+     */
+    fun matchZeroLlmAction(rawCommand: String): ZeroLlmMatch? {
+        val clean = rawCommand.trim()
+        if (clean.isBlank()) return null
+        val low = clean.lowercase(Locale.ROOT)
+            .replace(Regex("""[?!.,،؟]+$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        // 1. Direct "enter" / submit
+        if (low in setOf("enter", "press enter", "hit enter", "submit", "send it", "اینتر", "اینتر بزن", "دکمه اینتر", "ارسال کن")) {
+            return ZeroLlmMatch(ZeroLlmKind.PRESS_ENTER)
+        }
+
+        // 2. Direct camera flip / switch
+        if (low.contains("switch camera") || low.contains("flip camera") || low.contains("change camera") ||
+            low.contains("دوربین رو عوض کن") || low.contains("دوربین عوض کن") || low.contains("تغییر دوربین") ||
+            low.contains("عوض کردن دوربین")
+        ) {
+            return ZeroLlmMatch(ZeroLlmKind.SWITCH_CAMERA, preferFront = null)
+        }
+        if (low.contains("front camera") || low.contains("selfie camera") || low.contains("دوربین جلو")) {
+            return ZeroLlmMatch(ZeroLlmKind.SWITCH_CAMERA, preferFront = true)
+        }
+        if (low.contains("rear camera") || low.contains("back camera") || low.contains("دوربین عقب")) {
+            return ZeroLlmMatch(ZeroLlmKind.SWITCH_CAMERA, preferFront = false)
+        }
+
+        // 3. Direct "where am I" / screen explanation
+        if (low == "where am i" || low == "where am i right" || low == "where am i right now" ||
+            low == "where am i now" || low == "what app is this" || low == "what is this screen" ||
+            low == "what's on my screen" || low == "what is on my screen" || low == "explain screen" ||
+            low == "explain this screen" || low == "describe my screen" || low == "describe screen" ||
+            low == "کجام" || low == "کجا هستم" || low == "الان کجام" ||
+            low == "روی صفحه چیه" || low == "این صفحه چیه" || low == "این چیه" || low == "توضیح بده"
+        ) {
+            return ZeroLlmMatch(ZeroLlmKind.WHERE_AM_I)
+        }
+
+        // 4. Direct "type ..." / "تایپ کن ..."
+        val enType = Regex("""^(?:please\s+)?type\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(clean)
+        if (enType != null && enType.groupValues[1].isNotBlank()) {
+            return ZeroLlmMatch(ZeroLlmKind.TYPE_TEXT, payload = enType.groupValues[1].trim())
+        }
+        val faType = Regex("""^(?:لطفا\s+)?(?:تایپ\s*کن|بنویس)\s+(.+)$""").matchEntire(clean)
+        if (faType != null && faType.groupValues[1].isNotBlank()) {
+            return ZeroLlmMatch(ZeroLlmKind.TYPE_TEXT, payload = faType.groupValues[1].trim())
+        }
+
+        return null
+    }
+
+    /**
+     * Formats a clean, friendly spoken/chat summary of the user's current screen from redacted context.
+     */
+    fun formatWhereAmIReply(
+        appName: String,
+        windowTitle: String,
+        visibleLabels: List<String>,
+        isFa: Boolean
+    ): String {
+        val cleanApp = appName.trim()
+        val cleanTitle = windowTitle.trim()
+        val preview = visibleLabels
+            .map { it.trim() }
+            .filter { it.length in 2..40 }
+            .distinct()
+            .take(5)
+        if (cleanApp.isBlank() && cleanTitle.isBlank() && preview.isEmpty()) {
+            return if (isFa) {
+                "در حال حاضر نمی‌توانم صفحه را بخوانم قربان. لطفاً مطمئن شوید سرویس دسترسی‌پذیری فعال است."
+            } else {
+                "I can't read your current screen yet, sir. Please make sure Accessibility is enabled in OpenJarvis."
+            }
+        }
+        return if (isFa) {
+            val base = buildString {
+                if (cleanApp.isNotBlank()) append("شما در برنامه $cleanApp هستید") else append("روی صفحه فعلی")
+                if (cleanTitle.isNotBlank() && !cleanTitle.equals(cleanApp, ignoreCase = true)) {
+                    append(" ($cleanTitle)")
+                }
+                if (preview.isNotEmpty()) {
+                    append(". موارد دیده شده: ${preview.joinToString("، ")}.")
+                } else {
+                    append(".")
+                }
+            }
+            base
+        } else {
+            val base = buildString {
+                if (cleanApp.isNotBlank()) append("You're in $cleanApp") else append("On your current screen")
+                if (cleanTitle.isNotBlank() && !cleanTitle.equals(cleanApp, ignoreCase = true)) {
+                    append(" ($cleanTitle)")
+                }
+                if (preview.isNotEmpty()) {
+                    append(". I see: ${preview.joinToString(", ")}.")
+                } else {
+                    append(".")
+                }
+            }
+            base
+        }
+    }
+
+    /**
+     * Builds the structured JSON agent prompt including redacted live screen context.
+     */
+    fun buildScreenContextPrompt(userQuery: String, screenJson: String): String = buildString {
+        append("Respond ONLY with valid JSON using this exact schema:\n")
+        append("""{"reply":"concise natural answer","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","x":0,"y":0,"text":"","label":""}""")
+        append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP] inside reply.\n")
+        if (screenJson.isNotBlank()) {
+            append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
+            append(screenJson.take(1800))
+            append("\n")
+        }
+        append("USER_REQUEST: ")
+        append(userQuery.trim())
+    }
+
+    /**
+     * Builds a safe JSON string of the active screen snapshot via `AlwaysOnScreenContext`.
+     */
+    private fun resolveAppLabel(context: Context, packageName: String): String {
+        if (packageName.isBlank()) return ""
+        return runCatching {
+            val pm = context.packageManager
+            val info = pm.getApplicationInfo(packageName, 0)
+            pm.getApplicationLabel(info).toString()
+        }.getOrDefault(packageName.substringAfterLast('.'))
+    }
+
+    fun readRedactedScreenJson(context: Context): String {
+        val entry = AlwaysOnScreenContext.getLatest() ?: return ""
+        val appLabel = resolveAppLabel(context, entry.packageName)
+        return runCatching {
+            JSONObject()
+                .put("package", entry.packageName)
+                .put("app", appLabel)
+                .put("title", entry.windowTitle)
+                .put("elements", entry.redactedSummary.take(1200))
+                .toString()
+        }.getOrDefault("")
+    }
+
+    /**
+     * Handles zero-LLM screen actions immediately with `GhostCursorOverlay` feedback.
+     */
+    fun executeZeroLlmAction(context: Context, match: ZeroLlmMatch, rawText: String): LocalCommandRouter.LocalRouteResult {
+        val isFa = NlpNormalizer.isPersian(rawText)
+        val acc = JarvisAccessibilityService.instance
+        return when (match.kind) {
+            ZeroLlmKind.PRESS_ENTER -> {
+                val ok = acc?.performPressEnter() ?: false
+                val reply = if (ok) {
+                    JarvisSfxEngine.playActionDoneChime()
+                    if (isFa) "اینتر زده شد قربان." else "Pressed Enter, sir."
+                } else {
+                    if (isFa) "سرویس دسترسی‌پذیری فعال نیست یا فیلد فعالی پیدا نشد." else "I couldn't press Enter right now — check Accessibility."
+                }
+                LocalCommandRouter.LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = reply,
+                    category = "unified_press_enter",
+                    languageHint = if (isFa) "fa" else "en"
+                )
+            }
+            ZeroLlmKind.SWITCH_CAMERA -> {
+                val ok = switchCameraWithGhostCursor(context, acc)
+                val reply = if (ok) {
+                    JarvisSfxEngine.playActionDoneChime()
+                    if (isFa) "دوربین عوض شد قربان." else "Switched the camera, sir."
+                } else {
+                    if (isFa) "دکمه تعویض دوربین روی صفحه پیدا نشد. لطفاً برنامه دوربین را باز کنید." else "I couldn't find the camera flip button on screen. Open the camera app first, sir."
+                }
+                LocalCommandRouter.LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = reply,
+                    category = "unified_switch_camera",
+                    languageHint = if (isFa) "fa" else "en"
+                )
+            }
+            ZeroLlmKind.WHERE_AM_I -> {
+                val entry = AlwaysOnScreenContext.getLatest()
+                val appLabel = entry?.let { resolveAppLabel(context, it.packageName) }.orEmpty()
+                val labels = entry?.redactedSummary
+                    ?.split('\n', '|', ',')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() }
+                    ?: emptyList()
+                val reply = formatWhereAmIReply(
+                    appName = appLabel,
+                    windowTitle = entry?.windowTitle.orEmpty(),
+                    visibleLabels = labels,
+                    isFa = isFa
+                )
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, appLabel.ifBlank { "Screen ready" }, isFa)
+                LocalCommandRouter.LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = reply,
+                    category = "unified_where_am_i",
+                    languageHint = if (isFa) "fa" else "en"
+                )
+            }
+            ZeroLlmKind.TYPE_TEXT -> {
+                val ok = acc?.typeText(match.payload, autoSend = false) ?: false
+                val reply = if (ok) {
+                    if (isFa) "تایپ شد: ${match.payload}" else "Typed \"${match.payload}\", sir."
+                } else {
+                    if (isFa) "فیلد متنی روی صفحه پیدا نشد قربان." else "I couldn't find an active text box to type into, sir."
+                }
+                LocalCommandRouter.LocalRouteResult(
+                    handled = true,
+                    spokenFeedback = reply,
+                    category = "unified_type_text",
+                    languageHint = if (isFa) "fa" else "en"
+                )
+            }
+        }
+    }
+
+    /**
+     * Executes a parsed `AgentDecision` via Accessibility + animated `GhostCursorOverlay`.
+     */
+    fun executeDecision(context: Context, decision: AgentDecision): Boolean {
+        val acc = JarvisAccessibilityService.instance
+        return when (decision.action) {
+            "none" -> true
+            "tap" -> {
+                if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
+                GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+            }
+            "highlight" -> {
+                if (decision.x <= 0 && decision.y <= 0) return false
+                GhostCursorOverlay.showHighlightRing(context, decision.x.toFloat(), decision.y.toFloat(), radiusPx = 64f, label = decision.label)
+                true
+            }
+            "type" -> {
+                if (acc == null || decision.text.isBlank()) return false
+                acc.typeText(decision.text, autoSend = false)
+            }
+            "swipe" -> {
+                if (acc == null) return false
+                // Try direct node label tap first if a target label like "Video" / "ویدیو" was specified
+                val targetLabel = decision.label.ifBlank { decision.text }
+                if (targetLabel.isNotBlank() && findAndTapLabelNode(context, acc, targetLabel)) {
+                    return true
+                }
+                val dir = decision.direction.ifBlank {
+                    val dx = decision.x2 - decision.x
+                    val dy = decision.y2 - decision.y
+                    when {
+                        kotlin.math.abs(dx) >= kotlin.math.abs(dy) && dx < 0 -> "left"
+                        kotlin.math.abs(dx) >= kotlin.math.abs(dy) && dx > 0 -> "right"
+                        dy < 0 -> "up"
+                        dy > 0 -> "down"
+                        else -> "left"
+                    }
+                }
+                if (decision.x > 0 && decision.y > 0) {
+                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                }
+                acc.swipe(dir)
+            }
+            "press_enter" -> acc?.performPressEnter() ?: false
+            "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+            "home" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME) ?: false
+            "open_app" -> {
+                val pkg = if (decision.label.isNotBlank()) decision.label else decision.text
+                if (pkg.isBlank()) false else AppLauncher.launchApp(context, pkg).isNotBlank()
+            }
+            "open_camera" -> {
+                DeviceController.openCamera(context)
+                true
+            }
+            "switch_camera" -> switchCameraWithGhostCursor(context, acc)
+            "take_photo" -> if (acc != null) ChainedMacroEngine.tapCameraShutter(context, acc) else false
+            "draw_shape" -> acc?.performDrawShape(decision.label.ifBlank { "circle" }) ?: false
+            else -> false
+        }
+    }
+
+    private fun switchCameraWithGhostCursor(context: Context, acc: JarvisAccessibilityService?): Boolean {
+        val root = acc?.rootInActiveWindow ?: return false
+        val target = findCameraSwitchNode(root) ?: return false
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
+        }
+        return if (target.isClickable) {
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } else if (!rect.isEmpty) {
+            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        } else {
+            false
+        }
+    }
+
+    private fun findCameraSwitchNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val text = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val combined = "$desc $text"
+        val keywords = listOf(
+            "switch camera", "flip camera", "change camera", "front camera", "rear camera",
+            "selfie camera", "swap camera", "rotate camera", "toggle camera",
+            "تعویض دوربین", "دوربین جلو", "دوربین عقب", "تغییر دوربین"
+        )
+        if (keywords.any { combined.contains(it) }) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findCameraSwitchNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * Builds the prompt for a single step of the autonomous multi-step loop.
+     */
+    fun buildAutonomousStepPrompt(
+        goal: String,
+        stepIndex: Int,
+        maxSteps: Int,
+        stepHistory: List<String>,
+        screenJson: String
+    ): String = buildString {
+        append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
+        append("Respond ONLY with valid JSON using this exact schema:\n")
+        append("""{"reply":"short natural progress update","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
+        append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
+        append("Set done=true ONLY when the entire goal is finished on screen.\n")
+        append("Step: ${stepIndex + 1}/$maxSteps\n")
+        if (stepHistory.isNotEmpty()) {
+            append("PREVIOUS_STEPS:\n")
+            stepHistory.takeLast(5).forEachIndexed { idx, h -> append("${idx + 1}. $h\n") }
+        }
+        if (screenJson.isNotBlank()) {
+            append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
+            append(screenJson.take(1800))
+            append("\n")
+        }
+        append("USER_GOAL: ")
+        append(goal.trim())
+    }
+
+    /**
+     * Real autonomous multi-step agent loop (v6.1.0).
+     * Captures live redacted screen context, picks the fastest healthy API key,
+     * executes Accessibility + GhostCursorOverlay actions, re-reads screen, and repeats up to MAX_STEPS.
+     */
+    suspend fun runAutonomousGoalLoop(
+        context: Context,
+        goal: String,
+        maxSteps: Int = MAX_STEPS,
+        onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
+    ): AgentDecision {
+        val baseCfg = ServerConfig.loadDirectLlmConfig(context)
+        val history = mutableListOf<String>()
+        var lastDecision = AgentDecision(reply = "", action = "none", done = true)
+
+        for (step in 0 until maxSteps) {
+            val screenJson = readRedactedScreenJson(context)
+            val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
+
+            // Pick fastest healthy key from ApiKeyPool when configured
+            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+            val ranked = ApiKeyPool.getRankedHealthyKeys()
+            val activeCfg = if (ranked.isNotEmpty()) {
+                val best = ranked.first()
+                baseCfg.copy(provider = best.provider, apiKey = best.apiKey)
+            } else {
+                baseCfg
+            }
+
+            val startMs = System.currentTimeMillis()
+            val result = DirectLlmClient.sendChat(prompt, activeCfg)
+            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+
+            if (!result.ok) {
+                if (ranked.isNotEmpty()) {
+                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = 500, context = context)
+                }
+                val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
+                onProgress(errMsg, step + 1, true)
+                return AgentDecision(reply = errMsg, action = "none", done = true)
+            }
+
+            if (ranked.isNotEmpty()) {
+                ApiKeyPool.recordSuccess(id = ranked.first().id, latencyMs = latencyMs, context = context)
+            }
+
+            val decision = parseResponse(result.text)
+            lastDecision = decision
+            val safeReply = stripRawActionTags(decision.reply)
+            if (safeReply.isNotBlank()) {
+                onProgress(safeReply, step + 1, decision.done || decision.action == "none")
+            }
+
+            if (decision.action == "none") {
+                return decision.copy(reply = safeReply, done = true)
+            }
+
+            val ok = executeDecision(context, decision)
+            history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
+
+            if (decision.done) {
+                return decision.copy(reply = safeReply, done = true)
+            }
+            delay(STEP_SETTLE_DELAY_MS)
+        }
+        return lastDecision.copy(done = true)
+    }
+
+    private fun findAndTapLabelNode(
+        context: Context,
+        acc: JarvisAccessibilityService,
+        rawLabel: String
+    ): Boolean {
+        val needle = rawLabel.trim().lowercase(Locale.ROOT)
+        if (needle.isBlank()) return false
+        val root = acc.rootInActiveWindow ?: return false
+        val found = findNodeByLabel(root, needle) ?: return false
+        val rect = Rect()
+        found.getBoundsInScreen(rect)
+        if (!rect.isEmpty) {
+            GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
+        }
+        return if (found.isClickable) {
+            found.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } else if (!rect.isEmpty) {
+            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        } else {
+            false
+        }
+    }
+
+    private fun findNodeByLabel(node: AccessibilityNodeInfo?, needle: String): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        if (t.contains(needle) || d.contains(needle)) return node
+        for (i in 0 until node.childCount) {
+            val res = findNodeByLabel(node.getChild(i), needle)
+            if (res != null) return res
+        }
+        return null
+    }
+}

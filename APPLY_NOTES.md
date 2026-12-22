@@ -1,18 +1,26 @@
-# OpenJarvis v5.3.0 — Fully Wired (`versionCode = 61`)
+# OpenJarvis v6.1.0 — True Agentic Loop & Anti-Hijack
 
-Choose whichever patch matches your base commit:
+- Branch: `feat/v6.1.0-true-agent-loop`
+- Commit: `83f4f423`
+- Base: `v3.1.0` (`3754f20c`) / incremental base `v6.0.0` (`7befd652`)
+- App Version: `versionCode = 63`, `versionName = "6.1.0"`
 
-### Option A — Apply EVERYTHING from v3.1.0 (`3754f20c`) → v5.3.0 in ONE command:
+## Apply on top of v3.1.0 (`3754f20c`)
 ```bash
-git checkout -b feat/v5.3.0-fully-wired 3754f20c
-git apply --binary OpenJarvis-v3.1.0-to-v5.3.0-Complete.patch
-cd android-app && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+git checkout 3754f20c
+git checkout -b feat/v6.1.0-true-agent-loop
+git apply --binary OpenJarvis-v3.1.0-to-v6.1.0-Complete.patch
 ```
 
-### Option B — Apply ONLY v5.3.0 on top of v5.2.1 (`3fda944b`):
+## Apply incrementally on top of v6.0.0 (`7befd652`)
 ```bash
-git apply --binary OpenJarvis-v5.3.0-Fully-Wired.patch
-cd android-app && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+git checkout 7befd652
+git checkout -b feat/v6.1.0-true-agent-loop
+git apply --binary OpenJarvis-v6.1.0-True-Agent-Loop.patch
 ```
 
-Includes ALL changes across: v4.0.0, v5.0.0 (Phases 1–3), v5.1.0 (Iron Man Edition), v5.1.1 (`Paint.Cap.ROUND` fix), v5.2.0 (Swarm & Multi-Key Racing), v5.2.1 (`GhostCursorOverlay` `wm` fix), and v5.3.0 (Visible `v5.3.0` badge, `OpenJarvis v5.3 Hub`, full live wiring with zero dead classes).
+## What Changed in v6.1.0
+1. **Anti-Hijack Guard (`LocalCommandRouter.kt`)**: Added `isCompoundOrGoalCommand(...)` detecting EN/FA conjunctions, multi-step screen verbs, and camera modifiers (`video`, `selfie`, `front`, `back`, `swipe`, `mode`) so compound goals like `"open camera and swipe to video"` are NEVER swallowed by open-only shortcuts.
+2. **Real Multi-Step Autonomous Loop (`UnifiedAgentBrain.kt`, `JarvisVoiceService.kt`)**: Added `runAutonomousGoalLoop(...)` (`MAX_STEPS = 6`), `swipe` + `done` + `x2`/`y2`/`direction` JSON parsing, direct node label tap fallback for `"Video"` / `"ویدیو"`, `ApiKeyPool` fastest-healthy-key selection, live `GhostCursorOverlay` feedback, and parallel progress speech/Dynamic Island updates.
+3. **Reliable Barge-In (`BargeInController.kt`, `JarvisVoiceService.kt`)**: Added `isExplicitStopPhrase(...)` for instant TTS stop + live mic handoff on `"jarvis"`, `"hey jarvis"`, `"جارویس"`, `"stop"`, `"بایست"`, `"صبر کن"`, `"وایسا"`.
+4. **Tests (`V610TrueAgentTest.kt`)**: Pure-JVM JUnit coverage for anti-hijack routing, atomic command passthrough, `swipe`/`done` parsing, barge-in stop phrases, and step prompt generation.

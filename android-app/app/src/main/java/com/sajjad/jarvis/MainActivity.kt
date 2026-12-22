@@ -273,7 +273,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                 onOpenSettings = { showSettings = true }
                             )
 
-                            // Visible top-level Jarvis v5.3.0 Control Hub launcher
+                            // Clean top-level OpenJarvis launcher
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -287,7 +287,7 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0E334B))
                                 ) {
                                     Text(
-                                        text = "⚡ OpenJarvis v5.3 Hub",
+                                        text = "OpenJarvis",
                                         color = CyanNeon,
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold
@@ -636,7 +636,8 @@ class MainActivity : ComponentActivity(), JarvisVoiceService.VoiceEventListener 
             if (recentDup != null && recentDup.text == clean && images.isEmpty() && (System.currentTimeMillis() - recentDup.timestamp) < 2000L) {
                 return@runOnUiThread
             }
-            messagesState.add(ChatMessage(turnId = turnId, isUser = false, text = clean, images = images))
+            val safeClean = UnifiedAgentBrain.stripRawActionTags(clean)
+            messagesState.add(ChatMessage(turnId = turnId, isUser = false, text = safeClean, images = images))
         }
     }
 
@@ -1320,24 +1321,7 @@ private fun JarvisTopBar(
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 1.sp
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "v5.3.0",
-                        color = GreenActive,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .background(Color(0xFF0E2A22), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 5.dp, vertical = 1.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (isConnected) GreenActive else RedOffline)
-                    )
+
                 }
                 val host = ServerConfig.formatHeaderHostLabel(ServerConfig.isStandaloneMode(LocalContext.current), ServerConfig.isLegacyVpsEnabled(LocalContext.current), serverUrl)
                 val statusText = if (isServiceActive) "● Listening" else "● Ready"
@@ -1591,10 +1575,11 @@ private fun JarvisVoiceOrbSection(
             )
         }
 
-        if (commandTrace.isNotBlank()) {
+        val visibleTrace = commandTrace.takeIf { it.isNotBlank() && !it.startsWith("STT err:", ignoreCase = true) }.orEmpty()
+        if (visibleTrace.isNotBlank()) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = commandTrace,
+                text = visibleTrace,
                 color = TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,

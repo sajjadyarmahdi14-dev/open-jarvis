@@ -46,9 +46,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Interactive Jarvis v5.3.0 Hub Dialog — reachable directly from the main top bar.
+ * OpenJarvis Control Center — quick permissions, API keys, HUD controls, protocols, and memory.
  *
- * Exposes live interactive controls for EVERY v4.0–v5.3 feature:
+ * Provides quick controls for:
  * 1. Always-On Permissions + Eye toggle
  * 2. Multi-Key API Pool (Add / Remove / Provider / Status / Latency)
  * 3. Live Overlays & SFX (Dynamic Island, Arc-Reactor, SFX Mute, Spotlight Preview)
@@ -113,7 +113,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "v5.3.0",
+                    text = "Ready",
                     color = Color(0xFF2EE59D),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -146,7 +146,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                     HubSwitchRow("Dynamic Island Pill", islandEnabled) { enabled ->
                         islandEnabled = enabled
                         if (enabled) {
-                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.LISTENING, "Island Live • v5.3.0")
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.LISTENING, "Dynamic Island Ready")
                         } else {
                             DynamicIslandOverlay.hide()
                         }
@@ -154,7 +154,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                     HubSwitchRow("Arc-Reactor Ring + Diagnostics", reactorEnabled) { enabled ->
                         reactorEnabled = enabled
                         if (enabled) {
-                            ArcReactorOverlay.show(context, showDiagnostics = true, status = "V5.3.0")
+                            ArcReactorOverlay.show(context, showDiagnostics = true, status = "ONLINE")
                         } else {
                             ArcReactorOverlay.hide()
                         }
@@ -169,8 +169,8 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                             JarvisSfxEngine.playActionDoneChime()
                             SpotlightAnswerOverlay.show(
                                 context = context,
-                                question = "What's new in OpenJarvis v5.3.0?",
-                                answer = "All v4.0–v5.3 features are now live: Dynamic Island, Arc-Reactor HUD, Multi-Key Pool, Protocols, Wake-on-LAN, Local Memory, and Swarm Orchestrator."
+                                question = "OpenJarvis Quick Status",
+                                answer = "Dynamic Island, Arc-Reactor HUD, API Key Pool, Protocols, Wake-on-LAN, Memory, and Swarm agents are ready to use."
                             )
                             hubStatusBanner = "Spotlight Answer Card displayed over screen."
                         },

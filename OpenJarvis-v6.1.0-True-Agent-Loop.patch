@@ -1,0 +1,480 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index e69912b7..c290d86c 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 62
+-        versionName = "6.0.0"
++        versionCode = 63
++        versionName = "6.1.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+index 0a17928f..042917a0 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+@@ -74,6 +74,12 @@ class BargeInController(
+         /**
+          * Detects EN/FA wake-word or stop-phrase interrupt cues during active speech/streaming.
+          */
++        /**
++         * Explicit EN/FA stop & wake barge-in phrases ("jarvis", "hey jarvis", "جارویس", "stop", "بایست", "صبر کن", "وایسا").
++         * Bypasses multi-frame wait and stops TTS immediately.
++         */
++        fun isExplicitStopPhrase(rawText: String): Boolean = isInstantInterruptPhrase(rawText)
++
+         fun isInstantInterruptPhrase(rawText: String): Boolean {
+             val norm = ScreenControlEngine.normalizeText(rawText)
+             if (norm.isBlank()) return false
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 59c11b2b..295a5084 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3609,8 +3609,11 @@ class JarvisVoiceService : Service() {
+                     }
+                 }
+             },
+-            onInterruptCue = { _ ->
+-                executeAtomicBargeIn(isFa = isPersianOrArabic(currentlySpokenText))
++            onInterruptCue = { cue ->
++                if (BargeInController.isExplicitStopPhrase(cue)) {
++                    executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
++                    runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
++                }
+             },
+             onStateChange = { st ->
+                 runOnMainThread {
+@@ -3648,32 +3651,31 @@ class JarvisVoiceService : Service() {
+             }
+             return
+         }
+-        // 2. Unified Screen-First JSON Agent Brain (Direct BYOK LLM, zero VPS, zero raw action tags)
+-        val cfg = ServerConfig.loadDirectLlmConfig(applicationContext)
+-        val screenJson = UnifiedAgentBrain.readRedactedScreenJson(applicationContext)
+-        val structuredPrompt = UnifiedAgentBrain.buildScreenContextPrompt(clean, screenJson)
++        // 2. Autonomous Multi-Step Screen Agent Loop (v6.1.0, zero VPS, zero raw action tags)
++        val isFa = isPersianOrArabic(clean)
+         scope.launch(Dispatchers.IO) {
+-            val result = DirectLlmClient.sendChat(structuredPrompt, cfg)
+-            if (!result.ok) {
+-                val errReply = UnifiedAgentBrain.stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
+-                broadcastUiUpdate(assistantReply = errReply, isAppend = false, wakeStatus = "standby")
+-                enqueueSpeech(errReply)
+-                return@launch
+-            }
+-            val decision = UnifiedAgentBrain.parseResponse(result.text)
+-            if (decision.action != "none") {
+-                runOnMainThread {
+-                    UnifiedAgentBrain.executeDecision(applicationContext, decision)
++            DynamicIslandOverlay.show(
++                applicationContext,
++                DynamicIslandOverlay.IslandState.WORKING,
++                if (isFa) "در حال انجام..." else "Working on it...",
++                isFa
++            )
++            UnifiedAgentBrain.runAutonomousGoalLoop(
++                context = applicationContext,
++                goal = clean,
++                maxSteps = UnifiedAgentBrain.MAX_STEPS
++            ) { progressReply, step, isDone ->
++                val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
++                if (cleanReply.isNotBlank()) {
++                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
++                    enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+                 }
+-            }
+-            val safeReply = UnifiedAgentBrain.stripRawActionTags(decision.reply).ifBlank {
+-                if (decision.action != "none") {
+-                    if (isPersianOrArabic(clean)) "انجام شد قربان." else "Done, sir."
+-                } else ""
+-            }
+-            if (safeReply.isNotBlank()) {
+-                broadcastUiUpdate(assistantReply = safeReply, isAppend = false, wakeStatus = "speaking")
+-                enqueueSpeech(safeReply, languageHint = if (isPersianOrArabic(safeReply)) "fa" else "en")
++                DynamicIslandOverlay.show(
++                    applicationContext,
++                    if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
++                    cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
++                    isFa
++                )
+             }
+         }
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+index 9b6b0d8d..9b93e2a9 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+@@ -27,6 +27,42 @@ object LocalCommandRouter {
+ 
+     private const val TAG = "LocalCommandRouter"
+ 
++    private val COMPOUND_EN_WORD_RE = Regex(
++        """\b(?:and|then|after|swipe|scroll|tap|click|press|select|video|photo|mode|switch|flip|type|write|search|play|send|message|email|find|read|explain|where|what|why|how)\b""",
++        RegexOption.IGNORE_CASE
++    )
++    private val COMPOUND_FA_TOKENS = listOf(
++        " و ", "بعد", "سپس", "بزن", "بکش", "اسکرول", "سوایپ",
++        "ویدیو", "فیلم", "عکس", "تایپ", "بفرست", "ایمیل", "پیام",
++        "پیدا", "بگرد", "بگو", "این چیه", "کجام"
++    )
++    private val CAMERA_GOAL_MODIFIERS = listOf(
++        "video", "selfie", "front", "back", "rear", "swipe", "mode",
++        "ویدیو", "سلفی", "جلو", "عقب", "سوایپ", "حالت"
++    )
++
++    /**
++     * Anti-Hijack Guard (v6.1.0):
++     * Returns true for ANY compound, multi-step, or screen-interaction goal
++     * (e.g. "open camera and swipe to video", "open telegram and send hi to ali")
++     * so greedy single-intent local shortcuts never swallow the command.
++     */
++    fun isCompoundOrGoalCommand(text: String): Boolean {
++        val clean = text.trim()
++        if (clean.isBlank()) return false
++        val low = clean.lowercase(Locale.ROOT)
++        // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
++        val hasCamera = low.contains("camera") || low.contains("دوربین")
++        if (hasCamera && CAMERA_GOAL_MODIFIERS.any { low.contains(it) }) {
++            return true
++        }
++        if (COMPOUND_EN_WORD_RE.containsMatchIn(low)) return true
++        val padded = " $clean "
++        if (COMPOUND_FA_TOKENS.any { padded.contains(it) }) return true
++        return false
++    }
++
++
+     data class LocalRouteResult(
+         val handled: Boolean,
+         val spokenFeedback: String? = null,
+@@ -59,6 +95,17 @@ object LocalCommandRouter {
+                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
+             }
+ 
++            // 0.000 v6.1.0 Anti-Hijack Guard: compound / multi-step / screen goals go straight to the autonomous loop
++            if (isCompoundOrGoalCommand(clean)) {
++                Log.i(TAG, "ANTI-HIJACK: handing compound/goal command to autonomous loop: '$clean'")
++                return LocalRouteResult(
++                    handled = false,
++                    handoffToAi = true,
++                    category = "compound_goal_handoff",
++                    languageHint = if (isFa) "fa" else "en"
++                )
++            }
++
+             // 0.00 v6.0.0 Unified Agent Brain zero-LLM direct screen actions ("where am I", "switch camera", "enter", "type ...")
+             val zeroLlm = UnifiedAgentBrain.matchZeroLlmAction(clean)
+             if (zeroLlm != null) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 67b9b798..9a96dda9 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -4,6 +4,7 @@ import android.content.Context
+ import android.graphics.Rect
+ import android.view.accessibility.AccessibilityNodeInfo
+ import com.sajjad.jarvis.router.NlpNormalizer
++import kotlinx.coroutines.delay
+ import org.json.JSONObject
+ import java.util.Locale
+ 
+@@ -29,13 +30,20 @@ object UnifiedAgentBrain {
+         "highlight", "draw_shape"
+     )
+ 
++    const val MAX_STEPS = 6
++    const val STEP_SETTLE_DELAY_MS = 650L
++
+     data class AgentDecision(
+         val reply: String,
+         val action: String = "none",
++        val done: Boolean = true,
+         val x: Int = 0,
+         val y: Int = 0,
++        val x2: Int = 0,
++        val y2: Int = 0,
+         val text: String = "",
+-        val label: String = ""
++        val label: String = "",
++        val direction: String = ""
+     )
+ 
+     enum class ZeroLlmKind {
+@@ -84,13 +92,19 @@ object UnifiedAgentBrain {
+                 val rawAction = json.optString("action", "none").trim().lowercase(Locale.ROOT)
+                 val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
+                 val reply = stripRawActionTags(json.optString("reply", ""))
++                val rawDir = json.optString("direction", "").trim().lowercase(Locale.ROOT)
++                val defaultDone = safeAction == "none"
+                 AgentDecision(
+                     reply = reply,
+                     action = safeAction,
++                    done = json.optBoolean("done", defaultDone),
+                     x = json.optInt("x", 0),
+                     y = json.optInt("y", 0),
++                    x2 = json.optInt("x2", 0),
++                    y2 = json.optInt("y2", 0),
+                     text = json.optString("text", "").trim(),
+-                    label = json.optString("label", "").trim()
++                    label = json.optString("label", "").trim(),
++                    direction = rawDir
+                 )
+             }.getOrNull()
+             if (parsed != null) return parsed
+@@ -342,6 +356,29 @@ object UnifiedAgentBrain {
+                 if (acc == null || decision.text.isBlank()) return false
+                 acc.typeText(decision.text, autoSend = false)
+             }
++            "swipe" -> {
++                if (acc == null) return false
++                // Try direct node label tap first if a target label like "Video" / "ویدیو" was specified
++                val targetLabel = decision.label.ifBlank { decision.text }
++                if (targetLabel.isNotBlank() && findAndTapLabelNode(context, acc, targetLabel)) {
++                    return true
++                }
++                val dir = decision.direction.ifBlank {
++                    val dx = decision.x2 - decision.x
++                    val dy = decision.y2 - decision.y
++                    when {
++                        kotlin.math.abs(dx) >= kotlin.math.abs(dy) && dx < 0 -> "left"
++                        kotlin.math.abs(dx) >= kotlin.math.abs(dy) && dx > 0 -> "right"
++                        dy < 0 -> "up"
++                        dy > 0 -> "down"
++                        else -> "left"
++                    }
++                }
++                if (decision.x > 0 && decision.y > 0) {
++                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                }
++                acc.swipe(dir)
++            }
+             "press_enter" -> acc?.performPressEnter() ?: false
+             "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+             "home" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME) ?: false
+@@ -396,4 +433,136 @@ object UnifiedAgentBrain {
+         }
+         return null
+     }
++
++    /**
++     * Builds the prompt for a single step of the autonomous multi-step loop.
++     */
++    fun buildAutonomousStepPrompt(
++        goal: String,
++        stepIndex: Int,
++        maxSteps: Int,
++        stepHistory: List<String>,
++        screenJson: String
++    ): String = buildString {
++        append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
++        append("Respond ONLY with valid JSON using this exact schema:\n")
++        append("""{"reply":"short natural progress update","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
++        append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
++        append("Set done=true ONLY when the entire goal is finished on screen.\n")
++        append("Step: ${stepIndex + 1}/$maxSteps\n")
++        if (stepHistory.isNotEmpty()) {
++            append("PREVIOUS_STEPS:\n")
++            stepHistory.takeLast(5).forEachIndexed { idx, h -> append("${idx + 1}. $h\n") }
++        }
++        if (screenJson.isNotBlank()) {
++            append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
++            append(screenJson.take(1800))
++            append("\n")
++        }
++        append("USER_GOAL: ")
++        append(goal.trim())
++    }
++
++    /**
++     * Real autonomous multi-step agent loop (v6.1.0).
++     * Captures live redacted screen context, picks the fastest healthy API key,
++     * executes Accessibility + GhostCursorOverlay actions, re-reads screen, and repeats up to MAX_STEPS.
++     */
++    suspend fun runAutonomousGoalLoop(
++        context: Context,
++        goal: String,
++        maxSteps: Int = MAX_STEPS,
++        onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
++    ): AgentDecision {
++        val baseCfg = ServerConfig.loadDirectLlmConfig(context)
++        val history = mutableListOf<String>()
++        var lastDecision = AgentDecision(reply = "", action = "none", done = true)
++
++        for (step in 0 until maxSteps) {
++            val screenJson = readRedactedScreenJson(context)
++            val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
++
++            // Pick fastest healthy key from ApiKeyPool when configured
++            ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
++            val ranked = ApiKeyPool.getRankedHealthyKeys()
++            val activeCfg = if (ranked.isNotEmpty()) {
++                val best = ranked.first()
++                baseCfg.copy(provider = best.provider, apiKey = best.apiKey)
++            } else {
++                baseCfg
++            }
++
++            val startMs = System.currentTimeMillis()
++            val result = DirectLlmClient.sendChat(prompt, activeCfg)
++            val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
++
++            if (!result.ok) {
++                if (ranked.isNotEmpty()) {
++                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = 500, context = context)
++                }
++                val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
++                onProgress(errMsg, step + 1, true)
++                return AgentDecision(reply = errMsg, action = "none", done = true)
++            }
++
++            if (ranked.isNotEmpty()) {
++                ApiKeyPool.recordSuccess(id = ranked.first().id, latencyMs = latencyMs, context = context)
++            }
++
++            val decision = parseResponse(result.text)
++            lastDecision = decision
++            val safeReply = stripRawActionTags(decision.reply)
++            if (safeReply.isNotBlank()) {
++                onProgress(safeReply, step + 1, decision.done || decision.action == "none")
++            }
++
++            if (decision.action == "none") {
++                return decision.copy(reply = safeReply, done = true)
++            }
++
++            val ok = executeDecision(context, decision)
++            history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
++
++            if (decision.done) {
++                return decision.copy(reply = safeReply, done = true)
++            }
++            delay(STEP_SETTLE_DELAY_MS)
++        }
++        return lastDecision.copy(done = true)
++    }
++
++    private fun findAndTapLabelNode(
++        context: Context,
++        acc: JarvisAccessibilityService,
++        rawLabel: String
++    ): Boolean {
++        val needle = rawLabel.trim().lowercase(Locale.ROOT)
++        if (needle.isBlank()) return false
++        val root = acc.rootInActiveWindow ?: return false
++        val found = findNodeByLabel(root, needle) ?: return false
++        val rect = Rect()
++        found.getBoundsInScreen(rect)
++        if (!rect.isEmpty) {
++            GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
++        }
++        return if (found.isClickable) {
++            found.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++        } else if (!rect.isEmpty) {
++            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
++        } else {
++            false
++        }
++    }
++
++    private fun findNodeByLabel(node: AccessibilityNodeInfo?, needle: String): AccessibilityNodeInfo? {
++        if (node == null) return null
++        val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
++        val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
++        if (t.contains(needle) || d.contains(needle)) return node
++        for (i in 0 until node.childCount) {
++            val res = findNodeByLabel(node.getChild(i), needle)
++            if (res != null) return res
++        }
++        return null
++    }
+ }
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt
+new file mode 100644
+index 00000000..bde5dcd9
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt
+@@ -0,0 +1,81 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM verification suite for OpenJarvis v6.1.0 True Agentic Loop & Anti-Hijack.
++ */
++class V610TrueAgentTest {
++
++    @Test
++    fun antiHijackGuardFlagsCompoundAndGoalCommands() {
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("open camera and swipe to video"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("open telegram and message ali"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("دوربین رو باز کن و برو روی ویدیو"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("open camera video mode"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("scroll down and tap settings"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("swipe to video"))
++        assertTrue(LocalCommandRouter.isCompoundOrGoalCommand("what is on my screen"))
++    }
++
++    @Test
++    fun antiHijackGuardAllowsPureAtomicCommands() {
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("open camera"))
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("battery"))
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("time"))
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("flashlight on"))
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("home"))
++        assertFalse(LocalCommandRouter.isCompoundOrGoalCommand("back"))
++    }
++
++    @Test
++    fun parseResponseParsesSwipeAndDoneBoolean() {
++        val json = """{"reply":"Swiping to Video mode, sir.","action":"swipe","done":false,"x":900,"y":1600,"x2":200,"y2":1600,"text":"","label":"Video","direction":"left"}"""
++        val decision = UnifiedAgentBrain.parseResponse(json)
++        assertEquals("swipe", decision.action)
++        assertFalse(decision.done)
++        assertEquals(900, decision.x)
++        assertEquals(1600, decision.y)
++        assertEquals(200, decision.x2)
++        assertEquals(1600, decision.y2)
++        assertEquals("Video", decision.label)
++        assertEquals("left", decision.direction)
++        assertEquals("Swiping to Video mode, sir.", decision.reply)
++
++        val doneJson = """{"reply":"Video mode is active, sir.","action":"none","done":true}"""
++        val doneDecision = UnifiedAgentBrain.parseResponse(doneJson)
++        assertEquals("none", doneDecision.action)
++        assertTrue(doneDecision.done)
++    }
++
++    @Test
++    fun bargeInExplicitStopPhraseMatchesJarvisAndStopInEnAndFa() {
++        assertTrue(BargeInController.isExplicitStopPhrase("jarvis"))
++        assertTrue(BargeInController.isExplicitStopPhrase("hey jarvis"))
++        assertTrue(BargeInController.isExplicitStopPhrase("stop"))
++        assertTrue(BargeInController.isExplicitStopPhrase("جارویس"))
++        assertTrue(BargeInController.isExplicitStopPhrase("صبر کن"))
++        assertTrue(BargeInController.isExplicitStopPhrase("بایست"))
++        assertTrue(BargeInController.isExplicitStopPhrase("وایسا"))
++        assertFalse(BargeInController.isExplicitStopPhrase("the weather looks nice today"))
++    }
++
++    @Test
++    fun autonomousStepPromptIncludesGoalHistoryAndSchema() {
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "open camera and swipe to video",
++            stepIndex = 1,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = listOf("action=open_camera ok=true"),
++            screenJson = """{"app":"Camera","elements":"Photo Video"}"""
++        )
++        assertTrue(prompt.contains("open camera and swipe to video"))
++        assertTrue(prompt.contains("Step: 2/6"))
++        assertTrue(prompt.contains("action=open_camera ok=true"))
++        assertTrue(prompt.contains(""""done":false"""))
++        assertTrue(prompt.contains("swipe"))
++    }
++}

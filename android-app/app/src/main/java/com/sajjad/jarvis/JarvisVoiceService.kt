@@ -3595,8 +3595,25 @@ class JarvisVoiceService : Service() {
                     NativeSpeechRecognizerManager.WakeGateResult.Ignored -> Unit
                 }
             },
-            onInterruptCue = { _ ->
-                executeAtomicBargeIn(isFa = isPersianOrArabic(currentlySpokenText))
+            onPartialTranscript = { partial ->
+                val cleanPartial = partial.trim()
+                if (cleanPartial.isNotBlank()) {
+                    runOnMainThread {
+                        DynamicIslandOverlay.show(
+                            applicationContext,
+                            DynamicIslandOverlay.IslandState.LISTENING,
+                            cleanPartial.take(42),
+                            isPersianOrArabic(cleanPartial)
+                        )
+                        broadcastUiUpdate(commandTrace = cleanPartial)
+                    }
+                }
+            },
+            onInterruptCue = { cue ->
+                if (BargeInController.isExplicitStopPhrase(cue)) {
+                    executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
+                    runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
+                }
             },
             onStateChange = { st ->
                 runOnMainThread {
@@ -3634,12 +3651,32 @@ class JarvisVoiceService : Service() {
             }
             return
         }
-        // 2. Direct BYOK LLM (zero VPS)
-        val cfg = ServerConfig.loadDirectLlmConfig(applicationContext)
+        // 2. Autonomous Multi-Step Screen Agent Loop (v6.1.0, zero VPS, zero raw action tags)
+        val isFa = isPersianOrArabic(clean)
         scope.launch(Dispatchers.IO) {
-            val result = DirectLlmClient.sendChat(clean, cfg)
-            val reply = if (result.ok) result.text else (result.errorMessage ?: "Unable to reach AI provider.")
-            enqueueSpeech(reply)
+            DynamicIslandOverlay.show(
+                applicationContext,
+                DynamicIslandOverlay.IslandState.WORKING,
+                if (isFa) "در حال انجام..." else "Working on it...",
+                isFa
+            )
+            UnifiedAgentBrain.runAutonomousGoalLoop(
+                context = applicationContext,
+                goal = clean,
+                maxSteps = UnifiedAgentBrain.MAX_STEPS
+            ) { progressReply, step, isDone ->
+                val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
+                if (cleanReply.isNotBlank()) {
+                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
+                    enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+                }
+                DynamicIslandOverlay.show(
+                    applicationContext,
+                    if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
+                    cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
+                    isFa
+                )
+            }
         }
     }
 

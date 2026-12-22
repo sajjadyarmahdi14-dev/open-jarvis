@@ -27,6 +27,42 @@ object LocalCommandRouter {
 
     private const val TAG = "LocalCommandRouter"
 
+    private val COMPOUND_EN_WORD_RE = Regex(
+        """\b(?:and|then|after|swipe|scroll|tap|click|press|select|video|photo|mode|switch|flip|type|write|search|play|send|message|email|find|read|explain|where|what|why|how)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val COMPOUND_FA_TOKENS = listOf(
+        " و ", "بعد", "سپس", "بزن", "بکش", "اسکرول", "سوایپ",
+        "ویدیو", "فیلم", "عکس", "تایپ", "بفرست", "ایمیل", "پیام",
+        "پیدا", "بگرد", "بگو", "این چیه", "کجام"
+    )
+    private val CAMERA_GOAL_MODIFIERS = listOf(
+        "video", "selfie", "front", "back", "rear", "swipe", "mode",
+        "ویدیو", "سلفی", "جلو", "عقب", "سوایپ", "حالت"
+    )
+
+    /**
+     * Anti-Hijack Guard (v6.1.0):
+     * Returns true for ANY compound, multi-step, or screen-interaction goal
+     * (e.g. "open camera and swipe to video", "open telegram and send hi to ali")
+     * so greedy single-intent local shortcuts never swallow the command.
+     */
+    fun isCompoundOrGoalCommand(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isBlank()) return false
+        val low = clean.lowercase(Locale.ROOT)
+        // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
+        val hasCamera = low.contains("camera") || low.contains("دوربین")
+        if (hasCamera && CAMERA_GOAL_MODIFIERS.any { low.contains(it) }) {
+            return true
+        }
+        if (COMPOUND_EN_WORD_RE.containsMatchIn(low)) return true
+        val padded = " $clean "
+        if (COMPOUND_FA_TOKENS.any { padded.contains(it) }) return true
+        return false
+    }
+
+
     data class LocalRouteResult(
         val handled: Boolean,
         val spokenFeedback: String? = null,
@@ -57,6 +93,23 @@ object LocalCommandRouter {
             if (secState == SecurityProtocolEngine.SecurityState.AWAITING_PASSPHRASE_FOR_STANDDOWN) {
                 SecurityProtocolEngine.handlePassphraseForStandDown(context, clean, isFa)
                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
+            }
+
+            // 0.000 v6.1.0 Anti-Hijack Guard: compound / multi-step / screen goals go straight to the autonomous loop
+            if (isCompoundOrGoalCommand(clean)) {
+                Log.i(TAG, "ANTI-HIJACK: handing compound/goal command to autonomous loop: '$clean'")
+                return LocalRouteResult(
+                    handled = false,
+                    handoffToAi = true,
+                    category = "compound_goal_handoff",
+                    languageHint = if (isFa) "fa" else "en"
+                )
+            }
+
+            // 0.00 v6.0.0 Unified Agent Brain zero-LLM direct screen actions ("where am I", "switch camera", "enter", "type ...")
+            val zeroLlm = UnifiedAgentBrain.matchZeroLlmAction(clean)
+            if (zeroLlm != null) {
+                return UnifiedAgentBrain.executeZeroLlmAction(context, zeroLlm, clean)
             }
 
             // 0.01 v5.3.0 Live Swarm Status Feedback on Dynamic Island

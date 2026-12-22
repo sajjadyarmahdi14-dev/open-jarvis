@@ -74,6 +74,12 @@ class BargeInController(
         /**
          * Detects EN/FA wake-word or stop-phrase interrupt cues during active speech/streaming.
          */
+        /**
+         * Explicit EN/FA stop & wake barge-in phrases ("jarvis", "hey jarvis", "جارویس", "stop", "بایست", "صبر کن", "وایسا").
+         * Bypasses multi-frame wait and stops TTS immediately.
+         */
+        fun isExplicitStopPhrase(rawText: String): Boolean = isInstantInterruptPhrase(rawText)
+
         fun isInstantInterruptPhrase(rawText: String): Boolean {
             val norm = ScreenControlEngine.normalizeText(rawText)
             if (norm.isBlank()) return false

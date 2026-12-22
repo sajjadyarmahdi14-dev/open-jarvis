@@ -40,7 +40,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 
 /**
- * One-Time Permission Setup Wizard & Always-On Eye Control (v4.0.0).
+ * Permission Setup & Screen Awareness Controls.
  *
  * Tracks live status for Accessibility, Overlay, Microphone, Notification Access,
  * Camera, and session-scoped MediaProjection.
