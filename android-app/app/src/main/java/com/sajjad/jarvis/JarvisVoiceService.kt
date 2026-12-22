@@ -708,7 +708,9 @@ class JarvisVoiceService : Service() {
             ACTION_STOP -> {
                 Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
                 proVoiceEngine?.stop()
-                stopCurrentPlayback()
+                DynamicIslandOverlay.hide()
+        SpotlightAnswerOverlay.dismiss()
+        stopCurrentPlayback()
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -3092,6 +3094,7 @@ class JarvisVoiceService : Service() {
             onFinished?.invoke()
             return
         }
+        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.SPEAKING, isFa = languageHint == "fa")
         enqueueSpeech(text, onFinished, languageHint)
     }
 
@@ -3648,19 +3651,63 @@ class JarvisVoiceService : Service() {
     fun runInvisibleHandGoal(goal: String) {
         val acc = JarvisAccessibilityService.instance
         if (acc == null) {
+            JarvisSfxEngine.playErrorTone()
+            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Enable Accessibility")
             enqueueSpeech("Please enable Accessibility Service for Invisible Hand control, sir.")
             return
         }
         val isFa = isPersianOrArabic(goal)
+        DynamicIslandOverlay.onStopRequested = {
+            triggerHardStop(speakAck = false)
+            SpotlightAnswerOverlay.dismiss()
+        }
+        JarvisSfxEngine.playWakeChime()
+        DynamicIslandOverlay.show(
+            applicationContext,
+            DynamicIslandOverlay.IslandState.WORKING,
+            if (isFa) "در حال بررسی صفحه..." else "Checking screen...",
+            isFa
+        )
         scope.launch(Dispatchers.IO) {
             val outcome = InvisibleHandAgent.runGoal(
                 context = applicationContext,
                 service = acc,
                 goal = goal,
-                isFa = isFa
+                isFa = isFa,
+                onStepUpdate = { stepCaption ->
+                    JarvisSfxEngine.playStepTick()
+                    DynamicIslandOverlay.show(
+                        applicationContext,
+                        DynamicIslandOverlay.IslandState.WORKING,
+                        stepCaption,
+                        isFa
+                    )
+                }
             )
             if (outcome.reply.isNotBlank()) {
+                JarvisSfxEngine.playActionDoneChime()
+                DynamicIslandOverlay.show(
+                    applicationContext,
+                    DynamicIslandOverlay.IslandState.DONE,
+                    if (isFa) "انجام شد" else "Done",
+                    isFa
+                )
+                if (AlwaysOnScreenContext.shouldAttachScreenContext(goal)) {
+                    SpotlightAnswerOverlay.show(
+                        context = applicationContext,
+                        question = goal,
+                        answer = outcome.reply
+                    )
+                }
                 enqueueSpeech(outcome.reply, languageHint = if (isFa) "fa" else "en")
+            } else {
+                JarvisSfxEngine.playErrorTone()
+                DynamicIslandOverlay.show(
+                    applicationContext,
+                    DynamicIslandOverlay.IslandState.ERROR,
+                    if (isFa) "تکمیل نشد" else "Action stopped",
+                    isFa
+                )
             }
         }
     }

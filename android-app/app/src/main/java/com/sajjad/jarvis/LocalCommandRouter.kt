@@ -79,6 +79,77 @@ object LocalCommandRouter {
                 return LocalRouteResult(handled = true, spokenFeedback = summary, category = "notification_summary", languageHint = if (isFa) "fa" else "en")
             }
 
+            // 0.2 v5.0.0 Phase 2 Fast Paths: Chained Multi-Step Macros
+            val macro = ChainedMacroEngine.matchBuiltInMacro(clean)
+            if (macro != null) {
+                if (macro.requiresConfirmation) {
+                    val msg = if (isFa) "این کار شامل انتشار یا تغییر عمومی است. لطفاً تایید کنید قربان." else "This involves posting or publishing. Please confirm before I proceed, sir."
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, if (isFa) "نیازمند تایید" else "Needs confirmation", isFa)
+                    return LocalRouteResult(handled = true, spokenFeedback = msg, category = "macro_confirm_required", languageHint = if (isFa) "fa" else "en")
+                }
+                val acc = JarvisAccessibilityService.instance
+                when (macro.kind) {
+                    ChainedMacroEngine.MacroKind.YOUTUBE_PLAY_FIRST -> {
+                        val launched = ChainedMacroEngine.executeYouTubePlayFirst(context, macro.payload)
+                        if (launched) {
+                            JarvisSfxEngine.playActionDoneChime()
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "یوتیوب باز شد" else "YouTube ready", isFa)
+                        }
+                        val reply = if (launched) {
+                            if (isFa) "یوتیوب رو برای «${macro.payload}» باز کردم قربان." else "Searching YouTube for ${macro.payload}, sir."
+                        } else {
+                            if (isFa) "نتونستم یوتیوب رو باز کنم." else "I couldn't open YouTube right now."
+                        }
+                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_youtube_play_first", languageHint = if (isFa) "fa" else "en")
+                    }
+                    ChainedMacroEngine.MacroKind.CAMERA_SHUTTER -> {
+                        val ok = if (acc != null) ChainedMacroEngine.tapCameraShutter(context, acc) else false
+                        if (ok) {
+                            JarvisSfxEngine.playActionDoneChime()
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "عکس گرفته شد" else "Photo taken", isFa)
+                            return LocalRouteResult(handled = true, spokenFeedback = if (isFa) "عکس گرفتم قربان." else "Captured the photo, sir.", category = "macro_camera_shutter", languageHint = if (isFa) "fa" else "en")
+                        }
+                        val camPkg = AppLauncher.resolveAppWithScore(context, "camera", "").first
+                        if (camPkg != null) AppLauncher.launchPackageGuaranteed(context, camPkg)
+                        return LocalRouteResult(handled = true, spokenFeedback = if (isFa) "دوربین باز شد قربان." else "Camera opened, sir.", category = "macro_camera_open", languageHint = if (isFa) "fa" else "en")
+                    }
+                    ChainedMacroEngine.MacroKind.CALCULATOR_CLEAR -> {
+                        val ok = if (acc != null) ChainedMacroEngine.tapCalculatorClear(context, acc) else false
+                        if (ok) {
+                            JarvisSfxEngine.playActionDoneChime()
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "پاک شد" else "Cleared", isFa)
+                        }
+                        val reply = if (ok) {
+                            if (isFa) "ماشین‌حساب پاک شد قربان." else "Calculator cleared, sir."
+                        } else {
+                            if (isFa) "دکمه پاک کردن ماشین‌حساب پیدا نشد." else "Couldn't find the clear button on screen."
+                        }
+                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_calculator_clear", languageHint = if (isFa) "fa" else "en")
+                    }
+                    ChainedMacroEngine.MacroKind.QUICK_NOTE -> {
+                        val ok = if (acc != null) acc.typeText(macro.payload) else false
+                        JarvisSfxEngine.playActionDoneChime()
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "یادداشت ثبت شد" else "Note ready", isFa)
+                        val reply = if (ok) {
+                            if (isFa) "یادداشت نوشته شد قربان." else "Note written for you, sir."
+                        } else {
+                            if (isFa) "متن یادداشت آماده شد: ${macro.payload}" else "Noted: ${macro.payload}"
+                        }
+                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_quick_note", languageHint = if (isFa) "fa" else "en")
+                    }
+                    ChainedMacroEngine.MacroKind.SOCIAL_CAPTION -> {
+                        val ok = if (acc != null) acc.typeText(macro.payload) else false
+                        if (ok) JarvisSfxEngine.playActionDoneChime()
+                        val reply = if (ok) {
+                            if (isFa) "کپشن وارد شد قربان. قبل از انتشار تایید بفرمایید." else "Caption entered, sir. Ready whenever you confirm posting."
+                        } else {
+                            if (isFa) "کادر کپشن روی صفحه پیدا نشد." else "Couldn't find a caption field on screen."
+                        }
+                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_social_caption", languageHint = if (isFa) "fa" else "en")
+                    }
+                }
+            }
+
             // 0. Session, Wake Word & Standby Control
             val sessionRes = handleSessionAndWake(context, clean, lower, isFa)
             if (sessionRes.handled) return sessionRes

@@ -135,6 +135,56 @@ fun PermissionSetupDialog(onDismiss: () -> Unit) {
                         fontSize = 10.sp
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF102036), RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = "Voice & Live Controls",
+                        color = Color(0xFF00E5FF),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Mute Jarvis Chimes (SFX)",
+                            color = Color.White,
+                            fontSize = 10.5.sp
+                        )
+                        Switch(
+                            checked = sfxMuted,
+                            onCheckedChange = { checked ->
+                                sfxMuted = checked
+                                JarvisSfxEngine.isMuted = checked
+                            }
+                        )
+                    }
+                    Text(
+                        text = if (overlayOn) {
+                            "● Dynamic Island & Spotlight Card: Ready"
+                        } else {
+                            "○ Dynamic Island & Spotlight Card: Grant Overlay permission"
+                        },
+                        color = if (overlayOn) Color(0xFF2EE59D) else Color(0xFFFFB74D),
+                        fontSize = 10.sp
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "• Standard phone dialer & all on-device screen/app controls work natively. Autonomous AI-voiced outbound phone calls require an optional external SIP/telephony bridge (e.g., Twilio/Vapi).",
+                        color = Color(0xFFB7CAE0),
+                        fontSize = 9.5.sp
+                    )
+                }
             }
         },
         confirmButton = {

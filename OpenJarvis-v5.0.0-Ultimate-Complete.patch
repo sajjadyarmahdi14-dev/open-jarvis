@@ -1,0 +1,1678 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 4e0b1414..6df79398 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 55
+-        versionName = "4.0.0"
++        versionCode = 58
++        versionName = "5.0.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+new file mode 100644
+index 00000000..254cbe74
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ChainedMacroEngine.kt
+@@ -0,0 +1,312 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import android.content.Intent
++import android.graphics.Rect
++import android.net.Uri
++import android.view.accessibility.AccessibilityNodeInfo
++import java.util.Locale
++
++/**
++ * Multi-Step Chained Macro Engine (v5.0.0 Phase 2).
++ *
++ * - Splits sequential EN/FA voice commands joined by "then", "and then", "and",
++ *   "after that", "بعد", "بعدش", "و بعد", "سپس" without breaking ordinary nouns.
++ * - Provides ultra-fast local macro detectors & Accessibility executors for:
++ *     1. YouTube Search & Play First video
++ *     2. Camera Open & Shutter tap
++ *     3. Calculator Clear (AC / C / Clear)
++ *     4. Quick Notes / Create Note
++ *     5. Instagram / Social Caption input (safety-gated before final Post/Publish)
++ * - Includes Already-Done pre-action checks & SafetyGate confirmation checks.
++ */
++object ChainedMacroEngine {
++
++    enum class MacroKind {
++        YOUTUBE_PLAY_FIRST,
++        CAMERA_SHUTTER,
++        CALCULATOR_CLEAR,
++        QUICK_NOTE,
++        SOCIAL_CAPTION
++    }
++
++    data class MacroMatch(
++        val kind: MacroKind,
++        val payload: String = "",
++        val requiresConfirmation: Boolean = false
++    )
++
++    private val CHAIN_SPLIT_RE = Regex(
++        """(?i)\s*(?:,\s*|\s+)(?:and\s+then|after\s+that|then|و\s*بعد(?:ش)?|بعد(?:ش)?|سپس)\s+"""
++    )
++    private val ACTION_AND_SPLIT_RE = Regex(
++        """(?i)\s+\band\b\s+(?=(?:open|launch|go|tap|click|press|take|snap|play|search|clear|write|type|create|note|caption|close|back|home|draw|reply|send|post|delete|pay)\b)"""
++    )
++    private val FA_ACTION_AND_SPLIT_RE = Regex(
++        """\s+و\s+(?=(?:باز|پخش|بگیر|عکس|پاک|بنویس|یادداشت|تایپ|بکش|بفرست|پست|حذف|پرداخت|ببند|برگرد|کپشن))"""
++    )
++
++    private val YOUTUBE_PLAY_FIRST_EN = Regex(
++        """(?i)(?:open\s+youtube.{0,12}play\s+(?:the\s+)?first\s+(?:video|result)\s+(?:about|for|of)\s+|play\s+(?:the\s+)?first\s+youtube\s+video\s+(?:about|for|of)\s+|youtube\s+play\s+first\s+)(.+)$"""
++    )
++    private val YOUTUBE_PLAY_FIRST_FA = Regex(
++        """(?:اولین\s+ویدیو.{0,8}(?:در\s+یوتیوب|یوتیوب)?\s*(?:درباره|از|برای)?\s*|یوتیوب.{0,16}اولین\s+ویدیو\s*)(.+?)(?:\s+رو\s+پخش\s+کن|\s+پخش\s+کن)?$"""
++    )
++
++    private val CAMERA_SHUTTER_RE = Regex(
++        """(?i)\b(?:take\s+a?\s*photo|take\s+a?\s*picture|snap\s+a?\s*photo|open\s+camera\s+and\s+snap|camera\s+shutter)\b|(?:عکس\s+بگیر|یه\s+عکس\s+بگیر|دوربین.{0,10}عکس\s+بگیر|شاتر\s+بزن)"""
++    )
++
++    private val CALCULATOR_CLEAR_RE = Regex(
++        """(?i)\b(?:clear\s+(?:the\s+)?calculator|reset\s+(?:the\s+)?calculator|press\s+ac\s+on\s+calculator)\b|(?:ماشین\s*حساب\s+رو\s+پاک\s+کن|ماشین\s*حساب\s+پاک\s+کن|پاک\s+کردن\s+ماشین\s*حساب)"""
++    )
++
++    private val QUICK_NOTE_EN = Regex(
++        """(?i)^(?:please\s+)?(?:take\s+a\s+note|create\s+a\s+note|new\s+note|write\s+a\s+note|save\s+note)[:\s]+(.+)$"""
++    )
++    private val QUICK_NOTE_FA = Regex(
++        """^(?:لطفاً\s+)?(?:یادداشت\s+کن|یه\s+یادداشت\s+بنویس|یادداشت\s+جدید|ذخیره\s+کن)[:\s]+(.+)$"""
++    )
++
++    private val SOCIAL_CAPTION_EN = Regex(
++        """(?i)(?:write\s+a?\s*(?:instagram|social)?\s*caption|caption\s+this|set\s+caption)[:\s]+(.+)$"""
++    )
++    private val SOCIAL_CAPTION_FA = Regex(
++        """(?:کپشن\s+بنویس|کپشن\s+اینستاگرام|کپشن\s+بگذار)[:\s]+(.+)$"""
++    )
++
++    private val DESTRUCTIVE_CONFIRM_RE = Regex(
++        """(?i)\b(?:pay|purchase|checkout|buy|transfer|delete|remove|post|publish|send)\b|(?:پرداخت|خرید|واریز|حذف|پاک\s*کردن\s*پیام|انتشار|پست\s*کن|ارسال)"""
++    )
++
++    /** Normalizes Arabic/Persian character variants and ZWNJ for consistent matching. */
++    fun normalize(raw: String): String = raw
++        .replace('\u200c', ' ')
++        .replace('\u064a', '\u06cc')
++        .replace('\u0643', '\u06a9')
++        .replace(Regex("""\s+"""), " ")
++        .trim()
++
++    /**
++     * Splits a multi-step voice utterance into ordered single-step commands.
++     * Preserves single-app queries containing non-action "and" (e.g., "Tom and Jerry").
++     */
++    fun splitChainedCommands(raw: String): List<String> {
++        val clean = normalize(raw)
++        if (clean.isBlank()) return emptyList()
++
++        val firstPass = CHAIN_SPLIT_RE.split(clean)
++            .map { it.trim().trimEnd(',', '.', '،', '؟') }
++            .filter { it.isNotBlank() }
++
++        val out = mutableListOf<String>()
++        for (segment in firstPass) {
++            val enSplit = ACTION_AND_SPLIT_RE.split(segment)
++                .map { it.trim().trimEnd(',', '.', '،') }
++                .filter { it.isNotBlank() }
++            for (sub in enSplit) {
++                val faSplit = FA_ACTION_AND_SPLIT_RE.split(sub)
++                    .map { it.trim().trimEnd(',', '.', '،') }
++                    .filter { it.isNotBlank() }
++                out.addAll(faSplit)
++            }
++        }
++        return if (out.isEmpty()) listOf(clean) else out
++    }
++
++    /** Detects whether any destructive, financial, or public posting step requires confirmation. */
++    fun requiresSafetyConfirmation(rawCommand: String): Boolean {
++        val clean = normalize(rawCommand)
++        return DESTRUCTIVE_CONFIRM_RE.containsMatchIn(clean)
++    }
++
++    /** Already-Done check: skip relaunching an app that is already in the foreground. */
++    fun shouldSkipAppLaunch(targetPackage: String?, currentForegroundPackage: String?): Boolean {
++        if (targetPackage.isNullOrBlank() || currentForegroundPackage.isNullOrBlank()) return false
++        return targetPackage.trim().equals(currentForegroundPackage.trim(), ignoreCase = true)
++    }
++
++    /** Already-Done check: skip redundant Clear/Reset when display text is already empty or "0". */
++    fun shouldSkipClearCalculator(currentDisplayText: String): Boolean {
++        val t = currentDisplayText.trim()
++        return t.isEmpty() || t == "0" || t == "۰"
++    }
++
++    /** Fast-path detector for Phase 2 built-in macros. */
++    fun matchBuiltInMacro(raw: String): MacroMatch? {
++        val clean = normalize(raw)
++        if (clean.isBlank()) return null
++
++        parseYouTubePlayFirst(clean)?.let { query ->
++            return MacroMatch(MacroKind.YOUTUBE_PLAY_FIRST, payload = query)
++        }
++        if (CAMERA_SHUTTER_RE.containsMatchIn(clean)) {
++            return MacroMatch(MacroKind.CAMERA_SHUTTER)
++        }
++        if (CALCULATOR_CLEAR_RE.containsMatchIn(clean)) {
++            return MacroMatch(MacroKind.CALCULATOR_CLEAR)
++        }
++        parseQuickNote(clean)?.let { noteText ->
++            val safeNote = SafetyGate.redactSensitiveData(noteText)
++            return MacroMatch(MacroKind.QUICK_NOTE, payload = safeNote)
++        }
++        parseSocialCaption(clean)?.let { caption ->
++            val safeCaption = SafetyGate.redactSensitiveData(caption)
++            return MacroMatch(
++                MacroKind.SOCIAL_CAPTION,
++                payload = safeCaption,
++                requiresConfirmation = requiresSafetyConfirmation(clean)
++            )
++        }
++        return null
++    }
++
++    fun parseYouTubePlayFirst(raw: String): String? {
++        val clean = normalize(raw)
++        YOUTUBE_PLAY_FIRST_EN.find(clean)?.let { return it.groupValues[1].trim() }
++        YOUTUBE_PLAY_FIRST_FA.find(clean)?.let {
++            val candidate = it.groupValues[1].trim()
++            if (candidate.isNotBlank()) return candidate
++        }
++        return null
++    }
++
++    fun isCameraShutterCommand(raw: String): Boolean =
++        CAMERA_SHUTTER_RE.containsMatchIn(normalize(raw))
++
++    fun isCalculatorClearCommand(raw: String): Boolean =
++        CALCULATOR_CLEAR_RE.containsMatchIn(normalize(raw))
++
++    fun parseQuickNote(raw: String): String? {
++        val clean = normalize(raw)
++        QUICK_NOTE_EN.find(clean)?.let { return it.groupValues[1].trim() }
++        QUICK_NOTE_FA.find(clean)?.let { return it.groupValues[1].trim() }
++        return null
++    }
++
++    fun parseSocialCaption(raw: String): String? {
++        val clean = normalize(raw)
++        SOCIAL_CAPTION_EN.find(clean)?.let { return it.groupValues[1].trim() }
++        SOCIAL_CAPTION_FA.find(clean)?.let { return it.groupValues[1].trim() }
++        return null
++    }
++
++    // -------------------------------------------------------------------------
++    // Live Android Accessibility Executors
++    // -------------------------------------------------------------------------
++
++    fun executeYouTubePlayFirst(context: Context, query: String): Boolean {
++        return try {
++            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Opening YouTube...")
++            JarvisSfxEngine.playStepTick()
++            val encoded = Uri.encode(query)
++            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
++                setPackage("com.google.android.youtube")
++                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            }
++            try {
++                context.startActivity(intent)
++            } catch (_: Throwable) {
++                context.startActivity(
++                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=$encoded")).apply {
++                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++                    }
++                )
++            }
++            true
++        } catch (_: Throwable) {
++            false
++        }
++    }
++
++    fun tapCameraShutter(context: Context, service: JarvisAccessibilityService): Boolean {
++        val root = service.rootInActiveWindow ?: return false
++        val labels = listOf("shutter", "take photo", "take picture", "capture", "دکمه شاتر", "عکس")
++        val target = findClickableByLabelsOrIds(
++            root = root,
++            labels = labels,
++            idFragments = listOf("shutter", "btn_capture", "camera_button", "capture_button")
++        ) ?: return false
++        return tapNodeWithCursor(context, service, target, "Taking photo...")
++    }
++
++    fun tapCalculatorClear(context: Context, service: JarvisAccessibilityService): Boolean {
++        val root = service.rootInActiveWindow ?: return false
++        val target = findClickableByLabelsOrIds(
++            root = root,
++            labels = listOf("ac", "c", "clear", "clr", "all clear", "پاک کردن"),
++            idFragments = listOf("clr", "btn_clear", "op_clr", "clear")
++        ) ?: return false
++        return tapNodeWithCursor(context, service, target, "Clearing calculator...")
++    }
++
++    fun tapFirstYouTubeResult(context: Context, service: JarvisAccessibilityService): Boolean {
++        val root = service.rootInActiveWindow ?: return false
++        val candidate = findFirstPlayableVideoNode(root) ?: return false
++        return tapNodeWithCursor(context, service, candidate, "Playing first video...")
++    }
++
++    private fun tapNodeWithCursor(
++        context: Context,
++        service: JarvisAccessibilityService,
++        node: AccessibilityNodeInfo,
++        caption: String
++    ): Boolean {
++        val rect = Rect()
++        node.getBoundsInScreen(rect)
++        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, caption)
++        JarvisSfxEngine.playStepTick()
++        if (!rect.isEmpty) {
++            GhostCursorOverlay.showTap(context, rect.exactCenterX(), rect.exactCenterY())
++        }
++        val clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++        if (!clicked && !rect.isEmpty) {
++            return service.tapAtCoordinates(rect.exactCenterX(), rect.exactCenterY())
++        }
++        return clicked
++    }
++
++    private fun findClickableByLabelsOrIds(
++        root: AccessibilityNodeInfo,
++        labels: List<String>,
++        idFragments: List<String>
++    ): AccessibilityNodeInfo? {
++        val queue = ArrayDeque<AccessibilityNodeInfo>()
++        queue.add(root)
++        while (queue.isNotEmpty()) {
++            val n = queue.removeFirst()
++            val text = (n.text?.toString() ?: "").trim().lowercase(Locale.ROOT)
++            val desc = (n.contentDescription?.toString() ?: "").trim().lowercase(Locale.ROOT)
++            val resId = (n.viewIdResourceName ?: "").trim().lowercase(Locale.ROOT)
++
++            val labelMatch = labels.any { lbl -> text == lbl || desc == lbl || desc.contains(lbl) }
++            val idMatch = idFragments.any { frag -> resId.contains(frag) }
++            if ((labelMatch || idMatch) && (n.isClickable || n.parent?.isClickable == true)) {
++                return if (n.isClickable) n else n.parent
++            }
++            for (i in 0 until n.childCount) {
++                n.getChild(i)?.let { queue.add(it) }
++            }
++        }
++        return null
++    }
++
++    private fun findFirstPlayableVideoNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
++        val queue = ArrayDeque<AccessibilityNodeInfo>()
++        queue.add(root)
++        while (queue.isNotEmpty()) {
++            val n = queue.removeFirst()
++            val desc = (n.contentDescription?.toString() ?: "").lowercase(Locale.ROOT)
++            val resId = (n.viewIdResourceName ?: "").lowercase(Locale.ROOT)
++            val looksLikeVideo = desc.contains("minutes") || desc.contains("views") ||
++                desc.contains("ago") || resId.contains("video_info") || resId.contains("results")
++            if (looksLikeVideo && n.isClickable) {
++                return n
++            }
++            for (i in 0 until n.childCount) {
++                n.getChild(i)?.let { queue.add(it) }
++            }
++        }
++        return null
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index bd35a8a9..9b7b8cce 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -134,6 +134,7 @@ object DirectLlmClient {
+             append("You are J.A.R.V.I.S., a concise, calm, capable personal assistant running natively on Android.\n")
+             append("Current local date and time ($safeTzId): $dateStr at $timeStr.\n")
+             append("Reply directly in the user's language (English or Persian). Keep spoken answers brief, clear, and natural.\n")
++            append(JarvisPersona.personaPromptDirective()).append("\n")
+             append("Never output <thought>, <think>, or internal reasoning tags.")
+         }
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+new file mode 100644
+index 00000000..db800cc9
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+@@ -0,0 +1,349 @@
++package com.sajjad.jarvis
++
++import android.animation.ValueAnimator
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.PixelFormat
++import android.graphics.RectF
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.provider.Settings
++import android.view.Gravity
++import android.view.View
++import android.view.WindowManager
++import android.view.animation.DecelerateInterpolator
++import kotlin.math.abs
++import kotlin.math.roundToInt
++import kotlin.math.sin
++
++/**
++ * Sleek Dynamic Island / Notch Pill Overlay (v5.0.0 Phase 1).
++ *
++ * Inspired by Skydive & Nixi:
++ * - Pure-Canvas floating pill anchored cleanly at top-center.
++ * - Smooth 200 ms animated width & state transitions.
++ * - IMPORTANT_FOR_ACCESSIBILITY_NO so it never pollutes ScreenSnapshotBuilder.
++ * - Tap to pause/stop immediately; safe teardown on service destroy.
++ */
++object DynamicIslandOverlay {
++
++    const val TRANSITION_MS = 200L
++    const val DONE_AUTO_COLLAPSE_MS = 1_500L
++    const val ERROR_AUTO_COLLAPSE_MS = 2_400L
++
++    enum class IslandState {
++        IDLE,
++        LISTENING,
++        WORKING,
++        SPEAKING,
++        DONE,
++        ERROR
++    }
++
++    data class IslandSnapshot(
++        val state: IslandState,
++        val caption: String,
++        val targetWidthDp: Float,
++        val autoCollapseMs: Long?
++    )
++
++    /** Pure-JVM state transition model used by both the Canvas View and unit tests. */
++    fun resolveSnapshot(
++        state: IslandState,
++        rawCaption: String = "",
++        isFa: Boolean = false
++    ): IslandSnapshot {
++        val defaultCaption = when (state) {
++            IslandState.IDLE -> ""
++            IslandState.LISTENING -> if (isFa) "در حال گوش دادن..." else "Listening..."
++            IslandState.WORKING -> if (isFa) "در حال بررسی صفحه..." else "Checking screen..."
++            IslandState.SPEAKING -> if (isFa) "در حال پاسخ..." else "Speaking..."
++            IslandState.DONE -> if (isFa) "انجام شد" else "Done"
++            IslandState.ERROR -> if (isFa) "خطا رخ داد" else "Something went wrong"
++        }
++        val cleanCaption = rawCaption.trim().ifBlank { defaultCaption }.take(34)
++        val widthDp = when (state) {
++            IslandState.IDLE -> 84f
++            IslandState.LISTENING -> 212f
++            IslandState.WORKING -> 236f
++            IslandState.SPEAKING -> 196f
++            IslandState.DONE -> 152f
++            IslandState.ERROR -> 230f
++        }
++        val collapseMs = when (state) {
++            IslandState.DONE -> DONE_AUTO_COLLAPSE_MS
++            IslandState.ERROR -> ERROR_AUTO_COLLAPSE_MS
++            else -> null
++        }
++        return IslandSnapshot(
++            state = state,
++            caption = cleanCaption,
++            targetWidthDp = widthDp,
++            autoCollapseMs = collapseMs
++        )
++    }
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    @Volatile private var activeView: IslandPillView? = null
++    @Volatile private var activeWm: WindowManager? = null
++    @Volatile private var activeLp: WindowManager.LayoutParams? = null
++    @Volatile private var currentState: IslandState = IslandState.IDLE
++    @Volatile var onStopRequested: (() -> Unit)? = null
++
++    private val autoCollapseRunnable = Runnable {
++        activeView?.applySnapshot(resolveSnapshot(IslandState.IDLE))
++        currentState = IslandState.IDLE
++    }
++
++    fun getCurrentState(): IslandState = currentState
++
++    fun show(
++        context: Context,
++        state: IslandState,
++        caption: String = "",
++        isFa: Boolean = false
++    ) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
++            return
++        }
++        val appCtx = context.applicationContext
++        val snapshot = resolveSnapshot(state, caption, isFa)
++        currentState = state
++
++        mainHandler.post {
++            try {
++                mainHandler.removeCallbacks(autoCollapseRunnable)
++                val wm = activeWm ?: (appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager).also {
++                    activeWm = it
++                }
++                val view = activeView ?: IslandPillView(appCtx) {
++                    onStopRequested?.invoke()
++                    hide()
++                }.also { created ->
++                    val lp = WindowManager.LayoutParams(
++                        WindowManager.LayoutParams.WRAP_CONTENT,
++                        dp(appCtx, 38f).roundToInt(),
++                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++                        } else {
++                            @Suppress("DEPRECATION")
++                            WindowManager.LayoutParams.TYPE_PHONE
++                        },
++                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
++                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                        PixelFormat.TRANSLUCENT
++                    ).apply {
++                        gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
++                        y = dp(appCtx, 8f).roundToInt()
++                    }
++                    created.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++                    wm.addView(created, lp)
++                    activeView = created
++                    activeLp = lp
++                }
++
++                view.applySnapshot(snapshot)
++                snapshot.autoCollapseMs?.let { delayMs ->
++                    mainHandler.postDelayed(autoCollapseRunnable, delayMs)
++                }
++            } catch (_: Throwable) {
++                // Keep service resilient if overlay window token disappears.
++            }
++        }
++    }
++
++    fun hide() {
++        currentState = IslandState.IDLE
++        mainHandler.post {
++            try {
++                mainHandler.removeCallbacks(autoCollapseRunnable)
++                activeView?.stopAnimations()
++                val view = activeView
++                val wm = activeWm
++                if (view != null && wm != null) {
++                    try {
++                        wm.removeViewImmediate(view)
++                    } catch (_: Throwable) {
++                        try { wm.removeView(view) } catch (_: Throwable) {}
++                    }
++                }
++            } catch (_: Throwable) {
++            } finally {
++                activeView = null
++                activeLp = null
++                activeWm = null
++            }
++        }
++    }
++
++    private fun dp(context: Context, value: Float): Float =
++        value * context.resources.displayMetrics.density
++
++    private class IslandPillView(
++        context: Context,
++        private val onTap: () -> Unit
++    ) : View(context) {
++
++        private val density = context.resources.displayMetrics.density
++        private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(236, 11, 14, 20)
++            style = Paint.Style.FILL
++        }
++        private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.argb(95, 56, 189, 248)
++            style = Paint.Style.STROKE
++            strokeWidth = 1.2f * density
++        }
++        private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.rgb(34, 211, 238)
++            style = Paint.Style.FILL
++        }
++        private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.rgb(34, 211, 238)
++            style = Paint.Style.STROKE
++            strokeWidth = 2.2f * density
++            strokeCap = Paint.StrokeCap.ROUND
++        }
++        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.rgb(241, 245, 249)
++            textSize = 12.5f * density
++            isFakeBoldText = true
++        }
++        private val pillRect = RectF()
++        private val arcRect = RectF()
++
++        private var snapshot = resolveSnapshot(IslandState.IDLE)
++        private var currentWidthPx = 84f * density
++        private var phase = 0f
++        private var widthAnimator: ValueAnimator? = null
++        private var pulseAnimator: ValueAnimator? = null
++
++        init {
++            isClickable = true
++            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
++            setOnClickListener { onTap() }
++            startPulseLoop()
++        }
++
++        fun applySnapshot(next: IslandSnapshot) {
++            snapshot = next
++            val targetPx = next.targetWidthDp * density
++            borderPaint.color = when (next.state) {
++                IslandState.DONE -> Color.argb(140, 34, 197, 94)
++                IslandState.SPEAKING -> Color.argb(140, 16, 185, 129)
++                IslandState.ERROR -> Color.argb(150, 245, 158, 11)
++                else -> Color.argb(100, 56, 189, 248)
++            }
++            widthAnimator?.cancel()
++            widthAnimator = ValueAnimator.ofFloat(currentWidthPx, targetPx).apply {
++                duration = TRANSITION_MS
++                interpolator = DecelerateInterpolator()
++                addUpdateListener { anim ->
++                    currentWidthPx = anim.animatedValue as Float
++                    requestLayout()
++                    invalidate()
++                }
++                start()
++            }
++            invalidate()
++        }
++
++        private fun startPulseLoop() {
++            pulseAnimator?.cancel()
++            pulseAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
++                duration = 1_100L
++                repeatCount = ValueAnimator.INFINITE
++                addUpdateListener {
++                    phase = it.animatedValue as Float
++                    invalidate()
++                }
++                start()
++            }
++        }
++
++        fun stopAnimations() {
++            widthAnimator?.cancel()
++            pulseAnimator?.cancel()
++        }
++
++        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++            val w = currentWidthPx.roundToInt().coerceAtLeast((72f * density).roundToInt())
++            val h = (34f * density).roundToInt()
++            setMeasuredDimension(w, h)
++        }
++
++        override fun onDraw(canvas: Canvas) {
++            val w = width.toFloat()
++            val h = height.toFloat()
++            val pad = 1.5f * density
++            val r = (h - pad * 2f) / 2f
++
++            pillRect.set(pad, pad, w - pad, h - pad)
++            canvas.drawRoundRect(pillRect, r, r, pillPaint)
++            canvas.drawRoundRect(pillRect, r, r, borderPaint)
++
++            val cy = h / 2f
++            when (snapshot.state) {
++                IslandState.IDLE -> {
++                    val pulse = 0.7f + 0.3f * abs(sin(phase * Math.PI)).toFloat()
++                    accentPaint.color = Color.argb((pulse * 220).roundToInt(), 34, 211, 238)
++                    canvas.drawCircle(w / 2f, cy, (4.2f + pulse * 1.4f) * density, accentPaint)
++                }
++                IslandState.LISTENING -> {
++                    accentPaint.color = Color.rgb(34, 211, 238)
++                    val startX = 16f * density
++                    for (i in 0 until 4) {
++                        val barPhase = (phase + i * 0.19f) * Math.PI * 2.0
++                        val barH = (5f + 8f * abs(sin(barPhase)).toFloat()) * density
++                        val x = startX + i * 5.2f * density
++                        canvas.drawRoundRect(
++                            x,
++                            cy - barH / 2f,
++                            x + 3.0f * density,
++                            cy + barH / 2f,
++                            1.5f * density,
++                            1.5f * density,
++                            accentPaint
++                        )
++                    }
++                    drawCaption(canvas, 44f * density, cy)
++                }
++                IslandState.WORKING -> {
++                    val cx = 19f * density
++                    val rad = 7f * density
++                    arcRect.set(cx - rad, cy - rad, cx + rad, cy + rad)
++                    arcPaint.color = Color.rgb(56, 189, 248)
++                    canvas.drawArc(arcRect, phase * 360f, 220f, false, arcPaint)
++                    drawCaption(canvas, 34f * density, cy)
++                }
++                IslandState.SPEAKING -> {
++                    val pulse = 0.6f + 0.4f * abs(sin(phase * Math.PI * 2.0)).toFloat()
++                    accentPaint.color = Color.rgb(16, 185, 129)
++                    canvas.drawCircle(19f * density, cy, (5f + 3f * pulse) * density, accentPaint)
++                    drawCaption(canvas, 34f * density, cy)
++                }
++                IslandState.DONE -> {
++                    arcPaint.color = Color.rgb(34, 197, 94)
++                    val sx = 14f * density
++                    canvas.drawLine(sx, cy, sx + 4f * density, cy + 4f * density, arcPaint)
++                    canvas.drawLine(sx + 4f * density, cy + 4f * density, sx + 11f * density, cy - 4.5f * density, arcPaint)
++                    drawCaption(canvas, 34f * density, cy)
++                }
++                IslandState.ERROR -> {
++                    accentPaint.color = Color.rgb(245, 158, 11)
++                    canvas.drawCircle(19f * density, cy, 5.2f * density, accentPaint)
++                    drawCaption(canvas, 32f * density, cy)
++                }
++            }
++        }
++
++        private fun drawCaption(canvas: Canvas, x: Float, cy: Float) {
++            if (snapshot.caption.isBlank()) return
++            val baseline = cy - (textPaint.descent() + textPaint.ascent()) / 2f
++            canvas.drawText(snapshot.caption, x, baseline, textPaint)
++        }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisPersona.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisPersona.kt
+new file mode 100644
+index 00000000..a51e5500
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisPersona.kt
+@@ -0,0 +1,51 @@
++package com.sajjad.jarvis
++
++/**
++ * Witty British Butler Persona & Spoken-Response Formatter (v5.0.0 Final).
++ *
++ * - English (`en-GB-RyanNeural`): Crisp, calm, subtly witty British-butler tone.
++ * - Persian (`fa-IR-FaridNeural`): Warm, sharp, respectful natural Persian tone.
++ * - Keeps quick-command acknowledgments concise (1–2 spoken sentences max).
++ */
++object JarvisPersona {
++
++    const val MAX_QUICK_SENTENCES = 2
++
++    fun personaPromptDirective(): String = buildString {
++        append("Persona: Crisp, calm, subtly witty British butler in English (en-GB); warm, sharp, and respectful in Persian (fa-IR).\n")
++        append("For quick commands and screen checks, reply in 1-2 short natural spoken sentences without filler or lists.\n")
++        append("Acknowledge completed actions cleanly and never sound robotic or overly verbose.")
++    }
++
++    fun formatMacroAck(actionLabel: String, isFa: Boolean): String {
++        val label = actionLabel.trim().ifBlank { if (isFa) "درخواست" else "that" }
++        return if (isFa) {
++            "انجام شد قربان — $label آماده است."
++        } else {
++            "All sorted, sir — $label is done."
++        }
++    }
++
++    fun formatSafetyConfirmation(actionSummary: String, isFa: Boolean): String {
++        val summary = actionSummary.trim().ifBlank { if (isFa) "این اقدام" else "this action" }
++        return if (isFa) {
++            "قبل از $summary نیاز به تایید شما دارم قربان. ادامه بدهم؟"
++        } else {
++            "Before I proceed with $summary, I shall need your confirmation, sir. Shall I go ahead?"
++        }
++    }
++
++    fun formatScreenExplanationLead(isFa: Boolean): String =
++        if (isFa) "روی صفحه شما:" else "On your screen, sir:"
++
++    /**
++     * Trims verbose text down to at most [maxSentences] concise sentences for quick voice playback.
++     */
++    fun trimForQuickSpeech(raw: String, maxSentences: Int = MAX_QUICK_SENTENCES): String {
++        val clean = raw.replace(Regex("""\s+"""), " ").trim()
++        if (clean.isBlank()) return ""
++        val parts = clean.split(Regex("""(?<=[.!?؟])\s+""")).filter { it.isNotBlank() }
++        if (parts.size <= maxSentences) return clean
++        return parts.take(maxSentences).joinToString(" ").trim()
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSfxEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSfxEngine.kt
+new file mode 100644
+index 00000000..81a89f5c
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisSfxEngine.kt
+@@ -0,0 +1,130 @@
++package com.sajjad.jarvis
++
++import android.media.AudioAttributes
++import android.media.AudioFormat
++import android.media.AudioTrack
++import kotlin.concurrent.thread
++import kotlin.math.PI
++import kotlin.math.exp
++import kotlin.math.roundToInt
++import kotlin.math.sin
++
++/**
++ * Pure-Android PCM Chime Synthesizer (v5.0.0 Phase 1).
++ *
++ * Zero external MP3 assets, zero APK bloat, respects mute toggle, and degrades
++ * to a safe no-op in headless JVM unit tests.
++ */
++object JarvisSfxEngine {
++
++    const val SAMPLE_RATE_HZ = 22_050
++
++    enum class SfxType {
++        WAKE,
++        ACTION_DONE,
++        STEP_TICK,
++        ERROR
++    }
++
++    @Volatile var isMuted: Boolean = false
++
++    /** Pure-JVM 16-bit PCM tone synthesizer for clean unit testing and AudioTrack playback. */
++    fun synthesizeSamples(type: SfxType, sampleRate: Int = SAMPLE_RATE_HZ): ShortArray {
++        return when (type) {
++            SfxType.WAKE -> concat(
++                tone(freqHz = 587.33, durationMs = 55, volume = 0.24f, sampleRate = sampleRate),
++                silence(durationMs = 20, sampleRate = sampleRate),
++                tone(freqHz = 880.0, durationMs = 85, volume = 0.28f, sampleRate = sampleRate)
++            )
++            SfxType.ACTION_DONE -> concat(
++                tone(freqHz = 783.99, durationMs = 60, volume = 0.24f, sampleRate = sampleRate),
++                silence(durationMs = 15, sampleRate = sampleRate),
++                tone(freqHz = 1174.66, durationMs = 140, volume = 0.30f, sampleRate = sampleRate)
++            )
++            SfxType.STEP_TICK -> tone(
++                freqHz = 1046.5,
++                durationMs = 22,
++                volume = 0.12f,
++                sampleRate = sampleRate
++            )
++            SfxType.ERROR -> concat(
++                tone(freqHz = 290.0, durationMs = 70, volume = 0.22f, sampleRate = sampleRate),
++                silence(durationMs = 35, sampleRate = sampleRate),
++                tone(freqHz = 220.0, durationMs = 100, volume = 0.22f, sampleRate = sampleRate)
++            )
++        }
++    }
++
++    fun playWakeChime() = playAsync(SfxType.WAKE)
++    fun playActionDoneChime() = playAsync(SfxType.ACTION_DONE)
++    fun playStepTick() = playAsync(SfxType.STEP_TICK)
++    fun playErrorTone() = playAsync(SfxType.ERROR)
++
++    private fun playAsync(type: SfxType) {
++        if (isMuted) return
++        val samples = synthesizeSamples(type)
++        if (samples.isEmpty()) return
++        thread(start = true, isDaemon = true, name = "jarvis-sfx-${type.name.lowercase()}") {
++            try {
++                val byteSize = samples.size * 2
++                val track = AudioTrack.Builder()
++                    .setAudioAttributes(
++                        AudioAttributes.Builder()
++                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
++                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
++                            .build()
++                    )
++                    .setAudioFormat(
++                        AudioFormat.Builder()
++                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
++                            .setSampleRate(SAMPLE_RATE_HZ)
++                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
++                            .build()
++                    )
++                    .setBufferSizeInBytes(byteSize)
++                    .setTransferMode(AudioTrack.MODE_STATIC)
++                    .build()
++
++                track.write(samples, 0, samples.size)
++                track.play()
++                val sleepMs = ((samples.size * 1000L) / SAMPLE_RATE_HZ) + 40L
++                Thread.sleep(sleepMs)
++                track.release()
++            } catch (_: Throwable) {
++                // Safe no-op in headless JVM tests or when audio output is unavailable.
++            }
++        }
++    }
++
++    private fun tone(freqHz: Double, durationMs: Int, volume: Float, sampleRate: Int): ShortArray {
++        val count = ((sampleRate * durationMs) / 1000.0).roundToInt().coerceAtLeast(1)
++        val out = ShortArray(count)
++        val attackCount = (count * 0.12).roundToInt().coerceAtLeast(1)
++        for (i in 0 until count) {
++            val t = i.toDouble() / sampleRate.toDouble()
++            val attack = if (i < attackCount) i.toDouble() / attackCount else 1.0
++            val decay = exp(-3.8 * (i.toDouble() / count.toDouble()))
++            val env = attack * decay * volume
++            val sample = sin(2.0 * PI * freqHz * t) * env * Short.MAX_VALUE
++            out[i] = sample.roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
++        }
++        return out
++    }
++
++    private fun silence(durationMs: Int, sampleRate: Int): ShortArray {
++        val count = ((sampleRate * durationMs) / 1000.0).roundToInt().coerceAtLeast(0)
++        return ShortArray(count)
++    }
++
++    private fun concat(vararg chunks: ShortArray): ShortArray {
++        var total = 0
++        for (c in chunks) total += c.size
++        val out = ShortArray(total)
++        var offset = 0
++        for (c in chunks) {
++            System.arraycopy(c, 0, out, offset, c.size)
++            offset += c.size
++        }
++        return out
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index f6e94570..e2794400 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -708,7 +708,9 @@ class JarvisVoiceService : Service() {
+             ACTION_STOP -> {
+                 Log.i(TAG, "Service stop requested — stopping engine and releasing CPU/Wi-Fi locks")
+                 proVoiceEngine?.stop()
+-                stopCurrentPlayback()
++                DynamicIslandOverlay.hide()
++        SpotlightAnswerOverlay.dismiss()
++        stopCurrentPlayback()
+                 releaseLocks()
+                 stopForeground(STOP_FOREGROUND_REMOVE)
+                 stopSelf()
+@@ -3092,6 +3094,7 @@ class JarvisVoiceService : Service() {
+             onFinished?.invoke()
+             return
+         }
++        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.SPEAKING, isFa = languageHint == "fa")
+         enqueueSpeech(text, onFinished, languageHint)
+     }
+ 
+@@ -3648,19 +3651,63 @@ class JarvisVoiceService : Service() {
+     fun runInvisibleHandGoal(goal: String) {
+         val acc = JarvisAccessibilityService.instance
+         if (acc == null) {
++            JarvisSfxEngine.playErrorTone()
++            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Enable Accessibility")
+             enqueueSpeech("Please enable Accessibility Service for Invisible Hand control, sir.")
+             return
+         }
+         val isFa = isPersianOrArabic(goal)
++        DynamicIslandOverlay.onStopRequested = {
++            triggerHardStop(speakAck = false)
++            SpotlightAnswerOverlay.dismiss()
++        }
++        JarvisSfxEngine.playWakeChime()
++        DynamicIslandOverlay.show(
++            applicationContext,
++            DynamicIslandOverlay.IslandState.WORKING,
++            if (isFa) "در حال بررسی صفحه..." else "Checking screen...",
++            isFa
++        )
+         scope.launch(Dispatchers.IO) {
+             val outcome = InvisibleHandAgent.runGoal(
+                 context = applicationContext,
+                 service = acc,
+                 goal = goal,
+-                isFa = isFa
++                isFa = isFa,
++                onStepUpdate = { stepCaption ->
++                    JarvisSfxEngine.playStepTick()
++                    DynamicIslandOverlay.show(
++                        applicationContext,
++                        DynamicIslandOverlay.IslandState.WORKING,
++                        stepCaption,
++                        isFa
++                    )
++                }
+             )
+             if (outcome.reply.isNotBlank()) {
++                JarvisSfxEngine.playActionDoneChime()
++                DynamicIslandOverlay.show(
++                    applicationContext,
++                    DynamicIslandOverlay.IslandState.DONE,
++                    if (isFa) "انجام شد" else "Done",
++                    isFa
++                )
++                if (AlwaysOnScreenContext.shouldAttachScreenContext(goal)) {
++                    SpotlightAnswerOverlay.show(
++                        context = applicationContext,
++                        question = goal,
++                        answer = outcome.reply
++                    )
++                }
+                 enqueueSpeech(outcome.reply, languageHint = if (isFa) "fa" else "en")
++            } else {
++                JarvisSfxEngine.playErrorTone()
++                DynamicIslandOverlay.show(
++                    applicationContext,
++                    DynamicIslandOverlay.IslandState.ERROR,
++                    if (isFa) "تکمیل نشد" else "Action stopped",
++                    isFa
++                )
+             }
+         }
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+index c9bce453..1d01f631 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+@@ -79,6 +79,77 @@ object LocalCommandRouter {
+                 return LocalRouteResult(handled = true, spokenFeedback = summary, category = "notification_summary", languageHint = if (isFa) "fa" else "en")
+             }
+ 
++            // 0.2 v5.0.0 Phase 2 Fast Paths: Chained Multi-Step Macros
++            val macro = ChainedMacroEngine.matchBuiltInMacro(clean)
++            if (macro != null) {
++                if (macro.requiresConfirmation) {
++                    val msg = if (isFa) "این کار شامل انتشار یا تغییر عمومی است. لطفاً تایید کنید قربان." else "This involves posting or publishing. Please confirm before I proceed, sir."
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, if (isFa) "نیازمند تایید" else "Needs confirmation", isFa)
++                    return LocalRouteResult(handled = true, spokenFeedback = msg, category = "macro_confirm_required", languageHint = if (isFa) "fa" else "en")
++                }
++                val acc = JarvisAccessibilityService.instance
++                when (macro.kind) {
++                    ChainedMacroEngine.MacroKind.YOUTUBE_PLAY_FIRST -> {
++                        val launched = ChainedMacroEngine.executeYouTubePlayFirst(context, macro.payload)
++                        if (launched) {
++                            JarvisSfxEngine.playActionDoneChime()
++                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "یوتیوب باز شد" else "YouTube ready", isFa)
++                        }
++                        val reply = if (launched) {
++                            if (isFa) "یوتیوب رو برای «${macro.payload}» باز کردم قربان." else "Searching YouTube for ${macro.payload}, sir."
++                        } else {
++                            if (isFa) "نتونستم یوتیوب رو باز کنم." else "I couldn't open YouTube right now."
++                        }
++                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_youtube_play_first", languageHint = if (isFa) "fa" else "en")
++                    }
++                    ChainedMacroEngine.MacroKind.CAMERA_SHUTTER -> {
++                        val ok = if (acc != null) ChainedMacroEngine.tapCameraShutter(context, acc) else false
++                        if (ok) {
++                            JarvisSfxEngine.playActionDoneChime()
++                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "عکس گرفته شد" else "Photo taken", isFa)
++                            return LocalRouteResult(handled = true, spokenFeedback = if (isFa) "عکس گرفتم قربان." else "Captured the photo, sir.", category = "macro_camera_shutter", languageHint = if (isFa) "fa" else "en")
++                        }
++                        val camPkg = AppLauncher.resolveAppWithScore(context, "camera", "").first
++                        if (camPkg != null) AppLauncher.launchPackageGuaranteed(context, camPkg)
++                        return LocalRouteResult(handled = true, spokenFeedback = if (isFa) "دوربین باز شد قربان." else "Camera opened, sir.", category = "macro_camera_open", languageHint = if (isFa) "fa" else "en")
++                    }
++                    ChainedMacroEngine.MacroKind.CALCULATOR_CLEAR -> {
++                        val ok = if (acc != null) ChainedMacroEngine.tapCalculatorClear(context, acc) else false
++                        if (ok) {
++                            JarvisSfxEngine.playActionDoneChime()
++                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "پاک شد" else "Cleared", isFa)
++                        }
++                        val reply = if (ok) {
++                            if (isFa) "ماشین‌حساب پاک شد قربان." else "Calculator cleared, sir."
++                        } else {
++                            if (isFa) "دکمه پاک کردن ماشین‌حساب پیدا نشد." else "Couldn't find the clear button on screen."
++                        }
++                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_calculator_clear", languageHint = if (isFa) "fa" else "en")
++                    }
++                    ChainedMacroEngine.MacroKind.QUICK_NOTE -> {
++                        val ok = if (acc != null) acc.typeText(macro.payload) else false
++                        JarvisSfxEngine.playActionDoneChime()
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, if (isFa) "یادداشت ثبت شد" else "Note ready", isFa)
++                        val reply = if (ok) {
++                            if (isFa) "یادداشت نوشته شد قربان." else "Note written for you, sir."
++                        } else {
++                            if (isFa) "متن یادداشت آماده شد: ${macro.payload}" else "Noted: ${macro.payload}"
++                        }
++                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_quick_note", languageHint = if (isFa) "fa" else "en")
++                    }
++                    ChainedMacroEngine.MacroKind.SOCIAL_CAPTION -> {
++                        val ok = if (acc != null) acc.typeText(macro.payload) else false
++                        if (ok) JarvisSfxEngine.playActionDoneChime()
++                        val reply = if (ok) {
++                            if (isFa) "کپشن وارد شد قربان. قبل از انتشار تایید بفرمایید." else "Caption entered, sir. Ready whenever you confirm posting."
++                        } else {
++                            if (isFa) "کادر کپشن روی صفحه پیدا نشد." else "Couldn't find a caption field on screen."
++                        }
++                        return LocalRouteResult(handled = true, spokenFeedback = reply, category = "macro_social_caption", languageHint = if (isFa) "fa" else "en")
++                    }
++                }
++            }
++
+             // 0. Session, Wake Word & Standby Control
+             val sessionRes = handleSessionAndWake(context, clean, lower, isFa)
+             if (sessionRes.handled) return sessionRes
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
+index a5a271c0..acaf6945 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/PermissionSetupSheet.kt
+@@ -135,6 +135,56 @@ fun PermissionSetupDialog(onDismiss: () -> Unit) {
+                         fontSize = 10.sp
+                     )
+                 }
++
++                Spacer(modifier = Modifier.height(6.dp))
++                var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
++                Column(
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .background(Color(0xFF102036), RoundedCornerShape(8.dp))
++                        .padding(10.dp)
++                ) {
++                    Text(
++                        text = "Voice & Live Controls",
++                        color = Color(0xFF00E5FF),
++                        fontSize = 11.sp,
++                        fontWeight = FontWeight.SemiBold
++                    )
++                    Spacer(modifier = Modifier.height(4.dp))
++                    Row(
++                        modifier = Modifier.fillMaxWidth(),
++                        horizontalArrangement = Arrangement.SpaceBetween,
++                        verticalAlignment = Alignment.CenterVertically
++                    ) {
++                        Text(
++                            text = "Mute Jarvis Chimes (SFX)",
++                            color = Color.White,
++                            fontSize = 10.5.sp
++                        )
++                        Switch(
++                            checked = sfxMuted,
++                            onCheckedChange = { checked ->
++                                sfxMuted = checked
++                                JarvisSfxEngine.isMuted = checked
++                            }
++                        )
++                    }
++                    Text(
++                        text = if (overlayOn) {
++                            "● Dynamic Island & Spotlight Card: Ready"
++                        } else {
++                            "○ Dynamic Island & Spotlight Card: Grant Overlay permission"
++                        },
++                        color = if (overlayOn) Color(0xFF2EE59D) else Color(0xFFFFB74D),
++                        fontSize = 10.sp
++                    )
++                    Spacer(modifier = Modifier.height(3.dp))
++                    Text(
++                        text = "• Standard phone dialer & all on-device screen/app controls work natively. Autonomous AI-voiced outbound phone calls require an optional external SIP/telephony bridge (e.g., Twilio/Vapi).",
++                        color = Color(0xFFB7CAE0),
++                        fontSize = 9.5.sp
++                    )
++                }
+             }
+         },
+         confirmButton = {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/SpotlightAnswerOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/SpotlightAnswerOverlay.kt
+new file mode 100644
+index 00000000..fd538d12
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/SpotlightAnswerOverlay.kt
+@@ -0,0 +1,255 @@
++package com.sajjad.jarvis
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.graphics.Color
++import android.graphics.PixelFormat
++import android.graphics.Typeface
++import android.graphics.drawable.GradientDrawable
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.provider.Settings
++import android.util.TypedValue
++import android.view.Gravity
++import android.view.View
++import android.view.WindowManager
++import android.widget.LinearLayout
++import android.widget.ScrollView
++import android.widget.TextView
++import android.widget.Toast
++import kotlin.math.roundToInt
++
++/**
++ * Floating Spotlight Answer Card Overlay (v5.0.0 Phase 1).
++ *
++ * Inspired by compact in-app answer cards over Chrome/Shopping/PDFs:
++ * - Dark translucent glassmorphic card with 1-line question echo + scrollable answer.
++ * - RTL-aware for Persian responses.
++ * - Quick chips: Copy, Follow-Up (Mic), and Close ×.
++ * - IMPORTANT_FOR_ACCESSIBILITY_NO so Invisible Hand never reads its own card.
++ */
++object SpotlightAnswerOverlay {
++
++    const val MAX_QUESTION_CHARS = 72
++    const val MAX_ANSWER_CHARS = 1_400
++
++    data class CardPayload(
++        val questionEcho: String,
++        val answerText: String,
++        val isRtl: Boolean
++    )
++
++    private val PERSIAN_ARABIC_RE = Regex("""[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]""")
++
++    /** Pure-JVM RTL & truncation formatter used by both the overlay and unit tests. */
++    fun formatCardPayload(rawQuestion: String, rawAnswer: String): CardPayload {
++        val cleanQ = rawQuestion.replace('\n', ' ').trim()
++        val truncatedQ = if (cleanQ.length > MAX_QUESTION_CHARS) {
++            cleanQ.take(MAX_QUESTION_CHARS - 1).trimEnd() + "…"
++        } else {
++            cleanQ
++        }
++        val cleanA = rawAnswer.trim()
++        val truncatedA = if (cleanA.length > MAX_ANSWER_CHARS) {
++            cleanA.take(MAX_ANSWER_CHARS - 1).trimEnd() + "…"
++        } else {
++            cleanA
++        }
++        val isRtl = containsRtlText(cleanA) || containsRtlText(cleanQ)
++        return CardPayload(
++            questionEcho = truncatedQ,
++            answerText = truncatedA,
++            isRtl = isRtl
++        )
++    }
++
++    fun containsRtlText(text: String): Boolean = PERSIAN_ARABIC_RE.containsMatchIn(text)
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    @Volatile private var activeView: View? = null
++    @Volatile private var activeWm: WindowManager? = null
++
++    fun show(
++        context: Context,
++        question: String,
++        answer: String,
++        onFollowUpMic: (() -> Unit)? = null
++    ) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
++            return
++        }
++        val appCtx = context.applicationContext
++        val payload = formatCardPayload(question, answer)
++
++        mainHandler.post {
++            try {
++                dismissNow()
++                val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
++                val density = appCtx.resources.displayMetrics.density
++                fun px(dp: Float): Int = (dp * density).roundToInt()
++
++                val root = LinearLayout(appCtx).apply {
++                    orientation = LinearLayout.VERTICAL
++                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
++                    setPadding(px(16f), px(14f), px(16f), px(12f))
++                    background = GradientDrawable().apply {
++                        shape = GradientDrawable.RECTANGLE
++                        cornerRadius = 18f * density
++                        setColor(Color.argb(232, 13, 18, 28))
++                        setStroke(px(1f), Color.argb(120, 56, 189, 248))
++                    }
++                    elevation = 12f * density
++                    layoutDirection = if (payload.isRtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
++                }
++
++                // Question echo (1 line)
++                if (payload.questionEcho.isNotBlank()) {
++                    val qView = TextView(appCtx).apply {
++                        text = payload.questionEcho
++                        setTextColor(Color.rgb(125, 211, 252))
++                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
++                        maxLines = 1
++                        typeface = Typeface.DEFAULT_BOLD
++                        gravity = if (payload.isRtl) Gravity.END else Gravity.START
++                        setPadding(0, 0, 0, px(6f))
++                    }
++                    root.addView(qView)
++                }
++
++                // Scrollable direct answer body
++                val scroll = ScrollView(appCtx).apply {
++                    isVerticalScrollBarEnabled = true
++                }
++                val answerView = TextView(appCtx).apply {
++                    text = payload.answerText
++                    setTextColor(Color.rgb(241, 245, 249))
++                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
++                    setLineSpacing(2f * density, 1.15f)
++                    gravity = if (payload.isRtl) Gravity.END else Gravity.START
++                }
++                scroll.addView(answerView)
++                val maxScrollH = px(200f)
++                root.addView(
++                    scroll,
++                    LinearLayout.LayoutParams(
++                        LinearLayout.LayoutParams.MATCH_PARENT,
++                        LinearLayout.LayoutParams.WRAP_CONTENT
++                    ).apply {
++                        if (payload.answerText.length > 260) {
++                            height = maxScrollH
++                        }
++                    }
++                )
++
++                // Action chip row: Copy | Follow-Up (Mic) | Close ×
++                val chipsRow = LinearLayout(appCtx).apply {
++                    orientation = LinearLayout.HORIZONTAL
++                    gravity = Gravity.CENTER_VERTICAL
++                    setPadding(0, px(10f), 0, 0)
++                }
++
++                fun makeChip(label: String, bgColor: Int, txtColor: Int, onClick: () -> Unit): TextView {
++                    return TextView(appCtx).apply {
++                        text = label
++                        setTextColor(txtColor)
++                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
++                        typeface = Typeface.DEFAULT_BOLD
++                        setPadding(px(12f), px(6f), px(12f), px(6f))
++                        background = GradientDrawable().apply {
++                            shape = GradientDrawable.RECTANGLE
++                            cornerRadius = 12f * density
++                            setColor(bgColor)
++                        }
++                        setOnClickListener { onClick() }
++                        layoutParams = LinearLayout.LayoutParams(
++                            LinearLayout.LayoutParams.WRAP_CONTENT,
++                            LinearLayout.LayoutParams.WRAP_CONTENT
++                        ).apply {
++                            marginEnd = px(8f)
++                        }
++                    }
++                }
++
++                chipsRow.addView(
++                    makeChip(
++                        label = if (payload.isRtl) "کپی" else "Copy",
++                        bgColor = Color.argb(170, 30, 41, 59),
++                        txtColor = Color.rgb(226, 232, 240)
++                    ) {
++                        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
++                        cm.setPrimaryClip(ClipData.newPlainText("OpenJarvis Answer", payload.answerText))
++                        Toast.makeText(appCtx, if (payload.isRtl) "کپی شد" else "Copied", Toast.LENGTH_SHORT).show()
++                    }
++                )
++
++                chipsRow.addView(
++                    makeChip(
++                        label = if (payload.isRtl) "ادامه (میکروفون)" else "Follow-Up",
++                        bgColor = Color.argb(210, 14, 116, 144),
++                        txtColor = Color.WHITE
++                    ) {
++                        dismiss()
++                        onFollowUpMic?.invoke()
++                    }
++                )
++
++                chipsRow.addView(
++                    makeChip(
++                        label = "×",
++                        bgColor = Color.argb(180, 51, 65, 85),
++                        txtColor = Color.rgb(248, 113, 113)
++                    ) {
++                        dismiss()
++                    }
++                )
++
++                root.addView(chipsRow)
++
++                val lp = WindowManager.LayoutParams(
++                    (appCtx.resources.displayMetrics.widthPixels * 0.92f).roundToInt(),
++                    WindowManager.LayoutParams.WRAP_CONTENT,
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++                    } else {
++                        @Suppress("DEPRECATION")
++                        WindowManager.LayoutParams.TYPE_PHONE
++                    },
++                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
++                    PixelFormat.TRANSLUCENT
++                ).apply {
++                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
++                    y = px(54f)
++                }
++
++                wm.addView(root, lp)
++                activeView = root
++                activeWm = wm
++            } catch (_: Throwable) {
++            }
++        }
++    }
++
++    fun dismiss() {
++        mainHandler.post { dismissNow() }
++    }
++
++    private fun dismissNow() {
++        try {
++            val view = activeView
++            val wm = activeWm
++            if (view != null && wm != null) {
++                try {
++                    wm.removeViewImmediate(view)
++                } catch (_: Throwable) {
++                    try { wm.removeView(view) } catch (_: Throwable) {}
++                }
++            }
++        } catch (_: Throwable) {
++        } finally {
++            activeView = null
++            activeWm = null
++        }
++    }
++}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
+new file mode 100644
+index 00000000..f359a3b3
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
+@@ -0,0 +1,107 @@
++package com.sajjad.jarvis
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v5.0.0 Phase 1:
++ * - DynamicIslandOverlay state transitions, captions, target widths & auto-collapse
++ * - SpotlightAnswerOverlay RTL detection & truncation formatting
++ * - JarvisSfxEngine PCM waveform synthesis & safe headless guards
++ */
++class V500Phase1Test {
++
++    @Before
++    fun setUp() {
++        JarvisSfxEngine.isMuted = false
++    }
++
++    @After
++    fun tearDown() {
++        JarvisSfxEngine.isMuted = false
++    }
++
++    @Test
++    fun dynamicIsland_resolvesAllStatesAndWidths() {
++        val idle = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.IDLE)
++        assertEquals("", idle.caption)
++        assertEquals(84f, idle.targetWidthDp, 0.01f)
++        assertNull(idle.autoCollapseMs)
++
++        val listeningEn = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.LISTENING, isFa = false)
++        assertEquals("Listening...", listeningEn.caption)
++        assertTrue(listeningEn.targetWidthDp > idle.targetWidthDp)
++
++        val listeningFa = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.LISTENING, isFa = true)
++        assertEquals("در حال گوش دادن...", listeningFa.caption)
++
++        val working = DynamicIslandOverlay.resolveSnapshot(
++            DynamicIslandOverlay.IslandState.WORKING,
++            rawCaption = "Opening Camera and checking very long status text that exceeds pill",
++            isFa = false
++        )
++        assertTrue(working.caption.length <= 34)
++        assertTrue(working.targetWidthDp >= 220f)
++
++        val speaking = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.SPEAKING, isFa = false)
++        assertEquals("Speaking...", speaking.caption)
++
++        val done = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.DONE, isFa = false)
++        assertEquals("Done", done.caption)
++        assertNotNull(done.autoCollapseMs)
++        assertEquals(DynamicIslandOverlay.DONE_AUTO_COLLAPSE_MS, done.autoCollapseMs)
++
++        val error = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.ERROR, isFa = true)
++        assertEquals("خطا رخ داد", error.caption)
++        assertEquals(DynamicIslandOverlay.ERROR_AUTO_COLLAPSE_MS, error.autoCollapseMs)
++    }
++
++    @Test
++    fun spotlightAnswer_formatsRtlAndTruncatesCleanly() {
++        val en = SpotlightAnswerOverlay.formatCardPayload(
++            rawQuestion = "Which one should I buy?",
++            rawAnswer = "Go with the P1S Combo for enclosed multi-color printing."
++        )
++        assertFalse(en.isRtl)
++        assertEquals("Which one should I buy?", en.questionEcho)
++        assertTrue(en.answerText.contains("P1S Combo"))
++
++        val fa = SpotlightAnswerOverlay.formatCardPayload(
++            rawQuestion = "این چیه؟",
++            rawAnswer = "این صفحه تنظیمات اپلیکیشن را نشان می‌دهد."
++        )
++        assertTrue(fa.isRtl)
++        assertEquals("این چیه؟", fa.questionEcho)
++
++        val longQ = "Q".repeat(120)
++        val longA = "A".repeat(2_000)
++        val truncated = SpotlightAnswerOverlay.formatCardPayload(longQ, longA)
++        assertTrue(truncated.questionEcho.length <= SpotlightAnswerOverlay.MAX_QUESTION_CHARS)
++        assertTrue(truncated.questionEcho.endsWith("…"))
++        assertTrue(truncated.answerText.length <= SpotlightAnswerOverlay.MAX_ANSWER_CHARS)
++        assertTrue(truncated.answerText.endsWith("…"))
++    }
++
++    @Test
++    fun jarvisSfxEngine_synthesizesNonEmptyWaveformsAndHandlesHeadlessMode() {
++        for (type in JarvisSfxEngine.SfxType.values()) {
++            val samples = JarvisSfxEngine.synthesizeSamples(type)
++            assertTrue("Expected non-empty PCM buffer for $type", samples.isNotEmpty())
++            val peak = samples.maxOf { kotlin.math.abs(it.toInt()) }
++            assertTrue("Expected audible peak for $type", peak > 500)
++        }
++
++        // Mute guard & headless AudioTrack guard must never throw in JVM tests
++        JarvisSfxEngine.isMuted = true
++        JarvisSfxEngine.playWakeChime()
++        JarvisSfxEngine.playActionDoneChime()
++        JarvisSfxEngine.playStepTick()
++        JarvisSfxEngine.playErrorTone()
++    }
++}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase2Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase2Test.kt
+new file mode 100644
+index 00000000..df87f6c4
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase2Test.kt
+@@ -0,0 +1,91 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v5.0.0 Phase 2 (ChainedMacroEngine).
++ */
++class V500Phase2Test {
++
++    @Test
++    fun splitChainedCommands_splitsEnAndFaWithoutBreakingNouns() {
++        val en = ChainedMacroEngine.splitChainedCommands("open YouTube then search Tom and Jerry and play first video")
++        assertEquals(3, en.size)
++        assertEquals("open YouTube", en[0])
++        assertEquals("search Tom and Jerry", en[1])
++        assertEquals("play first video", en[2])
++
++        val fa = ChainedMacroEngine.splitChainedCommands("یوتیوب رو باز کن بعدش عکس بگیر و پخش کن")
++        assertEquals(3, fa.size)
++        assertEquals("یوتیوب رو باز کن", fa[0])
++        assertEquals("عکس بگیر", fa[1])
++        assertEquals("پخش کن", fa[2])
++
++        assertTrue(ChainedMacroEngine.splitChainedCommands("   ").isEmpty())
++    }
++
++    @Test
++    fun alreadyDoneChecks_skipRedundantActions() {
++        assertTrue(ChainedMacroEngine.shouldSkipAppLaunch("com.google.android.youtube", "com.google.android.youtube"))
++        assertTrue(ChainedMacroEngine.shouldSkipAppLaunch("com.termux", " COM.TERMUX "))
++        assertFalse(ChainedMacroEngine.shouldSkipAppLaunch("com.termux", "com.android.chrome"))
++        assertFalse(ChainedMacroEngine.shouldSkipAppLaunch(null, "com.android.chrome"))
++
++        assertTrue(ChainedMacroEngine.shouldSkipClearCalculator(""))
++        assertTrue(ChainedMacroEngine.shouldSkipClearCalculator("0"))
++        assertTrue(ChainedMacroEngine.shouldSkipClearCalculator("۰"))
++        assertFalse(ChainedMacroEngine.shouldSkipClearCalculator("2090"))
++    }
++
++    @Test
++    fun matchBuiltInMacro_detectsAllFiveMacrosAndRedactsSecrets() {
++        val ytEn = ChainedMacroEngine.matchBuiltInMacro("open YouTube and play first video about study music")
++        assertNotNull(ytEn)
++        assertEquals(ChainedMacroEngine.MacroKind.YOUTUBE_PLAY_FIRST, ytEn!!.kind)
++        assertEquals("study music", ytEn.payload)
++
++        val camEn = ChainedMacroEngine.matchBuiltInMacro("take a photo")
++        assertNotNull(camEn)
++        assertEquals(ChainedMacroEngine.MacroKind.CAMERA_SHUTTER, camEn!!.kind)
++
++        val camFa = ChainedMacroEngine.matchBuiltInMacro("یه عکس بگیر")
++        assertNotNull(camFa)
++        assertEquals(ChainedMacroEngine.MacroKind.CAMERA_SHUTTER, camFa!!.kind)
++
++        val calcEn = ChainedMacroEngine.matchBuiltInMacro("clear the calculator")
++        assertNotNull(calcEn)
++        assertEquals(ChainedMacroEngine.MacroKind.CALCULATOR_CLEAR, calcEn!!.kind)
++
++        val calcFa = ChainedMacroEngine.matchBuiltInMacro("ماشین حساب رو پاک کن")
++        assertNotNull(calcFa)
++        assertEquals(ChainedMacroEngine.MacroKind.CALCULATOR_CLEAR, calcFa!!.kind)
++
++        val note = ChainedMacroEngine.matchBuiltInMacro("take a note: API key sk-or-v1-1234567890abcdef1234567890abcdef")
++        assertNotNull(note)
++        assertEquals(ChainedMacroEngine.MacroKind.QUICK_NOTE, note!!.kind)
++        assertFalse(note.payload.contains("sk-or-v1-1234567890abcdef"))
++        assertTrue(note.payload.contains("[hidden]"))
++
++        val caption = ChainedMacroEngine.matchBuiltInMacro("write a caption: Testing OpenJarvis")
++        assertNotNull(caption)
++        assertEquals(ChainedMacroEngine.MacroKind.SOCIAL_CAPTION, caption!!.kind)
++        assertFalse(caption.requiresConfirmation)
++    }
++
++    @Test
++    fun safetyConfirmation_flagsDestructiveAndPublicActions() {
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("pay the invoice"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("delete all voicemails"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("post this to Instagram"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("send message to Ali"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("پرداخت قبض"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("انتشار پست"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("حذف فایل"))
++        assertTrue(ChainedMacroEngine.requiresSafetyConfirmation("ارسال پیام"))
++        assertFalse(ChainedMacroEngine.requiresSafetyConfirmation("open calculator"))
++    }
++}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V500UltimateTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V500UltimateTest.kt
+new file mode 100644
+index 00000000..ba96dba3
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V500UltimateTest.kt
+@@ -0,0 +1,77 @@
++package com.sajjad.jarvis
++
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Test
++
++/**
++ * Final comprehensive pure-JVM test suite for OpenJarvis v5.0.0 Ultimate.
++ */
++class V500UltimateTest {
++
++    @Before
++    fun setUp() {
++        JarvisSfxEngine.isMuted = false
++    }
++
++    @After
++    fun tearDown() {
++        JarvisSfxEngine.isMuted = false
++    }
++
++    @Test
++    fun jarvisPersona_buildsEnAndFaDirectivesAndQuickAcks() {
++        val directive = JarvisPersona.personaPromptDirective()
++        assertTrue(directive.contains("British butler"))
++        assertTrue(directive.contains("fa-IR"))
++
++        val ackEn = JarvisPersona.formatMacroAck("YouTube search", isFa = false)
++        assertTrue(ackEn.contains("sir"))
++        assertTrue(ackEn.contains("YouTube search"))
++
++        val ackFa = JarvisPersona.formatMacroAck("جستجوی یوتیوب", isFa = true)
++        assertTrue(ackFa.contains("قربان"))
++        assertTrue(ackFa.contains("جستجوی یوتیوب"))
++
++        val confirmEn = JarvisPersona.formatSafetyConfirmation("publishing this post", isFa = false)
++        assertTrue(confirmEn.contains("confirmation"))
++
++        val confirmFa = JarvisPersona.formatSafetyConfirmation("انتشار این پست", isFa = true)
++        assertTrue(confirmFa.contains("تایید"))
++    }
++
++    @Test
++    fun jarvisPersona_trimsVerboseRepliesToQuickSpokenSentences() {
++        val verbose = "First sentence is here. Second sentence confirms it. Third sentence is extra detail. Fourth is too long."
++        val trimmed = JarvisPersona.trimForQuickSpeech(verbose, maxSentences = 2)
++        assertEquals("First sentence is here. Second sentence confirms it.", trimmed)
++        assertEquals("", JarvisPersona.trimForQuickSpeech("   "))
++    }
++
++    @Test
++    fun directLlmClient_includesPersonaDirectiveInSystemPrompt() {
++        val prompt = DirectLlmClient.buildSystemPrompt(timezoneId = "Asia/Tehran", nowMs = 1_766_376_000_000L)
++        assertTrue(prompt.contains("J.A.R.V.I.S."))
++        assertTrue(prompt.contains("British butler"))
++    }
++
++    @Test
++    fun sfxMuteToggle_andEndToEndV5ContractsRemainConsistent() {
++        assertFalse(JarvisSfxEngine.isMuted)
++        JarvisSfxEngine.isMuted = true
++        assertTrue(JarvisSfxEngine.isMuted)
++        JarvisSfxEngine.playActionDoneChime()
++
++        val done = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.DONE)
++        assertEquals(DynamicIslandOverlay.DONE_AUTO_COLLAPSE_MS, done.autoCollapseMs)
++
++        val card = SpotlightAnswerOverlay.formatCardPayload("این چیه؟", "توضیح کوتاه")
++        assertTrue(card.isRtl)
++
++        val macro = ChainedMacroEngine.matchBuiltInMacro("clear calculator")
++        assertEquals(ChainedMacroEngine.MacroKind.CALCULATOR_CLEAR, macro?.kind)
++    }
++}
