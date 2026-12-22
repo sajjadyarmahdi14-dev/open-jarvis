@@ -233,6 +233,44 @@ object DirectLlmClient {
     /**
      * Minimal live probe for a single key+provider (shows exact HTTP code, model, latency, error).
      */
+    /**
+     * Pure-JVM persistent summary formatter for the Settings "Test AI Connection" card.
+     * Always shows exact status code, provider, model, latency, error/reply, and optional fallback key.
+     */
+    fun formatConnectionTestSummary(
+        res: LlmResult,
+        elapsedMs: Long,
+        fallbackReadyLabel: String = ""
+    ): String {
+        val providerLabel = when (normalizeProviderId(res.provider)) {
+            PROVIDER_GOOGLE_AI_STUDIO -> "google_ai"
+            PROVIDER_OPENROUTER -> "openrouter"
+            PROVIDER_GROQ -> "groq"
+            PROVIDER_CUSTOM_OPENAI -> "custom"
+            else -> res.provider.ifBlank { "ai" }
+        }
+        val modelLabel = res.model.ifBlank { defaultModelForProvider(res.provider) }
+        val base = if (res.ok) {
+            val preview = res.text.trim().replace("\n", " ").take(48).ifBlank { "OK" }
+            "OK 200 · $providerLabel · $modelLabel · ${elapsedMs}ms · \"$preview\""
+        } else {
+            val status = when {
+                res.httpCode == 429 -> "COOLDOWN 429"
+                res.httpCode == 401 || res.httpCode == 403 || res.httpCode == 404 -> "ERROR ${res.httpCode}"
+                NetworkMonitor.isNetworkDropError(res.errorMessage) -> "OFFLINE"
+                res.httpCode > 0 -> "ERROR ${res.httpCode}"
+                else -> "ERROR"
+            }
+            val rawErr = (res.errorMessage ?: "Connection failed").replace("\n", " ").trim().take(90)
+            "$status · $providerLabel · $modelLabel · ${elapsedMs}ms · $rawErr"
+        }
+        return if (!res.ok && fallbackReadyLabel.isNotBlank()) {
+            "$base\nFallback ready: $fallbackReadyLabel"
+        } else {
+            base
+        }
+    }
+
     fun probeKeyConnection(
         provider: String,
         apiKey: String,

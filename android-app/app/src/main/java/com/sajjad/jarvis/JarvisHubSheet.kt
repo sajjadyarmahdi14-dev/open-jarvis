@@ -74,6 +74,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
     val camOn = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     var alwaysOnEye by remember { mutableStateOf(AlwaysOnScreenContext.isAlwaysOnEyeEnabled) }
+    var stickerVisible by remember { mutableStateOf(StickerPilotOverlay.isVisibleEnabled) }
     var islandEnabled by remember { mutableStateOf(DynamicIslandOverlay.getCurrentState() != DynamicIslandOverlay.IslandState.IDLE) }
     var reactorEnabled by remember { mutableStateOf(false) }
     var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
@@ -149,6 +150,15 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
 
                 // 1. Live Overlays & SFX Controls
                 HubSectionCard("Live Overlays & SFX") {
+                    HubSwitchRow("Sticker Pilot: Visible", stickerVisible) { enabled ->
+                        stickerVisible = enabled
+                        StickerPilotOverlay.isVisibleEnabled = enabled
+                        if (enabled) {
+                            StickerPilotOverlay.show(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
+                        } else {
+                            StickerPilotOverlay.hide()
+                        }
+                    }
                     HubSwitchRow("Dynamic Island Pill", islandEnabled) { enabled ->
                         islandEnabled = enabled
                         if (enabled) {

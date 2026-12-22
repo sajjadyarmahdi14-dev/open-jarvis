@@ -1,22 +1,19 @@
-# OpenJarvis v6.3.0 — Pool Auto-Switch, AQ. Keys, Per-Key Test & Live Vision Proof
+# OpenJarvis v6.4.0 — Visible Sticker Pilot & Fixed Connection Test
 
-- Branch: `feat/v6.3.0-pool-vision-diagnostics`
-- Commit: `929c6fbe`
-- Base: `0fadd8a7` (`v6.2.0-157Green`)
-- App Version: `versionCode = 65`, `versionName = "6.3.0"`
+- Branch: `feat/v6.4.0-sticker-pilot`
+- Commit: `06ffdf46`
+- Base: `929c6fbe` (`v6.3.0`)
+- App Version: `versionCode = 66`, `versionName = "6.4.0"`
 
-## Apply on top of `0fadd8a7`
+## Apply on top of `929c6fbe`
 ```bash
-git checkout 0fadd8a7
-git checkout -b feat/v6.3.0-pool-vision-diagnostics
-git apply --binary OpenJarvis-v6.3.0-PoolVision.patch
+git checkout 929c6fbe
+git checkout -b feat/v6.4.0-sticker-pilot
+git apply --binary OpenJarvis-v6.4.0-StickerPilot.patch
 ```
 
-## What Changed in v6.3.0
-1. **Per-Key Live Test Button (`JarvisHubSheet.kt`, `DirectLlmClient.kt`, `ApiKeyPool.kt`)**: Added compact `Test` button on every saved key card calling `DirectLlmClient.probeKeyConnection(...)` and showing exact HTTP code, model tested, latency ms, and truncated error message.
-2. **True Multi-Provider Auto-Switch + Native `AQ.` Google Key Support (`DirectLlmClient.kt`, `ApiKeyPool.kt`, `UnifiedAgentBrain.kt`)**:
-   - Added `PROVIDER_GROQ` (`https://api.groq.com/openai/v1/chat/completions`), provider alias normalization (`google`/`google_ai`/`go`, `or`, `gr`, `cu`), and `isGoogleApiKey(...)` accepting both `AIza` and new `AQ.` Auth keys.
-   - Switched native Gemini requests to send `x-goog-api-key: <key>` HTTP header (no `?key=` query param).
-   - `UnifiedAgentBrain.runAutonomousGoalLoop(...)` now rotates through ALL healthy keys across ALL providers (`429` cools down & switches immediately, `404` tries next ranked chat model, `401`/`403` marks `ERROR <code>` & switches, network drop triggers `onNetworkDrop`).
-3. **Live Screen-Vision Proof (`UnifiedAgentBrain.kt`, `MainActivity.kt`, `JarvisHubSheet.kt`)**: Added live metadata (`lastPackage`, `lastNodeCount`, `lastShotTimestampMs`, `lastShotBytes`, `lastShotError`) and visible `EYE ON · <nodes> nodes · IMG <KB>KB` / `EYE TEXT · <nodes> nodes` / `EYE OFF · Tap to enable` status badge.
-4. **Tests (`V630PoolVisionDiagnosticsTest.kt`, `V520SwarmMultiKeyTest.kt`)**: Full pure-JVM coverage for `AQ.` keys, Groq routing, `429`/`401`/`404` switching, error classification, and Eye status badge formatting.
+## What Changed in v6.4.0
+1. **Fixed `⚡ Test AI Connection` Result Display (`MainActivity.kt`, `DirectLlmClient.kt`)**: Added persistent result card directly underneath the button showing `OK 200`, `COOLDOWN 429`, `ERROR 401/403/404`, or `OFFLINE`, plus exact provider, model, latency ms, short reply/raw error, and `Fallback ready: <provider> · <model>` when another healthy key exists in `ApiKeyPool`.
+2. **Visible Expressive Floating Sticker Buddy (`StickerPilotOverlay.kt`, `JarvisHubSheet.kt`, `JarvisVoiceService.kt`)**: Pure-Canvas mascot (`Paint.Cap.ROUND` only, `IMPORTANT_FOR_ACCESSIBILITY_NO`) with expressive animated eyes/mouth/antenna, curved Bezier arc gliding, impact ripple, compact live speech bubble, drag-to-move, tap-to-act callback, and `Sticker Pilot: Visible` toggle (default ON).
+3. **Narration & Submit Flow (`UnifiedAgentBrain.kt`)**: Wired `LOOKING`/`THINKING`/`TAPPING`/`TYPING`/`SCROLLING`/`DONE`/`429 -> Switching key` updates into `StickerPilotOverlay`, and added `submit`/`enter` support on `type` actions.
+4. **Tests (`V640StickerPilotTest.kt`)**: Pure-JVM tests for bubble formatting, Bezier arc curve, connection test summary formatting + fallback label, and `type` + `press_enter` parsing.

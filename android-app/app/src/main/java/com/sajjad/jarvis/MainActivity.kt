@@ -2423,21 +2423,14 @@ private fun JarvisSettingsDialog(
                                     val elapsedMs = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
                                     withContext(Dispatchers.Main) {
                                         isTestingConnection = false
-                                        testConnectionResult = if (res.ok) {
-                                            "✅ Connected ($providerLabel • ${res.model} • ${elapsedMs}ms)"
-                                        } else {
-                                            when (res.httpCode) {
-                                                401, 403 -> "HTTP ${res.httpCode} Invalid API key"
-                                                404 -> "HTTP 404 Model not found"
-                                                429 -> "HTTP 429 Rate limit"
-                                                else -> {
-                                                    val msg = res.errorMessage ?: "Connection failed"
-                                                    if (msg.contains("timeout", ignoreCase = true)) "Timeout"
-                                                    else if (res.httpCode > 0) "HTTP ${res.httpCode} $msg"
-                                                    else msg
-                                                }
-                                            }
-                                        }
+                                        val fallbackLabel = if (!res.ok) {
+                                            ApiKeyPool.listKeys(context)
+                                            ApiKeyPool.getRankedHealthyKeys()
+                                                .firstOrNull { !it.apiKey.equals(activeKeyNow, ignoreCase = true) }
+                                                ?.let { "${it.provider} · ${DirectLlmClient.defaultModelForProvider(it.provider)}" }
+                                                .orEmpty()
+                                        } else ""
+                                        testConnectionResult = DirectLlmClient.formatConnectionTestSummary(res, elapsedMs, fallbackLabel)
                                     }
                                     return@launch
                                 }
@@ -2526,6 +2519,31 @@ private fun JarvisSettingsDialog(
                         Text(text = "Testing AI Connection...", color = CyanNeon, fontSize = 13.sp)
                     } else {
                         Text(text = "⚡ Test AI Connection", color = CyanNeon, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                if (!testConnectionResult.isNullOrBlank()) {
+                    val resText = testConnectionResult.orEmpty()
+                    val isOkRes = resText.startsWith("OK 200")
+                    val isFallbackRes = resText.contains("Fallback ready:")
+                    val accent = when {
+                        isOkRes -> GreenActive
+                        isFallbackRes -> CyanNeon
+                        else -> Color(0xFFFF6B81)
+                    }
+                    Surface(
+                        color = if (isOkRes) Color(0xFF0A261E) else Color(0xFF23131A),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = resText,
+                            color = accent,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
                     }
                 }
 

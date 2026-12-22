@@ -3550,6 +3550,7 @@ class JarvisVoiceService : Service() {
         ArcReactorOverlay.hide()
         DynamicIslandOverlay.hide()
         SpotlightAnswerOverlay.dismiss()
+            StickerPilotOverlay.hide()
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
             cm?.removePrimaryClipChangedListener(copilotClipListener)

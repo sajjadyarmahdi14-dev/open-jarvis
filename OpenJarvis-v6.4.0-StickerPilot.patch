@@ -1,0 +1,743 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index ed100017..0eac80b2 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 65
+-        versionName = "6.3.0"
++        versionCode = 66
++        versionName = "6.4.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index be7ce373..8cf53763 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -233,6 +233,44 @@ object DirectLlmClient {
+     /**
+      * Minimal live probe for a single key+provider (shows exact HTTP code, model, latency, error).
+      */
++    /**
++     * Pure-JVM persistent summary formatter for the Settings "Test AI Connection" card.
++     * Always shows exact status code, provider, model, latency, error/reply, and optional fallback key.
++     */
++    fun formatConnectionTestSummary(
++        res: LlmResult,
++        elapsedMs: Long,
++        fallbackReadyLabel: String = ""
++    ): String {
++        val providerLabel = when (normalizeProviderId(res.provider)) {
++            PROVIDER_GOOGLE_AI_STUDIO -> "google_ai"
++            PROVIDER_OPENROUTER -> "openrouter"
++            PROVIDER_GROQ -> "groq"
++            PROVIDER_CUSTOM_OPENAI -> "custom"
++            else -> res.provider.ifBlank { "ai" }
++        }
++        val modelLabel = res.model.ifBlank { defaultModelForProvider(res.provider) }
++        val base = if (res.ok) {
++            val preview = res.text.trim().replace("\n", " ").take(48).ifBlank { "OK" }
++            "OK 200 · $providerLabel · $modelLabel · ${elapsedMs}ms · \"$preview\""
++        } else {
++            val status = when {
++                res.httpCode == 429 -> "COOLDOWN 429"
++                res.httpCode == 401 || res.httpCode == 403 || res.httpCode == 404 -> "ERROR ${res.httpCode}"
++                NetworkMonitor.isNetworkDropError(res.errorMessage) -> "OFFLINE"
++                res.httpCode > 0 -> "ERROR ${res.httpCode}"
++                else -> "ERROR"
++            }
++            val rawErr = (res.errorMessage ?: "Connection failed").replace("\n", " ").trim().take(90)
++            "$status · $providerLabel · $modelLabel · ${elapsedMs}ms · $rawErr"
++        }
++        return if (!res.ok && fallbackReadyLabel.isNotBlank()) {
++            "$base\nFallback ready: $fallbackReadyLabel"
++        } else {
++            base
++        }
++    }
++
+     fun probeKeyConnection(
+         provider: String,
+         apiKey: String,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index 8e85eaac..f5c35a7b 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -74,6 +74,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+     val camOn = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+ 
+     var alwaysOnEye by remember { mutableStateOf(AlwaysOnScreenContext.isAlwaysOnEyeEnabled) }
++    var stickerVisible by remember { mutableStateOf(StickerPilotOverlay.isVisibleEnabled) }
+     var islandEnabled by remember { mutableStateOf(DynamicIslandOverlay.getCurrentState() != DynamicIslandOverlay.IslandState.IDLE) }
+     var reactorEnabled by remember { mutableStateOf(false) }
+     var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
+@@ -149,6 +150,15 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+ 
+                 // 1. Live Overlays & SFX Controls
+                 HubSectionCard("Live Overlays & SFX") {
++                    HubSwitchRow("Sticker Pilot: Visible", stickerVisible) { enabled ->
++                        stickerVisible = enabled
++                        StickerPilotOverlay.isVisibleEnabled = enabled
++                        if (enabled) {
++                            StickerPilotOverlay.show(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
++                        } else {
++                            StickerPilotOverlay.hide()
++                        }
++                    }
+                     HubSwitchRow("Dynamic Island Pill", islandEnabled) { enabled ->
+                         islandEnabled = enabled
+                         if (enabled) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 87f1baa5..5c276109 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3550,6 +3550,7 @@ class JarvisVoiceService : Service() {
+         ArcReactorOverlay.hide()
+         DynamicIslandOverlay.hide()
+         SpotlightAnswerOverlay.dismiss()
++            StickerPilotOverlay.hide()
+         try {
+             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+             cm?.removePrimaryClipChangedListener(copilotClipListener)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+index 90c65f6f..88ecb32c 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+@@ -2423,21 +2423,14 @@ private fun JarvisSettingsDialog(
+                                     val elapsedMs = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
+                                     withContext(Dispatchers.Main) {
+                                         isTestingConnection = false
+-                                        testConnectionResult = if (res.ok) {
+-                                            "✅ Connected ($providerLabel • ${res.model} • ${elapsedMs}ms)"
+-                                        } else {
+-                                            when (res.httpCode) {
+-                                                401, 403 -> "HTTP ${res.httpCode} Invalid API key"
+-                                                404 -> "HTTP 404 Model not found"
+-                                                429 -> "HTTP 429 Rate limit"
+-                                                else -> {
+-                                                    val msg = res.errorMessage ?: "Connection failed"
+-                                                    if (msg.contains("timeout", ignoreCase = true)) "Timeout"
+-                                                    else if (res.httpCode > 0) "HTTP ${res.httpCode} $msg"
+-                                                    else msg
+-                                                }
+-                                            }
+-                                        }
++                                        val fallbackLabel = if (!res.ok) {
++                                            ApiKeyPool.listKeys(context)
++                                            ApiKeyPool.getRankedHealthyKeys()
++                                                .firstOrNull { !it.apiKey.equals(activeKeyNow, ignoreCase = true) }
++                                                ?.let { "${it.provider} · ${DirectLlmClient.defaultModelForProvider(it.provider)}" }
++                                                .orEmpty()
++                                        } else ""
++                                        testConnectionResult = DirectLlmClient.formatConnectionTestSummary(res, elapsedMs, fallbackLabel)
+                                     }
+                                     return@launch
+                                 }
+@@ -2529,6 +2522,31 @@ private fun JarvisSettingsDialog(
+                     }
+                 }
+ 
++                if (!testConnectionResult.isNullOrBlank()) {
++                    val resText = testConnectionResult.orEmpty()
++                    val isOkRes = resText.startsWith("OK 200")
++                    val isFallbackRes = resText.contains("Fallback ready:")
++                    val accent = when {
++                        isOkRes -> GreenActive
++                        isFallbackRes -> CyanNeon
++                        else -> Color(0xFFFF6B81)
++                    }
++                    Surface(
++                        color = if (isOkRes) Color(0xFF0A261E) else Color(0xFF23131A),
++                        shape = RoundedCornerShape(10.dp),
++                        border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
++                        modifier = Modifier.fillMaxWidth()
++                    ) {
++                        Text(
++                            text = resText,
++                            color = accent,
++                            fontSize = 11.sp,
++                            fontFamily = FontFamily.Monospace,
++                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
++                        )
++                    }
++                }
++
+                 // 🩺 Run System Health Check Button
+                 Button(
+                     onClick = { showHealthCheckDialog = true },
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+new file mode 100644
+index 00000000..69478a3b
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+@@ -0,0 +1,395 @@
++package com.sajjad.jarvis
++
++import android.animation.ValueAnimator
++import android.annotation.SuppressLint
++import android.content.Context
++import android.graphics.Canvas
++import android.graphics.Color
++import android.graphics.Paint
++import android.graphics.PixelFormat
++import android.graphics.RectF
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.view.Gravity
++import android.view.MotionEvent
++import android.view.View
++import android.view.WindowManager
++import android.view.animation.AccelerateDecelerateInterpolator
++import kotlin.math.abs
++
++/**
++ * Visible Expressive Floating Sticker Buddy Overlay (v6.4.0).
++ *
++ * - Zero external image assets (pure Android Canvas vector drawing).
++ * - Uses strictly `Paint.Cap.ROUND`.
++ * - Always marked `IMPORTANT_FOR_ACCESSIBILITY_NO` so the UI tree is never polluted.
++ * - Glides visibly in a smooth curved arc to every target `(x, y)` with a tap ripple & live speech bubble.
++ * - Draggable when idle; tapping the sticker triggers `onBuddyTap` (pause/stop or quick listen).
++ */
++object StickerPilotOverlay {
++
++    enum class BuddyState {
++        IDLE,
++        LOOKING,
++        THINKING,
++        TAPPING,
++        TYPING,
++        SCROLLING,
++        DONE,
++        ERROR
++    }
++
++    @Volatile var isVisibleEnabled: Boolean = true
++    @Volatile var onBuddyTap: (() -> Unit)? = null
++    @Volatile private var currentState: BuddyState = BuddyState.IDLE
++    @Volatile private var currentBubble: String = "Ready"
++
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private var rootView: StickerView? = null
++    private var layoutParams: WindowManager.LayoutParams? = null
++    private var glideAnimator: ValueAnimator? = null
++    private var currentX: Int = 80
++    private var currentY: Int = 360
++
++    /**
++     * Pure-JVM formatter producing a compact live speech bubble for the sticker mascot.
++     */
++    fun formatBubbleText(state: BuddyState, detail: String = ""): String {
++        val clean = detail.trim().take(28)
++        if (clean.isNotBlank()) return clean
++        return when (state) {
++            BuddyState.IDLE -> "Ready"
++            BuddyState.LOOKING -> "Looking..."
++            BuddyState.THINKING -> "Thinking..."
++            BuddyState.TAPPING -> "Tapping..."
++            BuddyState.TYPING -> "Typing..."
++            BuddyState.SCROLLING -> "Scrolling..."
++            BuddyState.DONE -> "Done!"
++            BuddyState.ERROR -> "Oops!"
++        }
++    }
++
++    /**
++     * Pure-JVM quadratic Bezier arc interpolator for smooth curved gliding between points.
++     */
++    fun computeArcPoint(
++        x0: Float,
++        y0: Float,
++        x1: Float,
++        y1: Float,
++        t: Float,
++        arcLiftPx: Float = 84f
++    ): Pair<Float, Float> {
++        val u = t.coerceIn(0f, 1f)
++        val cx = (x0 + x1) * 0.5f
++        val cy = minOf(y0, y1) - arcLiftPx
++        val inv = 1f - u
++        val x = inv * inv * x0 + 2f * inv * u * cx + u * u * x1
++        val y = inv * inv * y0 + 2f * inv * u * cy + u * u * y1
++        return x to y
++    }
++
++    fun getCurrentState(): BuddyState = currentState
++    fun getCurrentBubble(): String = currentBubble
++
++    fun setState(context: Context, state: BuddyState, detail: String = "") {
++        currentState = state
++        currentBubble = formatBubbleText(state, detail)
++        if (!isVisibleEnabled) return
++        val appCtx = context.applicationContext
++        mainHandler.post {
++            val view = ensureAttached(appCtx) ?: return@post
++            view.updateMood(state, currentBubble)
++        }
++    }
++
++    /**
++     * Glides the sticker visibly in a curved arc right to `(targetX, targetY)` and triggers a crisp ripple.
++     */
++    fun glideTo(
++        context: Context,
++        targetX: Float,
++        targetY: Float,
++        state: BuddyState = BuddyState.TAPPING,
++        detail: String = ""
++    ) {
++        currentState = state
++        currentBubble = formatBubbleText(state, detail)
++        if (!isVisibleEnabled) return
++        val appCtx = context.applicationContext
++        mainHandler.post {
++            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
++            val view = ensureAttached(appCtx) ?: return@post
++            val lp = layoutParams ?: return@post
++
++            val density = appCtx.resources.displayMetrics.density
++            val halfW = (44f * density).toInt()
++            val destX = (targetX.toInt() - halfW).coerceAtLeast(0)
++            val destY = (targetY.toInt() - halfW).coerceAtLeast(48)
++            val startX = lp.x.toFloat()
++            val startY = lp.y.toFloat()
++
++            view.updateMood(state, currentBubble)
++            glideAnimator?.cancel()
++            glideAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
++                duration = 340L
++                interpolator = AccelerateDecelerateInterpolator()
++                addUpdateListener { anim ->
++                    val f = anim.animatedValue as Float
++                    val (nx, ny) = computeArcPoint(startX, startY, destX.toFloat(), destY.toFloat(), f)
++                    lp.x = nx.toInt()
++                    lp.y = ny.toInt()
++                    currentX = lp.x
++                    currentY = lp.y
++                    runCatching { wm.updateViewLayout(view, lp) }
++                    if (f >= 0.98f) view.triggerRipple()
++                }
++                start()
++            }
++        }
++    }
++
++    fun show(context: Context, state: BuddyState = BuddyState.IDLE, detail: String = "") {
++        currentState = state
++        currentBubble = formatBubbleText(state, detail)
++        if (!isVisibleEnabled) return
++        val appCtx = context.applicationContext
++        mainHandler.post {
++            ensureAttached(appCtx)?.updateMood(state, currentBubble)
++        }
++    }
++
++    fun hide() {
++        mainHandler.post {
++            glideAnimator?.cancel()
++            glideAnimator = null
++            val v = rootView ?: return@post
++            val wm = runCatching { v.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull()
++            runCatching { wm?.removeView(v) }
++            rootView = null
++            layoutParams = null
++        }
++    }
++
++    private fun ensureAttached(appCtx: Context): StickerView? {
++        rootView?.let { return it }
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(appCtx)) {
++            return null
++        }
++        val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return null
++        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
++        } else {
++            @Suppress("DEPRECATION")
++            WindowManager.LayoutParams.TYPE_PHONE
++        }
++        val lp = WindowManager.LayoutParams(
++            WindowManager.LayoutParams.WRAP_CONTENT,
++            WindowManager.LayoutParams.WRAP_CONTENT,
++            type,
++            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
++            PixelFormat.TRANSLUCENT
++        ).apply {
++            gravity = Gravity.TOP or Gravity.START
++            x = currentX
++            y = currentY
++        }
++        val view = StickerView(appCtx, wm, lp).apply {
++            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++            updateMood(currentState, currentBubble)
++        }
++        return runCatching {
++            wm.addView(view, lp)
++            rootView = view
++            layoutParams = lp
++            view
++        }.getOrNull()
++    }
++
++    @SuppressLint("ViewConstructor")
++    private class StickerView(
++        context: Context,
++        private val wm: WindowManager,
++        private val lp: WindowManager.LayoutParams
++    ) : View(context) {
++
++        private var state: BuddyState = BuddyState.IDLE
++        private var bubbleText: String = "Ready"
++        private var rippleRadius = 0f
++        private var rippleAlpha = 0
++        private var downRawX = 0f
++        private var downRawY = 0f
++        private var downLpX = 0
++        private var downLpY = 0
++        private var dragged = false
++
++        private val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#0D1B2A")
++            style = Paint.Style.FILL
++        }
++        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#00E5FF")
++            style = Paint.Style.STROKE
++            strokeWidth = 5f
++            strokeCap = Paint.Cap.ROUND
++        }
++        private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#00E5FF")
++            style = Paint.Style.FILL
++        }
++        private val mouthPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#00E5FF")
++            style = Paint.Style.STROKE
++            strokeWidth = 4.5f
++            strokeCap = Paint.Cap.ROUND
++        }
++        private val bubbleBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#E60B1624")
++            style = Paint.Style.FILL
++        }
++        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.WHITE
++            textSize = 28f
++            isFakeBoldText = true
++        }
++        private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
++            color = Color.parseColor("#00E5FF")
++            style = Paint.Style.STROKE
++            strokeWidth = 5f
++            strokeCap = Paint.Cap.ROUND
++        }
++
++        private val bubbleRect = RectF()
++        private val density = context.resources.displayMetrics.density
++
++        init {
++            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
++        }
++
++        fun updateMood(newState: BuddyState, newBubble: String) {
++            state = newState
++            bubbleText = newBubble.take(28)
++            val accent = when (newState) {
++                BuddyState.DONE -> Color.parseColor("#2EE59D")
++                BuddyState.ERROR -> Color.parseColor("#FF5C77")
++                BuddyState.THINKING -> Color.parseColor("#A78BFA")
++                BuddyState.TAPPING, BuddyState.TYPING -> Color.parseColor("#00E5FF")
++                else -> Color.parseColor("#38BDF8")
++            }
++            ringPaint.color = accent
++            eyePaint.color = accent
++            mouthPaint.color = accent
++            ripplePaint.color = accent
++            requestLayout()
++            invalidate()
++        }
++
++        fun triggerRipple() {
++            ValueAnimator.ofFloat(18f * density, 46f * density).apply {
++                duration = 280L
++                addUpdateListener { a ->
++                    rippleRadius = a.animatedValue as Float
++                    rippleAlpha = ((1f - a.animatedFraction) * 220f).toInt().coerceIn(0, 220)
++                    invalidate()
++                }
++                start()
++            }
++        }
++
++        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++            val mascotSize = (64f * density).toInt()
++            val textW = if (bubbleText.isBlank()) 0 else textPaint.measureText(bubbleText).toInt() + (26f * density).toInt()
++            val totalW = mascotSize + textW + (10f * density).toInt()
++            val totalH = (72f * density).toInt()
++            setMeasuredDimension(totalW, totalH)
++        }
++
++        override fun onDraw(canvas: Canvas) {
++            super.onDraw(canvas)
++            val cx = 32f * density
++            val cy = 38f * density
++            val r = 21f * density
++
++            // Impact ripple
++            if (rippleAlpha > 0) {
++                ripplePaint.alpha = rippleAlpha
++                canvas.drawCircle(cx, cy, rippleRadius, ripplePaint)
++            }
++
++            // Antenna
++            canvas.drawLine(cx, cy - r, cx, cy - r - 10f * density, mouthPaint)
++            canvas.drawCircle(cx, cy - r - 12f * density, 3.5f * density, eyePaint)
++
++            // Bot head
++            canvas.drawCircle(cx, cy, r, bodyPaint)
++            canvas.drawCircle(cx, cy, r, ringPaint)
++
++            // Expressive eyes
++            val eyeY = cy - 4f * density
++            val eyeDx = 7.5f * density
++            if (state == BuddyState.ERROR) {
++                val e = 4f * density
++                canvas.drawLine(cx - eyeDx - e, eyeY - e, cx - eyeDx + e, eyeY + e, mouthPaint)
++                canvas.drawLine(cx - eyeDx + e, eyeY - e, cx - eyeDx - e, eyeY + e, mouthPaint)
++                canvas.drawLine(cx + eyeDx - e, eyeY - e, cx + eyeDx + e, eyeY + e, mouthPaint)
++                canvas.drawLine(cx + eyeDx + e, eyeY - e, cx + eyeDx - e, eyeY + e, mouthPaint)
++            } else {
++                val eyeR = if (state == BuddyState.LOOKING || state == BuddyState.TAPPING) 4.2f * density else 3.3f * density
++                canvas.drawCircle(cx - eyeDx, eyeY, eyeR, eyePaint)
++                canvas.drawCircle(cx + eyeDx, eyeY, eyeR, eyePaint)
++            }
++
++            // Expressive mouth
++            val my = cy + 8f * density
++            when (state) {
++                BuddyState.DONE -> canvas.drawArc(cx - 7f * density, my - 5f * density, cx + 7f * density, my + 5f * density, 10f, 160f, false, mouthPaint)
++                BuddyState.THINKING -> canvas.drawCircle(cx, my, 3.5f * density, mouthPaint)
++                BuddyState.ERROR -> canvas.drawArc(cx - 7f * density, my, cx + 7f * density, my + 8f * density, 190f, 160f, false, mouthPaint)
++                else -> canvas.drawLine(cx - 6f * density, my, cx + 6f * density, my, mouthPaint)
++            }
++
++            // Compact live speech bubble
++            if (bubbleText.isNotBlank()) {
++                val bx = 60f * density
++                val bh = 30f * density
++                val by = cy - bh / 2f
++                val bw = textPaint.measureText(bubbleText) + 20f * density
++                bubbleRect.set(bx, by, bx + bw, by + bh)
++                canvas.drawRoundRect(bubbleRect, 14f * density, 14f * density, bubbleBgPaint)
++                canvas.drawRoundRect(bubbleRect, 14f * density, 14f * density, ringPaint)
++                val ty = by + bh / 2f + 9f
++                canvas.drawText(bubbleText, bx + 10f * density, ty, textPaint)
++            }
++        }
++
++        override fun onTouchEvent(event: MotionEvent): Boolean {
++            when (event.action) {
++                MotionEvent.ACTION_DOWN -> {
++                    downRawX = event.rawX
++                    downRawY = event.rawY
++                    downLpX = lp.x
++                    downLpY = lp.y
++                    dragged = false
++                    return true
++                }
++                MotionEvent.ACTION_MOVE -> {
++                    val dx = event.rawX - downRawX
++                    val dy = event.rawY - downRawY
++                    if (abs(dx) > 8f || abs(dy) > 8f) dragged = true
++                    lp.x = downLpX + dx.toInt()
++                    lp.y = downLpY + dy.toInt()
++                    currentX = lp.x
++                    currentY = lp.y
++                    runCatching { wm.updateViewLayout(this, lp) }
++                    return true
++                }
++                MotionEvent.ACTION_UP -> {
++                    if (!dragged) onBuddyTap?.invoke()
++                    return true
++                }
++            }
++            return super.onTouchEvent(event)
++        }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index fca970cd..160b0172 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -405,6 +405,7 @@ object UnifiedAgentBrain {
+             "scroll" -> {
+                 if (acc == null) false else {
+                     val dir = decision.direction.ifBlank { "down" }
++                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling $dir")
+                     acc.performScrollWithFallback(dir)
+                 }
+             }
+@@ -417,6 +418,7 @@ object UnifiedAgentBrain {
+             "recents" -> acc?.performRecents() ?: false
+             "tap" -> {
+                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
++                StickerPilotOverlay.glideTo(context, decision.x.toFloat(), decision.y.toFloat(), StickerPilotOverlay.BuddyState.TAPPING, if (decision.label.isNotBlank()) "Tapping ${decision.label}" else "Tapping...")
+                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+             }
+@@ -431,7 +433,9 @@ object UnifiedAgentBrain {
+                 val focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                     ?: findEditableNode(root)
+                 if (focusedNode != null) {
+-                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = false)
++                    val shouldSubmit = decision.label.equals("submit", ignoreCase = true) || decision.label.equals("enter", ignoreCase = true)
++                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
++                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
+                 } else {
+                     acc.typeText(decision.text, autoSend = false)
+                 }
+@@ -459,7 +463,10 @@ object UnifiedAgentBrain {
+                 }
+                 acc.swipe(dir)
+             }
+-            "press_enter" -> acc?.performPressEnter() ?: false
++            "press_enter" -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
++                acc?.performPressEnter() ?: false
++            }
+             "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+             "home" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME) ?: false
+             "open_app" -> {
+@@ -564,6 +571,7 @@ object UnifiedAgentBrain {
+             val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
+ 
+             // Capture live redacted screen context metadata for visible Eye Proof badge
++            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
+             val latestEntry = AlwaysOnScreenContext.getLatest()
+             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+             lastPackage = latestEntry?.packageName.orEmpty()
+@@ -634,6 +642,9 @@ object UnifiedAgentBrain {
+                     if (kind != DirectLlmClient.PoolErrorKind.NETWORK_DROP) {
+                         allNetworkDrop = false
+                     }
++                    if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
++                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Switching key")
++                    }
+                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
+                         continue
+                     }
+@@ -676,6 +687,7 @@ object UnifiedAgentBrain {
+             history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
+ 
+             if (decision.done) {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
+                 return decision.copy(reply = safeReply, done = true)
+             }
+             delay(STEP_SETTLE_DELAY_MS)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt
+new file mode 100644
+index 00000000..e37baceb
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt
+@@ -0,0 +1,97 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM verification suite for OpenJarvis v6.4.0 Visible Sticker Pilot & Fixed Connection Test.
++ */
++class V640StickerPilotTest {
++
++    @Test
++    fun stickerPilotFormatsBubbleTextForAllStates() {
++        assertTrue(StickerPilotOverlay.isVisibleEnabled)
++        assertEquals("Ready", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.IDLE))
++        assertEquals("Looking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.LOOKING))
++        assertEquals("Thinking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.THINKING))
++        assertEquals("Tapping...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.TAPPING))
++        assertEquals("Typing...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.TYPING))
++        assertEquals("Scrolling...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.SCROLLING))
++        assertEquals("Done!", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.DONE))
++        assertEquals("Oops!", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.ERROR))
++        assertEquals("Tapping Search", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.TAPPING, "Tapping Search"))
++        assertEquals(28, StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.TAPPING, "A".repeat(40)).length)
++    }
++
++    @Test
++    fun stickerPilotArcInterpolatesSmoothCurve() {
++        val (sx, sy) = StickerPilotOverlay.computeArcPoint(100f, 400f, 500f, 400f, 0f)
++        assertEquals(100f, sx, 0.01f)
++        assertEquals(400f, sy, 0.01f)
++
++        val (ex, ey) = StickerPilotOverlay.computeArcPoint(100f, 400f, 500f, 400f, 1f)
++        assertEquals(500f, ex, 0.01f)
++        assertEquals(400f, ey, 0.01f)
++
++        val (mx, my) = StickerPilotOverlay.computeArcPoint(100f, 400f, 500f, 400f, 0.5f, arcLiftPx = 80f)
++        assertEquals(300f, mx, 0.01f)
++        assertTrue("Expected arc midpoint above straight line", my < 400f)
++    }
++
++    @Test
++    fun connectionTestSummaryFormatsOkErrorsAndFallbackClearly() {
++        val okRes = DirectLlmClient.LlmResult(
++            ok = true,
++            provider = DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO,
++            model = "gemini-2.5-flash",
++            text = "OK",
++            httpCode = 200
++        )
++        val okSummary = DirectLlmClient.formatConnectionTestSummary(okRes, 185L)
++        assertTrue(okSummary.startsWith("OK 200"))
++        assertTrue(okSummary.contains("google_ai"))
++        assertTrue(okSummary.contains("gemini-2.5-flash"))
++        assertTrue(okSummary.contains("185ms"))
++
++        val rlRes = DirectLlmClient.LlmResult(
++            ok = false,
++            provider = DirectLlmClient.PROVIDER_OPENROUTER,
++            model = "nvidia/nemotron-3.5-lightning",
++            errorMessage = "Rate limit exceeded",
++            httpCode = 429
++        )
++        val rlSummary = DirectLlmClient.formatConnectionTestSummary(rlRes, 310L, "google_ai · gemini-2.5-flash")
++        assertTrue(rlSummary.startsWith("COOLDOWN 429"))
++        assertTrue(rlSummary.contains("Fallback ready: google_ai · gemini-2.5-flash"))
++
++        val authRes = DirectLlmClient.LlmResult(
++            ok = false,
++            provider = DirectLlmClient.PROVIDER_GROQ,
++            model = "llama-3.3-70b-versatile",
++            errorMessage = "Invalid API key",
++            httpCode = 401
++        )
++        assertTrue(DirectLlmClient.formatConnectionTestSummary(authRes, 95L).startsWith("ERROR 401"))
++
++        val netRes = DirectLlmClient.LlmResult(
++            ok = false,
++            provider = DirectLlmClient.PROVIDER_OPENROUTER,
++            model = "meta-llama/llama-3.3-70b-instruct:free",
++            errorMessage = "Unable to resolve host",
++            httpCode = 0
++        )
++        assertTrue(DirectLlmClient.formatConnectionTestSummary(netRes, 5000L).startsWith("OFFLINE"))
++    }
++
++    @Test
++    fun typeSubmitAndPressEnterParseCleanly() {
++        val typeDec = UnifiedAgentBrain.parseResponse("""{"reply":"Searching...","action":"type","done":false,"text":"cat photo","label":"submit"}""")
++        assertEquals("type", typeDec.action)
++        assertEquals("cat photo", typeDec.text)
++        assertEquals("submit", typeDec.label)
++
++        val enterDec = UnifiedAgentBrain.parseResponse("""{"reply":"Submitting","action":"press_enter","done":false}""")
++        assertEquals("press_enter", enterDec.action)
++    }
++}

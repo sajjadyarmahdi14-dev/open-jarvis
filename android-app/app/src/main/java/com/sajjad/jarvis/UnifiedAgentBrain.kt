@@ -405,6 +405,7 @@ object UnifiedAgentBrain {
             "scroll" -> {
                 if (acc == null) false else {
                     val dir = decision.direction.ifBlank { "down" }
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling $dir")
                     acc.performScrollWithFallback(dir)
                 }
             }
@@ -417,6 +418,7 @@ object UnifiedAgentBrain {
             "recents" -> acc?.performRecents() ?: false
             "tap" -> {
                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
+                StickerPilotOverlay.glideTo(context, decision.x.toFloat(), decision.y.toFloat(), StickerPilotOverlay.BuddyState.TAPPING, if (decision.label.isNotBlank()) "Tapping ${decision.label}" else "Tapping...")
                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
             }
@@ -431,7 +433,9 @@ object UnifiedAgentBrain {
                 val focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                     ?: findEditableNode(root)
                 if (focusedNode != null) {
-                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = false)
+                    val shouldSubmit = decision.label.equals("submit", ignoreCase = true) || decision.label.equals("enter", ignoreCase = true)
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
+                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
                 } else {
                     acc.typeText(decision.text, autoSend = false)
                 }
@@ -459,7 +463,10 @@ object UnifiedAgentBrain {
                 }
                 acc.swipe(dir)
             }
-            "press_enter" -> acc?.performPressEnter() ?: false
+            "press_enter" -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
+                acc?.performPressEnter() ?: false
+            }
             "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
             "home" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME) ?: false
             "open_app" -> {
@@ -564,6 +571,7 @@ object UnifiedAgentBrain {
             val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
 
             // Capture live redacted screen context metadata for visible Eye Proof badge
+            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
             val latestEntry = AlwaysOnScreenContext.getLatest()
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
             lastPackage = latestEntry?.packageName.orEmpty()
@@ -634,6 +642,9 @@ object UnifiedAgentBrain {
                     if (kind != DirectLlmClient.PoolErrorKind.NETWORK_DROP) {
                         allNetworkDrop = false
                     }
+                    if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
+                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Switching key")
+                    }
                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
                         continue
                     }
@@ -676,6 +687,7 @@ object UnifiedAgentBrain {
             history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
 
             if (decision.done) {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
                 return decision.copy(reply = safeReply, done = true)
             }
             delay(STEP_SETTLE_DELAY_MS)
