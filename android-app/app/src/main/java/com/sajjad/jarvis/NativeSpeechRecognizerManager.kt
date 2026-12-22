@@ -82,6 +82,15 @@ class NativeSpeechRecognizerManager(
         const val INITIAL_BACKOFF_MS = 300L
         const val MAX_BACKOFF_MS = 4_000L
         const val MAX_FOLLOW_UP_LISTENS = 1
+        // v4.0.0 Patient end-of-speech silence tolerance (never cuts off mid-sentence)
+        const val DEFAULT_COMPLETE_SILENCE_MS = 1800L
+        const val PERSIAN_COMPLETE_SILENCE_MS = 2400L
+        const val MIN_SPEECH_LENGTH_MS = 1200L
+
+        fun resolveSilenceLengthMs(languageCode: String): Long {
+            val lang = languageCode.trim().lowercase(Locale.ROOT)
+            return if (lang.startsWith("fa")) PERSIAN_COMPLETE_SILENCE_MS else DEFAULT_COMPLETE_SILENCE_MS
+        }
 
         /**
          * Pure-JVM policy enforcing Zero-Loop Zero-Beep Smart Mic:
@@ -278,8 +287,10 @@ class NativeSpeechRecognizerManager(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageCode)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            val silenceMs = resolveSilenceLengthMs(languageCode)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, (silenceMs * 0.8).toLong())
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, MIN_SPEECH_LENGTH_MS)
         }
         try {
             mainHandler.removeCallbacks(restoreMuteRunnable)

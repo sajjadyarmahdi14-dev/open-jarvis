@@ -116,6 +116,9 @@ object InvisibleHandAgent {
      * Pure-JVM Persian/Arabic normalizer: converts Arabic yeh/kaf/alef variants to Persian,
      * replaces ZWNJ with space so "تایپ‌کن" matches "تایپ کن", and collapses whitespace.
      */
+    fun isTermuxForeground(packageName: String): Boolean =
+        packageName.trim().equals("com.termux", ignoreCase = true)
+
     fun normalizePersianArabic(raw: String): String {
         return raw
             .replace('\u064a', '\u06cc')
@@ -168,6 +171,10 @@ object InvisibleHandAgent {
         object Back : PlannedAction()
         object Home : PlannedAction()
         object Recents : PlannedAction()
+        data class DrawShape(val shape: String) : PlannedAction()
+        object PressEnter : PlannedAction()
+        data class OpenUrl(val url: String) : PlannedAction()
+        object OpenCamera : PlannedAction()
         data class Wait(val ms: Long) : PlannedAction()
         data class Ask(val question: String) : PlannedAction()
         data class Confirm(val message: String) : PlannedAction()
@@ -188,6 +195,10 @@ object InvisibleHandAgent {
             Back -> "back"
             Home -> "home"
             Recents -> "recents"
+            is DrawShape -> "draw_shape:${shape.lowercase(Locale.ROOT)}"
+            PressEnter -> "press_enter"
+            is OpenUrl -> "open_url:${url.take(32)}"
+            OpenCamera -> "open_camera"
             is Wait -> "wait:$ms"
             is Ask -> "ask"
             is Confirm -> "confirm"
@@ -269,6 +280,10 @@ object InvisibleHandAgent {
 
             when (actionName) {
                 "open_app" -> PlannedAction.OpenApp(json.optString("app", ""))
+                "draw_shape", "draw_stroke" -> PlannedAction.DrawShape(json.optString("shape", "circle"))
+                "press_enter", "ime_action" -> PlannedAction.PressEnter
+                "open_url" -> PlannedAction.OpenUrl(json.optString("url", ""))
+                "open_camera", "take_photo" -> PlannedAction.OpenCamera
                 "tap_id" -> PlannedAction.TapId(elementId ?: -1)
                 "tap_xy" -> PlannedAction.TapXy(
                     json.optDouble("x_norm", 0.5).toFloat(),
@@ -417,6 +432,10 @@ object InvisibleHandAgent {
             PlannedAction.Back -> if (isFa) "دارم برمی‌گردم عقب..." else "Going back..."
             PlannedAction.Home -> if (isFa) "دارم می‌رم صفحه اصلی..." else "Going home..."
             PlannedAction.Recents -> if (isFa) "دارم برنامه‌های اخیر رو باز می‌کنم..." else "Opening recents..."
+            is PlannedAction.DrawShape -> if (isFa) "دارم ${action.shape} می‌کشم..." else "Drawing ${action.shape}..."
+            PlannedAction.PressEnter -> if (isFa) "دارم اینتر می‌زنم..." else "Pressing Enter..."
+            is PlannedAction.OpenUrl -> if (isFa) "دارم لینک رو باز می‌کنم..." else "Opening URL..."
+            PlannedAction.OpenCamera -> if (isFa) "دارم دوربین رو باز می‌کنم..." else "Opening camera..."
             is PlannedAction.Wait -> if (isFa) "کمی صبر می‌کنم..." else "Waiting..."
             is PlannedAction.Ask -> action.question
             is PlannedAction.Confirm -> action.message
@@ -529,7 +548,11 @@ $snapshotText
 
             // 2. DECIDE (automatic silent fallback to Text-Only UI-Tree Mode)
             onStepUpdate?.invoke(if (isFa) "مرحله ${step + 1}/$maxSteps: دارم صفحه رو بررسی می‌کنم..." else "Step ${step + 1}/$maxSteps: Inspecting screen...")
-            val promptText = SafetyGate.redactSensitiveData(snap.toPromptText())
+            val liveCtx = AlwaysOnScreenContext.buildContextPromptBlock()
+            val promptText = buildString {
+                if (liveCtx.isNotBlank()) append(liveCtx).append("\n\n")
+                append(SafetyGate.redactSensitiveData(snap.toPromptText()))
+            }
             val decision = planActionWithUiTreeFallback(
                 prompt = buildPlannerPrompt(goal, promptText, step, stuckHint, textOnlyMode = screenshotB64.isNullOrBlank(), journalHistory = journal.historyText()),
                 screenshotBase64Jpeg = screenshotB64
@@ -658,6 +681,13 @@ $snapshotText
                 PlannedAction.Back -> ScreenControlEngine.goBack(service)
                 PlannedAction.Home -> ScreenControlEngine.goHome(service)
                 PlannedAction.Recents -> ScreenControlEngine.openRecents(service)
+                is PlannedAction.DrawShape -> service.performDrawShape(action.shape)
+                PlannedAction.PressEnter -> service.performPressEnter()
+                is PlannedAction.OpenUrl -> service.performOpenUrl(action.url)
+                PlannedAction.OpenCamera -> {
+                    val cam = AppLauncher.resolveAppWithScore(context, "camera", "").first
+                    if (cam != null) AppLauncher.launchPackageGuaranteed(context, cam)
+                }
                 is PlannedAction.Wait -> delay(action.ms)
                 else -> Unit
             }

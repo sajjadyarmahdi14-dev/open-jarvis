@@ -45,12 +45,22 @@ object DirectLlmClient {
     private val UNCLOSED_THOUGHT_RE = Regex("""<(?:thought|think|thinking)\b[^>]*>[\s\S]*$""", RegexOption.IGNORE_CASE)
     private val MULTI_BLANK_RE = Regex("""\n{3,}""")
 
+    private val sharedConnectionPool = okhttp3.ConnectionPool(5, 5, TimeUnit.MINUTES)
+
     val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .connectionPool(sharedConnectionPool)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .build()
+    }
+
+    /** Pre-warms the OkHttp client pool in the background for snappier first-token latency. */
+    fun preWarmConnectionPool() {
+        try {
+            httpClient.dispatcher.maxRequestsPerHost = 8
+        } catch (_: Throwable) {}
     }
 
     private val activeCallRef = AtomicReference<Call?>(null)

@@ -92,7 +92,7 @@ class JarvisNotificationListener : NotificationListenerService() {
                     put("package", item.packageName)
                     put("app", item.appLabel)
                     put("sender", item.senderTitle)
-                    put("text", item.messageText)
+                    put("text", SafetyGate.redactSensitiveData(item.messageText))
                     put("time", item.timestamp)
                     put("has_reply", item.remoteInput != null)
                 }
@@ -191,6 +191,51 @@ class JarvisNotificationListener : NotificationListenerService() {
                 Log.e(TAG, "Failed sending RemoteInput reply: ${e.message}", e)
                 Pair(false, match.senderTitle)
             }
+        }
+
+        /**
+         * Pure-JVM helper formatting recent email notifications with mandatory PII redaction.
+         */
+        fun formatEmailsSummary(
+            notifications: List<CachedNotification>,
+            isFa: Boolean,
+            maxItems: Int = 5
+        ): String {
+            val emails = notifications
+                .filter { matchesAppFilter(it.packageName, it.appLabel, "gmail") }
+                .take(maxItems)
+            if (emails.isEmpty()) {
+                return if (isFa) {
+                    "الان ایمیل جدیدی در اعلان‌ها ندارید قربان."
+                } else {
+                    "No recent email notifications found, sir."
+                }
+            }
+            val lines = emails.map { item ->
+                val sender = SafetyGate.redactSensitiveData(item.senderTitle).take(32)
+                val body = SafetyGate.redactSensitiveData(item.messageText).replace("\n", " ").take(80)
+                if (body.isNotBlank()) "$sender: $body" else sender
+            }
+            val header = if (isFa) "${emails.size} ایمیل اخیر در اعلان‌ها:" else "${emails.size} recent email notification(s):"
+            return "$header ${lines.joinToString(" | ")}"
+        }
+
+        fun getRecentEmailsSummary(isFa: Boolean, maxItems: Int = 5): String {
+            return formatEmailsSummary(getCachedNotifications(), isFa, maxItems)
+        }
+
+        fun getRecentNotificationsSummary(isFa: Boolean, maxItems: Int = 5): String {
+            val items = getCachedNotifications().take(maxItems)
+            if (items.isEmpty()) {
+                return if (isFa) "اعلان جدیدی وجود ندارد قربان." else "No recent notifications, sir."
+            }
+            val lines = items.map { item ->
+                val sender = SafetyGate.redactSensitiveData(item.senderTitle).take(28)
+                val body = SafetyGate.redactSensitiveData(item.messageText).replace("\n", " ").take(64)
+                "${item.appLabel} - $sender: $body"
+            }
+            val header = if (isFa) "آخرین اعلان‌ها:" else "Recent notifications:"
+            return "$header ${lines.joinToString(" | ")}"
         }
     }
 

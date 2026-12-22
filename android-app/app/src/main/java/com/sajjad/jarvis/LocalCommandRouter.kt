@@ -59,6 +59,26 @@ object LocalCommandRouter {
                 return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
             }
 
+            // 0.1 v4.0.0 Instant Fast Paths: Draw Shape & Email/Notification Summaries
+            val drawShape = DrawShapeEngine.parseDrawShapeCommand(clean)
+            if (drawShape != null) {
+                val ok = JarvisAccessibilityService.instance?.performDrawShape(drawShape) == true
+                val reply = if (ok) {
+                    if (isFa) "یک $drawShape کشیدم قربان." else "Drew a $drawShape for you, sir."
+                } else {
+                    if (isFa) "برای نقاشی لطفاً دسترسی Accessibility را روشن کنید." else "Please enable Accessibility Service to draw on screen."
+                }
+                return LocalRouteResult(handled = true, spokenFeedback = reply, category = "draw_shape", languageHint = if (isFa) "fa" else "en")
+            }
+            if (Regex("""\b(?:check|read|show)(?:\s+my)?\s+(?:e?mails?|gmail)\b|(?:ایمیل.{0,6}چیه|ایمیل ها|ایمیل‌هام|جیمیل)""").containsMatchIn(lower)) {
+                val summary = JarvisNotificationListener.getRecentEmailsSummary(isFa)
+                return LocalRouteResult(handled = true, spokenFeedback = summary, category = "email_summary", languageHint = if (isFa) "fa" else "en")
+            }
+            if (Regex("""\b(?:read|check|show)(?:\s+(?:my|last|recent))?\s+notifications?\b|(?:اعلان ها|اعلان‌ها|نوتیفیکیشن)""").containsMatchIn(lower)) {
+                val summary = JarvisNotificationListener.getRecentNotificationsSummary(isFa)
+                return LocalRouteResult(handled = true, spokenFeedback = summary, category = "notification_summary", languageHint = if (isFa) "fa" else "en")
+            }
+
             // 0. Session, Wake Word & Standby Control
             val sessionRes = handleSessionAndWake(context, clean, lower, isFa)
             if (sessionRes.handled) return sessionRes

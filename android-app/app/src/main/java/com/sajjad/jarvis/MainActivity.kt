@@ -1948,6 +1948,7 @@ private fun JarvisSettingsDialog(
     val coroutineScope = rememberCoroutineScope()
     var isTestingConnection by remember { mutableStateOf(false) }
     var testConnectionResult by remember { mutableStateOf<String?>(null) }
+    var showPermissionSetupDialog by remember { mutableStateOf(false) }
     var directEdgeTtsEnabled by remember {
         mutableStateOf(ServerConfig.isDirectEdgeTtsEnabled(context))
     }
@@ -2195,6 +2196,15 @@ private fun JarvisSettingsDialog(
                                     ServerConfig.setDirectEdgeTtsEnabled(context, it)
                                 }
                             )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Button(
+                            onClick = { showPermissionSetupDialog = true },
+                            modifier = Modifier.fillMaxWidth().height(38.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CyanDim.copy(alpha = 0.25f))
+                        ) {
+                            Text("Setup Permissions & Always-On Eye", color = CyanNeon, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -2511,7 +2521,11 @@ private fun JarvisSettingsDialog(
                     )
                 }
 
-                if (showHealthCheckDialog) {
+                if (showPermissionSetupDialog) {
+        PermissionSetupDialog(onDismiss = { showPermissionSetupDialog = false })
+    }
+
+    if (showHealthCheckDialog) {
                     SystemHealthCheckDialog(
                         serverUrl = urlText,
                         apiKey = apiKeyText,

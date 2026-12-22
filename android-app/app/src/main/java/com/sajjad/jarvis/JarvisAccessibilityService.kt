@@ -311,6 +311,23 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && AlwaysOnScreenContext.isAlwaysOnEyeEnabled) {
+            val evtType = event.eventType
+            if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                evtType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            ) {
+                val pkg = event.packageName?.toString().orEmpty()
+                val cls = event.className?.toString().orEmpty()
+                if (pkg.isNotBlank() && pkg != packageName) {
+                    val sampleText = event.text?.joinToString(" ") { it?.toString().orEmpty() }.orEmpty()
+                    AlwaysOnScreenContext.recordSnapshot(
+                        packageName = pkg,
+                        windowTitle = cls.substringAfterLast('.'),
+                        rawTreeText = sampleText
+                    )
+                }
+            }
+        }
         if (event == null) return
 
         // Anti-Power-Off & Anti-QuickSettings Tamper Shield during Iron Man Lockdown
@@ -1674,6 +1691,57 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     fun performHumanLongPress(x: Float, y: Float, durationMs: Long = 620L): Boolean {
         return performHumanTap(x, y, durationMs)
+    }
+
+    /**
+     * v4.0.0: Draws a multi-point stroke path via Accessibility dispatchGesture and previews
+     * the contact point with GhostCursorOverlay.
+     */
+    fun performDrawPoints(points: List<Pair<Float, Float>>, durationMs: Long = 680L): Boolean {
+        if (points.size < 2) return false
+        val path = Path().apply {
+            moveTo(points.first().first, points.first().second)
+            for (i in 1 until points.size) {
+                lineTo(points[i].first, points[i].second)
+            }
+        }
+        try {
+            GhostCursorOverlay.showTap(this, points.last().first, points.last().second, useAccessibilityOverlay = true)
+        } catch (_: Throwable) {}
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(180L, 1800L))
+        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+    }
+
+    fun performDrawShape(shape: String, durationMs: Long = 720L): Boolean {
+        val (sw, sh) = getScreenDimensions()
+        val cx = sw * 0.5f
+        val cy = sh * 0.5f
+        val radius = (minOf(sw, sh) * 0.24f).coerceAtLeast(80f)
+        val pts = DrawShapeEngine.generateShapePoints(shape, cx, cy, radius)
+        return performDrawPoints(pts, durationMs)
+    }
+
+    fun performPressEnter(): Boolean {
+        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return false
+    }
+
+    fun performOpenUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return false
+        val url = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed else "https://$trimmed"
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun performHumanSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 320L): Boolean {
