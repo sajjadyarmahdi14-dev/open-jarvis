@@ -58,11 +58,11 @@ class V620DualModeVisionTest {
 
         val ranked = DirectLlmClient.rankChatModels(
             listOf(
-                DirectLlmClient.DiscoveredModelItem(id = "lyria-realtime-exp", name = "Lyria"),
-                DirectLlmClient.DiscoveredModelItem(id = "some-other-llm:free", name = "Other"),
-                DirectLlmClient.DiscoveredModelItem(id = "gemini-2.5-flash", name = "Gemini 2.5 Flash"),
-                DirectLlmClient.DiscoveredModelItem(id = "gemma-4-27b-it", name = "Gemma 4"),
-                DirectLlmClient.DiscoveredModelItem(id = "text-embedding-004", name = "Embed")
+                DiscoveredModelItem(id = "lyria-realtime-exp", name = "Lyria"),
+                DiscoveredModelItem(id = "some-other-llm:free", name = "Other"),
+                DiscoveredModelItem(id = "gemini-2.5-flash", name = "Gemini 2.5 Flash"),
+                DiscoveredModelItem(id = "gemma-4-27b-it", name = "Gemma 4"),
+                DiscoveredModelItem(id = "text-embedding-004", name = "Embed")
             )
         )
         assertEquals(listOf("gemma-4-27b-it", "gemini-2.5-flash", "some-other-llm:free"), ranked.map { it.id })
