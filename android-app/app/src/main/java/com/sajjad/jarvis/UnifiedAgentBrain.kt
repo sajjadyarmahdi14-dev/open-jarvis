@@ -408,7 +408,14 @@ object UnifiedAgentBrain {
             }
             "type" -> {
                 if (acc == null || decision.text.isBlank()) return false
-                acc.typeTextWithClipboardFallback(decision.text, autoSend = false)
+                val root = acc.rootInActiveWindow
+                val focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: findEditableNode(root)
+                if (focusedNode != null) {
+                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = false)
+                } else {
+                    acc.typeText(decision.text, autoSend = false)
+                }
             }
             "swipe" -> {
                 if (acc == null) return false
@@ -635,6 +642,16 @@ object UnifiedAgentBrain {
         for (i in 0 until node.childCount) {
             val res = findNodeByLabel(node.getChild(i), needle)
             if (res != null) return res
+        }
+        return null
+    }
+
+    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isEditable && node.isVisibleToUser) return node
+        for (i in 0 until node.childCount) {
+            val found = findEditableNode(node.getChild(i))
+            if (found != null) return found
         }
         return null
     }

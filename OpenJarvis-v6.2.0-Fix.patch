@@ -1,0 +1,650 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index c290d86c..7db0f9ec 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 63
+-        versionName = "6.1.0"
++        versionCode = 64
++        versionName = "6.2.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/AndroidManifest.xml b/android-app/app/src/main/AndroidManifest.xml
+index b962a79a..e90cb91e 100644
+--- a/android-app/app/src/main/AndroidManifest.xml
++++ b/android-app/app/src/main/AndroidManifest.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    package="com.sajjad.jarvis">
++>
+ 
+     <!-- Essential Network Permissions -->
+     <uses-permission android:name="android.permission.INTERNET" />
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+index 52990cfb..fe19e751 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ApiKeyPool.kt
+@@ -119,6 +119,12 @@ object ApiKeyPool {
+         context?.let { persist(it) }
+     }
+ 
++    @Synchronized
++    fun hasHealthyKey(context: Context? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
++        if (context != null) loadIfNeeded(context)
++        return pool.any { it.isHealthy(nowMs) }
++    }
++
+     /** Returns healthy keys ranked fastest-first (lowest avgLatencyMs). */
+     @Synchronized
+     fun getRankedHealthyKeys(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index fb988c6d..f9e07de6 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -211,6 +211,41 @@ object DirectLlmClient {
+     /**
+      * Parses free/usable models from Google AI Studio GET /v1beta/models JSON.
+      */
++
++    private val NON_CHAT_MODEL_SUBSTRINGS = listOf(
++        "lyria", "tts", "embed", "embedding", "whisper", "veo", "imagen",
++        "image-", "-image", "video", "audio", "music", "realtime",
++        "transcribe", "moderation", "aqa"
++    )
++
++    /**
++     * Strictly excludes non-chat models (lyria, tts, embedding, whisper, veo, imagen, video, audio, music, etc.).
++     */
++    fun isChatCapableModel(modelId: String): Boolean {
++        val id = modelId.trim().lowercase(Locale.ROOT)
++        if (id.isBlank()) return false
++        return NON_CHAT_MODEL_SUBSTRINGS.none { id.contains(it) }
++    }
++
++    /**
++     * Lower score = higher priority. Proven fast chat/vision models rank first.
++     */
++    fun modelPriorityScore(modelId: String): Int {
++        val id = modelId.trim().lowercase(Locale.ROOT)
++        return when {
++            id.contains("gemma-4") -> 1
++            id.contains("gemini-2.5-flash") -> 2
++            id.contains("gemini-2.0-flash") -> 3
++            id.contains("gemini-1.5-flash") -> 4
++            id.contains("gemini") -> 5
++            id.contains("flash") -> 6
++            else -> 10
++        }
++    }
++
++    fun rankChatModels(models: List<DiscoveredModelItem>): List<DiscoveredModelItem> =
++        models.filter { isChatCapableModel(it.id) }.sortedBy { modelPriorityScore(it.id) }
++
+     fun parseGoogleModelsList(jsonStr: String): List<DiscoveredModelItem> {
+         val root = JSONObject(jsonStr)
+         val arr = root.optJSONArray("models") ?: return emptyList()
+@@ -232,6 +267,7 @@ object DirectLlmClient {
+             val id = fullName.removePrefix("models/").trim()
+             if (id.isBlank()) continue
+             val display = obj.optString("displayName", id).ifBlank { id }
++            if (!isChatCapableModel(id)) continue
+             out.add(
+                 DiscoveredModelItem(
+                     id = id,
+@@ -244,7 +280,7 @@ object DirectLlmClient {
+                 )
+             )
+         }
+-        return out
++        return rankChatModels(out)
+     }
+ 
+     /**
+@@ -261,7 +297,7 @@ object DirectLlmClient {
+             val pricing = obj.optJSONObject("pricing")
+             val promptPrice = pricing?.optString("prompt", "")?.trim() ?: ""
+             val isFree = id.endsWith(":free") || promptPrice == "0" || promptPrice == "0.0"
+-            if (!isFree) continue
++            if (!isFree || !isChatCapableModel(id)) continue
+             out.add(
+                 DiscoveredModelItem(
+                     id = id,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index b4d040c0..ce3fa6c7 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -1949,4 +1949,55 @@ class JarvisAccessibilityService : AccessibilityService() {
+         }
+         return firstEditable ?: firstSearchBox
+     }
++
++    /**
++     * Suspend wrapper around API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt).
++     */
++    suspend fun captureScreenBase64Suspend(timeoutMs: Long = 3_500L): String? {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
++        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
++            kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
++                captureScreenBase64 { b64 ->
++                    if (cont.isActive) cont.resumeWith(Result.success(b64))
++                }
++            }
++        }
++    }
++
++    fun doubleTapAt(x: Float, y: Float): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
++        return runCatching {
++            val p1 = Path().apply { moveTo(x, y) }
++            val p2 = Path().apply { moveTo(x, y) }
++            val s1 = GestureDescription.StrokeDescription(p1, 0L, 45L)
++            val s2 = GestureDescription.StrokeDescription(p2, 110L, 45L)
++            val gd = GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
++            dispatchGesture(gd, null, null)
++        }.getOrDefault(false)
++    }
++
++    fun longPressAt(x: Float, y: Float, durationMs: Long = 650L): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
++        return runCatching {
++            val path = Path().apply { moveTo(x, y) }
++            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(450L, 2_000L))
++            val gd = GestureDescription.Builder().addStroke(stroke).build()
++            dispatchGesture(gd, null, null)
++        }.getOrDefault(false)
++    }
++
++    fun drag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 450L): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
++        return runCatching {
++            val path = Path().apply {
++                moveTo(x1, y1)
++                lineTo(x2, y2)
++            }
++            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 1_500L))
++            val gd = GestureDescription.Builder().addStroke(stroke).build()
++            dispatchGesture(gd, null, null)
++        }.getOrDefault(false)
++    }
++
++    fun performRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+ }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 295a5084..87f1baa5 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3642,28 +3642,47 @@ class JarvisVoiceService : Service() {
+     fun handleStandaloneCommand(commandText: String) {
+         val clean = commandText.trim()
+         if (clean.isBlank()) return
+-        // 1. LocalCommandRouter FIRST (<5ms on-device, zero network)
+-        val local = LocalCommandRouter.route(applicationContext, clean)
+-        if (local.handled) {
+-            val reply = local.spokenFeedback
+-            if (!reply.isNullOrBlank()) {
+-                enqueueSpeech(reply, languageHint = local.languageHint)
++        val isFa = isPersianOrArabic(clean)
++        val mode = NetworkMonitor.currentMode(applicationContext)
++
++        // OFFLINE MODE ONLY: route to LocalCommandRouter as offline fallback
++        if (mode == NetworkMonitor.RoutingMode.OFFLINE_LOCAL) {
++            val local = LocalCommandRouter.route(applicationContext, clean)
++            val reply = if (local.handled && !local.spokenFeedback.isNullOrBlank()) {
++                local.spokenFeedback
++            } else {
++                if (isFa) "حالت آفلاین فعال است؛ فقط دستورات پایه محلی در دسترس است." else "Offline mode — only basic local commands are available."
+             }
++            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
++            broadcastUiUpdate(assistantReply = reply, isAppend = false, wakeStatus = "speaking")
++            enqueueSpeech(reply, languageHint = local.languageHint ?: if (isFa) "fa" else "en")
+             return
+         }
+-        // 2. Autonomous Multi-Step Screen Agent Loop (v6.1.0, zero VPS, zero raw action tags)
+-        val isFa = isPersianOrArabic(clean)
++
++        // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
+         scope.launch(Dispatchers.IO) {
+             DynamicIslandOverlay.show(
+                 applicationContext,
+                 DynamicIslandOverlay.IslandState.WORKING,
+-                if (isFa) "در حال انجام..." else "Working on it...",
++                if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
+                 isFa
+             )
+             UnifiedAgentBrain.runAutonomousGoalLoop(
+                 context = applicationContext,
+                 goal = clean,
+-                maxSteps = UnifiedAgentBrain.MAX_STEPS
++                maxSteps = UnifiedAgentBrain.MAX_STEPS,
++                onNetworkDrop = { _ ->
++                    // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
++                    val fallback = LocalCommandRouter.route(applicationContext, clean)
++                    val fbReply = if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
++                        fallback.spokenFeedback
++                    } else {
++                        if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
++                    }
++                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
++                    broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
++                    enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
++                }
+             ) { progressReply, step, isDone ->
+                 val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
+                 if (cleanReply.isNotBlank()) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+index 4f3b3e38..fb47356c 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/MainActivity.kt
+@@ -1323,11 +1323,11 @@ private fun JarvisTopBar(
+                     )
+ 
+                 }
+-                val host = ServerConfig.formatHeaderHostLabel(ServerConfig.isStandaloneMode(LocalContext.current), ServerConfig.isLegacyVpsEnabled(LocalContext.current), serverUrl)
+-                val statusText = if (isServiceActive) "● Listening" else "● Ready"
++                val modeBadge = NetworkMonitor.formatModeBadge(NetworkMonitor.currentMode(LocalContext.current))
++                val isOnlineMode = modeBadge == NetworkMonitor.BADGE_ONLINE
+                 Text(
+-                    text = "$host  $statusText",
+-                    color = TextSecondary,
++                    text = modeBadge,
++                    color = if (isOnlineMode) GreenActive else Color(0xFFFFB74D),
+                     fontSize = 10.sp,
+                     fontFamily = FontFamily.Monospace,
+                     maxLines = 1,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/NetworkMonitor.kt b/android-app/app/src/main/java/com/sajjad/jarvis/NetworkMonitor.kt
+new file mode 100644
+index 00000000..8ec7943c
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/NetworkMonitor.kt
+@@ -0,0 +1,100 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.os.Build
++import java.util.Locale
++
++/**
++ * Dual-Mode Routing & Connectivity Monitor (v6.2.0).
++ *
++ * - ONLINE_AI: Validated internet (`NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_VALIDATED`)
++ *   AND at least one healthy configured API key. Completely bypasses `LocalCommandRouter`
++ *   so every utterance goes directly to the live screen-aware autonomous AI loop.
++ * - OFFLINE_LOCAL: No validated internet or no reachable API key.
++ *   Activates `LocalCommandRouter` strictly as an offline fallback for basic local commands.
++ */
++object NetworkMonitor {
++
++    enum class RoutingMode {
++        ONLINE_AI,
++        OFFLINE_LOCAL
++    }
++
++    const val BADGE_ONLINE = "ONLINE · LIVE SCREEN"
++    const val BADGE_OFFLINE = "OFFLINE · LOCAL"
++
++    /**
++     * Pure-JVM routing decision: requires BOTH validated internet AND a healthy API key for ONLINE_AI.
++     */
++    fun resolveRoutingMode(hasValidatedInternet: Boolean, hasHealthyApiKey: Boolean): RoutingMode {
++        return if (hasValidatedInternet && hasHealthyApiKey) {
++            RoutingMode.ONLINE_AI
++        } else {
++            RoutingMode.OFFLINE_LOCAL
++        }
++    }
++
++    fun formatModeBadge(mode: RoutingMode): String {
++        return when (mode) {
++            RoutingMode.ONLINE_AI -> BADGE_ONLINE
++            RoutingMode.OFFLINE_LOCAL -> BADGE_OFFLINE
++        }
++    }
++
++    /**
++     * Pure-JVM check identifying network/unreachable errors that should trigger
++     * a graceful single-command fallback to `LocalCommandRouter` (`OFFLINE · LOCAL`).
++     */
++    fun isNetworkDropError(errorMessage: String?): Boolean {
++        val msg = errorMessage?.lowercase(Locale.ROOT).orEmpty()
++        if (msg.isBlank()) return false
++        return msg.contains("unable to resolve host") ||
++            msg.contains("unknownhost") ||
++            msg.contains("no address associated") ||
++            msg.contains("network is unreachable") ||
++            msg.contains("connect exception") ||
++            msg.contains("failed to connect") ||
++            msg.contains("connection refused") ||
++            msg.contains("connection reset") ||
++            msg.contains("sockettimeout") ||
++            msg.contains("no internet") ||
++            msg.contains("offline")
++    }
++
++    /**
++     * Validates real internet reachability using ConnectivityManager
++     * (`NET_CAPABILITY_INTERNET` + `NET_CAPABILITY_VALIDATED`).
++     */
++    fun isOnlineValidated(context: Context): Boolean {
++        return runCatching {
++            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
++                ?: return false
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
++                val net = cm.activeNetwork ?: return false
++                val caps = cm.getNetworkCapabilities(net) ?: return false
++                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
++                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
++            } else {
++                @Suppress("DEPRECATION")
++                cm.activeNetworkInfo?.isConnected == true
++            }
++        }.getOrDefault(false)
++    }
++
++    /**
++     * Returns true if either `ApiKeyPool` has a healthy key OR the direct BYOK config has a non-blank key.
++     */
++    fun hasConfiguredHealthyKey(context: Context): Boolean {
++        if (ApiKeyPool.hasHealthyKey(context)) return true
++        val fallbackKey = runCatching { ServerConfig.loadDirectLlmConfig(context).apiKey }.getOrDefault("")
++        return fallbackKey.isNotBlank()
++    }
++
++    fun currentMode(context: Context): RoutingMode {
++        val online = isOnlineValidated(context)
++        val hasKey = hasConfiguredHealthyKey(context)
++        return resolveRoutingMode(online, hasKey)
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 9a96dda9..79274e14 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -25,12 +25,36 @@ object UnifiedAgentBrain {
+     private val GENERIC_UPPER_TAG_RE = Regex("""\[[A-Z][A-Z0-9_]{2,28}\]""")
+ 
+     val VALID_ACTIONS = setOf(
+-        "none", "tap", "type", "press_enter", "swipe", "back", "home",
+-        "open_app", "open_camera", "switch_camera", "take_photo",
+-        "highlight", "draw_shape"
++        "none", "tap", "tap_label", "long_press", "double_tap", "swipe", "scroll",
++        "drag", "type", "press_enter", "open_app", "open_camera", "switch_camera",
++        "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
+     )
+ 
+-    const val MAX_STEPS = 6
++    const val MAX_STEPS = 12
++
++    private val VISUAL_APP_KEYWORDS = listOf(
++        "camera", "gallery", "photos", "instagram", "tiktok", "youtube",
++        "video", "editor", "capcut", "snapseed", "lightroom", "game", "maps"
++    )
++    private val VISUAL_GOAL_KEYWORDS = listOf(
++        "see", "look", "color", "icon", "photo", "video", "pro mode", "timer",
++        "zoom", "quality", "filter", "button", "where", "screen",
++        "ببین", "رنگ", "عکس", "ویدیو", "دوربین", "تایمر", "زوم", "کیفیت", "صفحه"
++    )
++
++    /**
++     * Automatically attaches API 30+ Pixel Vision whenever the screen is sparse/visual
++     * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
++     * User never needs to say "look at my screen".
++     */
++    fun shouldAttachPixelVision(nodeCount: Int, packageName: String, goal: String): Boolean {
++        if (nodeCount < 8) return true
++        val pkgLow = packageName.lowercase(Locale.ROOT)
++        if (VISUAL_APP_KEYWORDS.any { pkgLow.contains(it) }) return true
++        val goalLow = goal.lowercase(Locale.ROOT)
++        return VISUAL_GOAL_KEYWORDS.any { goalLow.contains(it) }
++    }
++
+     const val STEP_SETTLE_DELAY_MS = 650L
+ 
+     data class AgentDecision(
+@@ -223,7 +247,7 @@ object UnifiedAgentBrain {
+      */
+     fun buildScreenContextPrompt(userQuery: String, screenJson: String): String = buildString {
+         append("Respond ONLY with valid JSON using this exact schema:\n")
+-        append("""{"reply":"concise natural answer","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","x":0,"y":0,"text":"","label":""}""")
++        append("""{"reply":"concise natural answer","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","x":0,"y":0,"text":"","label":""}""")
+         append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP] inside reply.\n")
+         if (screenJson.isNotBlank()) {
+             append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
+@@ -341,7 +365,37 @@ object UnifiedAgentBrain {
+     fun executeDecision(context: Context, decision: AgentDecision): Boolean {
+         val acc = JarvisAccessibilityService.instance
+         return when (decision.action) {
+-            "none" -> true
++            "none", "done" -> true
++            "wait" -> true
++            "tap_label" -> {
++                val target = decision.label.ifBlank { decision.text }
++                if (acc == null || target.isBlank()) false else findAndTapLabelNode(context, acc, target)
++            }
++            "long_press" -> {
++                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
++                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                    acc.longPressAt(decision.x.toFloat(), decision.y.toFloat())
++                }
++            }
++            "double_tap" -> {
++                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
++                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                    acc.doubleTapAt(decision.x.toFloat(), decision.y.toFloat())
++                }
++            }
++            "scroll" -> {
++                if (acc == null) false else {
++                    val dir = decision.direction.ifBlank { "down" }
++                    acc.performScrollWithFallback(dir)
++                }
++            }
++            "drag" -> {
++                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
++                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                    acc.drag(decision.x.toFloat(), decision.y.toFloat(), decision.x2.toFloat(), decision.y2.toFloat())
++                }
++            }
++            "recents" -> acc?.performRecents() ?: false
+             "tap" -> {
+                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
+                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+@@ -354,7 +408,14 @@ object UnifiedAgentBrain {
+             }
+             "type" -> {
+                 if (acc == null || decision.text.isBlank()) return false
+-                acc.typeText(decision.text, autoSend = false)
++                val root = acc.rootInActiveWindow
++                val focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++                    ?: findEditableNode(root)
++                if (focusedNode != null) {
++                    acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = false)
++                } else {
++                    acc.typeText(decision.text, autoSend = false)
++                }
+             }
+             "swipe" -> {
+                 if (acc == null) return false
+@@ -446,7 +507,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
+         append("Respond ONLY with valid JSON using this exact schema:\n")
+-        append("""{"reply":"short natural progress update","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
++        append("""{"reply":"short natural progress update","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
+         append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
+         append("Set done=true ONLY when the entire goal is finished on screen.\n")
+         append("Step: ${stepIndex + 1}/$maxSteps\n")
+@@ -472,6 +533,7 @@ object UnifiedAgentBrain {
+         context: Context,
+         goal: String,
+         maxSteps: Int = MAX_STEPS,
++        onNetworkDrop: ((String) -> Unit)? = null,
+         onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
+     ): AgentDecision {
+         val baseCfg = ServerConfig.loadDirectLlmConfig(context)
+@@ -492,15 +554,33 @@ object UnifiedAgentBrain {
+                 baseCfg
+             }
+ 
++            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
++            val latestEntry = AlwaysOnScreenContext.getLatest()
++            val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
++            val screenshotB64 = if (shouldAttachPixelVision(nodeCount, latestEntry?.packageName.orEmpty(), goal)) {
++                JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
++            } else {
++                null
++            }
++
+             val startMs = System.currentTimeMillis()
+-            val result = DirectLlmClient.sendChat(prompt, activeCfg)
++            val result = DirectLlmClient.completeVisionJson(
++                prompt = prompt,
++                screenshotBase64Jpeg = screenshotB64,
++                config = activeCfg,
++                allowTextOnlyFallback = true
++            )
+             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+ 
+             if (!result.ok) {
+                 if (ranked.isNotEmpty()) {
+-                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = 500, context = context)
++                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = result.httpCode, context = context)
+                 }
+                 val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
++                if (step == 0 && NetworkMonitor.isNetworkDropError(errMsg) && onNetworkDrop != null) {
++                    onNetworkDrop(errMsg)
++                    return AgentDecision(reply = "", action = "none", done = true)
++                }
+                 onProgress(errMsg, step + 1, true)
+                 return AgentDecision(reply = errMsg, action = "none", done = true)
+             }
+@@ -565,4 +645,14 @@ object UnifiedAgentBrain {
+         }
+         return null
+     }
++
++    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
++        if (node == null) return null
++        if (node.isEditable && node.isVisibleToUser) return node
++        for (i in 0 until node.childCount) {
++            val found = findEditableNode(node.getChild(i))
++            if (found != null) return found
++        }
++        return null
++    }
+ }
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V620DualModeVisionTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V620DualModeVisionTest.kt
+new file mode 100644
+index 00000000..870ba787
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V620DualModeVisionTest.kt
+@@ -0,0 +1,102 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM verification suite for OpenJarvis v6.2.0 Dual-Mode Routing & Always-On Pixel Vision.
++ */
++class V620DualModeVisionTest {
++
++    @Test
++    fun dualModeRoutingRequiresValidatedInternetAndHealthyKey() {
++        assertEquals(
++            NetworkMonitor.RoutingMode.ONLINE_AI,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = true, hasHealthyApiKey = true)
++        )
++        assertEquals(
++            NetworkMonitor.RoutingMode.OFFLINE_LOCAL,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = false, hasHealthyApiKey = true)
++        )
++        assertEquals(
++            NetworkMonitor.RoutingMode.OFFLINE_LOCAL,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = true, hasHealthyApiKey = false)
++        )
++        assertEquals(
++            NetworkMonitor.RoutingMode.OFFLINE_LOCAL,
++            NetworkMonitor.resolveRoutingMode(hasValidatedInternet = false, hasHealthyApiKey = false)
++        )
++        assertEquals("ONLINE · LIVE SCREEN", NetworkMonitor.formatModeBadge(NetworkMonitor.RoutingMode.ONLINE_AI))
++        assertEquals("OFFLINE · LOCAL", NetworkMonitor.formatModeBadge(NetworkMonitor.RoutingMode.OFFLINE_LOCAL))
++    }
++
++    @Test
++    fun networkDropClassifierDetectsOfflineAndUnreachableErrors() {
++        assertTrue(NetworkMonitor.isNetworkDropError("Unable to resolve host generativelanguage.googleapis.com"))
++        assertTrue(NetworkMonitor.isNetworkDropError("Network is unreachable"))
++        assertTrue(NetworkMonitor.isNetworkDropError("Failed to connect to /142.250.1.1"))
++        assertTrue(NetworkMonitor.isNetworkDropError("Connection refused"))
++        assertTrue(NetworkMonitor.isNetworkDropError("SocketTimeoutException"))
++        assertFalse(NetworkMonitor.isNetworkDropError("HTTP 429 rate limit exceeded"))
++        assertFalse(NetworkMonitor.isNetworkDropError("Invalid JSON response"))
++    }
++
++    @Test
++    fun modelFilterExcludesNonChatModelsAndRanksFastChatModelsFirst() {
++        assertFalse(DirectLlmClient.isChatCapableModel("lyria-realtime-exp"))
++        assertFalse(DirectLlmClient.isChatCapableModel("gemini-2.5-flash-tts"))
++        assertFalse(DirectLlmClient.isChatCapableModel("text-embedding-004"))
++        assertFalse(DirectLlmClient.isChatCapableModel("whisper-large-v3"))
++        assertFalse(DirectLlmClient.isChatCapableModel("veo-2.0-generate"))
++        assertFalse(DirectLlmClient.isChatCapableModel("imagen-3.0-generate"))
++        assertFalse(DirectLlmClient.isChatCapableModel("gemini-audio-preview"))
++        assertTrue(DirectLlmClient.isChatCapableModel("gemma-4-27b-it"))
++        assertTrue(DirectLlmClient.isChatCapableModel("gemini-2.5-flash"))
++        assertTrue(DirectLlmClient.isChatCapableModel("gemini-2.0-flash"))
++
++        val ranked = DirectLlmClient.rankChatModels(
++            listOf(
++                DirectLlmClient.DiscoveredModelItem(id = "lyria-realtime-exp", name = "Lyria"),
++                DirectLlmClient.DiscoveredModelItem(id = "some-other-llm:free", name = "Other"),
++                DirectLlmClient.DiscoveredModelItem(id = "gemini-2.5-flash", name = "Gemini 2.5 Flash"),
++                DirectLlmClient.DiscoveredModelItem(id = "gemma-4-27b-it", name = "Gemma 4"),
++                DirectLlmClient.DiscoveredModelItem(id = "text-embedding-004", name = "Embed")
++            )
++        )
++        assertEquals(listOf("gemma-4-27b-it", "gemini-2.5-flash", "some-other-llm:free"), ranked.map { it.id })
++    }
++
++    @Test
++    fun pixelVisionAutoAttachesForSparseScreensVisualAppsAndVisualGoals() {
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 4, packageName = "com.example.app", goal = "hello"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 24, packageName = "com.android.camera", goal = "open settings"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 24, packageName = "com.instagram.android", goal = "scroll"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 24, packageName = "com.android.settings", goal = "set timer 3s"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 24, packageName = "com.android.settings", goal = "تایمر ۳ ثانیه بگذار"))
++        assertFalse(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 24, packageName = "com.android.settings", goal = "turn on wifi"))
++    }
++
++    @Test
++    fun universalActionsParseCleanlyAndMaxStepsHasMultiStepHeadroom() {
++        assertEquals(12, UnifiedAgentBrain.MAX_STEPS)
++        val actions = listOf("tap_label", "long_press", "double_tap", "scroll", "drag", "recents", "wait", "done")
++        for (a in actions) {
++            val res = UnifiedAgentBrain.parseResponse("""{"reply":"ok","action":"$a","done":false,"x":100,"y":200,"x2":100,"y2":800,"label":"Pro"}""")
++            assertEquals(a, res.action)
++            assertFalse(res.done)
++        }
++    }
++
++    @Test
++    fun apiKeyPoolHasHealthyKeyTracksAvailability() {
++        ApiKeyPool.clearForTests()
++        assertFalse(ApiKeyPool.hasHealthyKey())
++        val entry = ApiKeyPool.addKey(provider = "google", label = "Primary", apiKey = "AIzaTest123")
++        assertTrue(ApiKeyPool.hasHealthyKey())
++        ApiKeyPool.recordFailure(id = entry.id, httpCode = 429, cooldownMs = 60_000L)
++        assertFalse(ApiKeyPool.hasHealthyKey())
++        ApiKeyPool.clearForTests()
++    }
++}
