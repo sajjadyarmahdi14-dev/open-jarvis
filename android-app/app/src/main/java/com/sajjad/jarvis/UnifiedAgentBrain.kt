@@ -25,12 +25,36 @@ object UnifiedAgentBrain {
     private val GENERIC_UPPER_TAG_RE = Regex("""\[[A-Z][A-Z0-9_]{2,28}\]""")
 
     val VALID_ACTIONS = setOf(
-        "none", "tap", "type", "press_enter", "swipe", "back", "home",
-        "open_app", "open_camera", "switch_camera", "take_photo",
-        "highlight", "draw_shape"
+        "none", "tap", "tap_label", "long_press", "double_tap", "swipe", "scroll",
+        "drag", "type", "press_enter", "open_app", "open_camera", "switch_camera",
+        "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
     )
 
-    const val MAX_STEPS = 6
+    const val MAX_STEPS = 12
+
+    private val VISUAL_APP_KEYWORDS = listOf(
+        "camera", "gallery", "photos", "instagram", "tiktok", "youtube",
+        "video", "editor", "capcut", "snapseed", "lightroom", "game", "maps"
+    )
+    private val VISUAL_GOAL_KEYWORDS = listOf(
+        "see", "look", "color", "icon", "photo", "video", "pro mode", "timer",
+        "zoom", "quality", "filter", "button", "where", "screen",
+        "ببین", "رنگ", "عکس", "ویدیو", "دوربین", "تایمر", "زوم", "کیفیت", "صفحه"
+    )
+
+    /**
+     * Automatically attaches API 30+ Pixel Vision whenever the screen is sparse/visual
+     * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
+     * User never needs to say "look at my screen".
+     */
+    fun shouldAttachPixelVision(nodeCount: Int, packageName: String, goal: String): Boolean {
+        if (nodeCount < 8) return true
+        val pkgLow = packageName.lowercase(Locale.ROOT)
+        if (VISUAL_APP_KEYWORDS.any { pkgLow.contains(it) }) return true
+        val goalLow = goal.lowercase(Locale.ROOT)
+        return VISUAL_GOAL_KEYWORDS.any { goalLow.contains(it) }
+    }
+
     const val STEP_SETTLE_DELAY_MS = 650L
 
     data class AgentDecision(
@@ -223,7 +247,7 @@ object UnifiedAgentBrain {
      */
     fun buildScreenContextPrompt(userQuery: String, screenJson: String): String = buildString {
         append("Respond ONLY with valid JSON using this exact schema:\n")
-        append("""{"reply":"concise natural answer","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","x":0,"y":0,"text":"","label":""}""")
+        append("""{"reply":"concise natural answer","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","x":0,"y":0,"text":"","label":""}""")
         append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP] inside reply.\n")
         if (screenJson.isNotBlank()) {
             append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
@@ -341,7 +365,37 @@ object UnifiedAgentBrain {
     fun executeDecision(context: Context, decision: AgentDecision): Boolean {
         val acc = JarvisAccessibilityService.instance
         return when (decision.action) {
-            "none" -> true
+            "none", "done" -> true
+            "wait" -> true
+            "tap_label" -> {
+                val target = decision.label.ifBlank { decision.text }
+                if (acc == null || target.isBlank()) false else findAndTapLabelNode(context, acc, target)
+            }
+            "long_press" -> {
+                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
+                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                    acc.longPressAt(decision.x.toFloat(), decision.y.toFloat())
+                }
+            }
+            "double_tap" -> {
+                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
+                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                    acc.doubleTapAt(decision.x.toFloat(), decision.y.toFloat())
+                }
+            }
+            "scroll" -> {
+                if (acc == null) false else {
+                    val dir = decision.direction.ifBlank { "down" }
+                    acc.performScrollWithFallback(dir)
+                }
+            }
+            "drag" -> {
+                if (acc == null || (decision.x <= 0 && decision.y <= 0)) false else {
+                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                    acc.drag(decision.x.toFloat(), decision.y.toFloat(), decision.x2.toFloat(), decision.y2.toFloat())
+                }
+            }
+            "recents" -> acc?.performRecents() ?: false
             "tap" -> {
                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
@@ -354,7 +408,7 @@ object UnifiedAgentBrain {
             }
             "type" -> {
                 if (acc == null || decision.text.isBlank()) return false
-                acc.typeText(decision.text, autoSend = false)
+                acc.typeTextWithClipboardFallback(decision.text, autoSend = false)
             }
             "swipe" -> {
                 if (acc == null) return false
@@ -446,7 +500,7 @@ object UnifiedAgentBrain {
     ): String = buildString {
         append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
         append("Respond ONLY with valid JSON using this exact schema:\n")
-        append("""{"reply":"short natural progress update","action":"none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
+        append("""{"reply":"short natural progress update","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
         append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
         append("Set done=true ONLY when the entire goal is finished on screen.\n")
         append("Step: ${stepIndex + 1}/$maxSteps\n")
@@ -472,6 +526,7 @@ object UnifiedAgentBrain {
         context: Context,
         goal: String,
         maxSteps: Int = MAX_STEPS,
+        onNetworkDrop: ((String) -> Unit)? = null,
         onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
     ): AgentDecision {
         val baseCfg = ServerConfig.loadDirectLlmConfig(context)
@@ -492,15 +547,33 @@ object UnifiedAgentBrain {
                 baseCfg
             }
 
+            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
+            val latestEntry = AlwaysOnScreenContext.getLatest()
+            val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+            val screenshotB64 = if (shouldAttachPixelVision(nodeCount, latestEntry?.packageName.orEmpty(), goal)) {
+                JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+            } else {
+                null
+            }
+
             val startMs = System.currentTimeMillis()
-            val result = DirectLlmClient.sendChat(prompt, activeCfg)
+            val result = DirectLlmClient.completeVisionJson(
+                prompt = prompt,
+                screenshotBase64Jpeg = screenshotB64,
+                config = activeCfg,
+                allowTextOnlyFallback = true
+            )
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
             if (!result.ok) {
                 if (ranked.isNotEmpty()) {
-                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = 500, context = context)
+                    ApiKeyPool.recordFailure(id = ranked.first().id, httpCode = result.httpCode, context = context)
                 }
                 val errMsg = stripRawActionTags(result.errorMessage ?: "Unable to reach AI provider.")
+                if (step == 0 && NetworkMonitor.isNetworkDropError(errMsg) && onNetworkDrop != null) {
+                    onNetworkDrop(errMsg)
+                    return AgentDecision(reply = "", action = "none", done = true)
+                }
                 onProgress(errMsg, step + 1, true)
                 return AgentDecision(reply = errMsg, action = "none", done = true)
             }

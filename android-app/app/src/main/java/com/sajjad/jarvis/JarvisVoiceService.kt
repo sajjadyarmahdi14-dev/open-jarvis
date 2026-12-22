@@ -3642,28 +3642,47 @@ class JarvisVoiceService : Service() {
     fun handleStandaloneCommand(commandText: String) {
         val clean = commandText.trim()
         if (clean.isBlank()) return
-        // 1. LocalCommandRouter FIRST (<5ms on-device, zero network)
-        val local = LocalCommandRouter.route(applicationContext, clean)
-        if (local.handled) {
-            val reply = local.spokenFeedback
-            if (!reply.isNullOrBlank()) {
-                enqueueSpeech(reply, languageHint = local.languageHint)
+        val isFa = isPersianOrArabic(clean)
+        val mode = NetworkMonitor.currentMode(applicationContext)
+
+        // OFFLINE MODE ONLY: route to LocalCommandRouter as offline fallback
+        if (mode == NetworkMonitor.RoutingMode.OFFLINE_LOCAL) {
+            val local = LocalCommandRouter.route(applicationContext, clean)
+            val reply = if (local.handled && !local.spokenFeedback.isNullOrBlank()) {
+                local.spokenFeedback
+            } else {
+                if (isFa) "حالت آفلاین فعال است؛ فقط دستورات پایه محلی در دسترس است." else "Offline mode — only basic local commands are available."
             }
+            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
+            broadcastUiUpdate(assistantReply = reply, isAppend = false, wakeStatus = "speaking")
+            enqueueSpeech(reply, languageHint = local.languageHint ?: if (isFa) "fa" else "en")
             return
         }
-        // 2. Autonomous Multi-Step Screen Agent Loop (v6.1.0, zero VPS, zero raw action tags)
-        val isFa = isPersianOrArabic(clean)
+
+        // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
         scope.launch(Dispatchers.IO) {
             DynamicIslandOverlay.show(
                 applicationContext,
                 DynamicIslandOverlay.IslandState.WORKING,
-                if (isFa) "در حال انجام..." else "Working on it...",
+                if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
                 isFa
             )
             UnifiedAgentBrain.runAutonomousGoalLoop(
                 context = applicationContext,
                 goal = clean,
-                maxSteps = UnifiedAgentBrain.MAX_STEPS
+                maxSteps = UnifiedAgentBrain.MAX_STEPS,
+                onNetworkDrop = { _ ->
+                    // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
+                    val fallback = LocalCommandRouter.route(applicationContext, clean)
+                    val fbReply = if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
+                        fallback.spokenFeedback
+                    } else {
+                        if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
+                    }
+                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
+                    broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
+                    enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
+                }
             ) { progressReply, step, isDone ->
                 val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
                 if (cleanReply.isNotBlank()) {

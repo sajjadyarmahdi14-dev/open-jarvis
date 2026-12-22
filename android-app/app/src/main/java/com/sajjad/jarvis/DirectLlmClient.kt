@@ -211,6 +211,41 @@ object DirectLlmClient {
     /**
      * Parses free/usable models from Google AI Studio GET /v1beta/models JSON.
      */
+
+    private val NON_CHAT_MODEL_SUBSTRINGS = listOf(
+        "lyria", "tts", "embed", "embedding", "whisper", "veo", "imagen",
+        "image-", "-image", "video", "audio", "music", "realtime",
+        "transcribe", "moderation", "aqa"
+    )
+
+    /**
+     * Strictly excludes non-chat models (lyria, tts, embedding, whisper, veo, imagen, video, audio, music, etc.).
+     */
+    fun isChatCapableModel(modelId: String): Boolean {
+        val id = modelId.trim().lowercase(Locale.ROOT)
+        if (id.isBlank()) return false
+        return NON_CHAT_MODEL_SUBSTRINGS.none { id.contains(it) }
+    }
+
+    /**
+     * Lower score = higher priority. Proven fast chat/vision models rank first.
+     */
+    fun modelPriorityScore(modelId: String): Int {
+        val id = modelId.trim().lowercase(Locale.ROOT)
+        return when {
+            id.contains("gemma-4") -> 1
+            id.contains("gemini-2.5-flash") -> 2
+            id.contains("gemini-2.0-flash") -> 3
+            id.contains("gemini-1.5-flash") -> 4
+            id.contains("gemini") -> 5
+            id.contains("flash") -> 6
+            else -> 10
+        }
+    }
+
+    fun rankChatModels(models: List<DiscoveredModelItem>): List<DiscoveredModelItem> =
+        models.filter { isChatCapableModel(it.id) }.sortedBy { modelPriorityScore(it.id) }
+
     fun parseGoogleModelsList(jsonStr: String): List<DiscoveredModelItem> {
         val root = JSONObject(jsonStr)
         val arr = root.optJSONArray("models") ?: return emptyList()
@@ -232,6 +267,7 @@ object DirectLlmClient {
             val id = fullName.removePrefix("models/").trim()
             if (id.isBlank()) continue
             val display = obj.optString("displayName", id).ifBlank { id }
+            if (!isChatCapableModel(id)) continue
             out.add(
                 DiscoveredModelItem(
                     id = id,
@@ -244,7 +280,7 @@ object DirectLlmClient {
                 )
             )
         }
-        return out
+        return rankChatModels(out)
     }
 
     /**
@@ -261,7 +297,7 @@ object DirectLlmClient {
             val pricing = obj.optJSONObject("pricing")
             val promptPrice = pricing?.optString("prompt", "")?.trim() ?: ""
             val isFree = id.endsWith(":free") || promptPrice == "0" || promptPrice == "0.0"
-            if (!isFree) continue
+            if (!isFree || !isChatCapableModel(id)) continue
             out.add(
                 DiscoveredModelItem(
                     id = id,

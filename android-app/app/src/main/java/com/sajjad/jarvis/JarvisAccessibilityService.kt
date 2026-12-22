@@ -1949,4 +1949,55 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
         return firstEditable ?: firstSearchBox
     }
+
+    /**
+     * Suspend wrapper around API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt).
+     */
+    suspend fun captureScreenBase64Suspend(timeoutMs: Long = 3_500L): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            kotlinx.coroutines.suspendCancellableCoroutine<String?> { cont ->
+                captureScreenBase64 { b64 ->
+                    if (cont.isActive) cont.resumeWith(Result.success(b64))
+                }
+            }
+        }
+    }
+
+    fun doubleTapAt(x: Float, y: Float): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return runCatching {
+            val p1 = Path().apply { moveTo(x, y) }
+            val p2 = Path().apply { moveTo(x, y) }
+            val s1 = GestureDescription.StrokeDescription(p1, 0L, 45L)
+            val s2 = GestureDescription.StrokeDescription(p2, 110L, 45L)
+            val gd = GestureDescription.Builder().addStroke(s1).addStroke(s2).build()
+            dispatchGesture(gd, null, null)
+        }.getOrDefault(false)
+    }
+
+    fun longPressAt(x: Float, y: Float, durationMs: Long = 650L): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return runCatching {
+            val path = Path().apply { moveTo(x, y) }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(450L, 2_000L))
+            val gd = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gd, null, null)
+        }.getOrDefault(false)
+    }
+
+    fun drag(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 450L): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return runCatching {
+            val path = Path().apply {
+                moveTo(x1, y1)
+                lineTo(x2, y2)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 1_500L))
+            val gd = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gd, null, null)
+        }.getOrDefault(false)
+    }
+
+    fun performRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
 }

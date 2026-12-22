@@ -119,6 +119,12 @@ object ApiKeyPool {
         context?.let { persist(it) }
     }
 
+    @Synchronized
+    fun hasHealthyKey(context: Context? = null, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (context != null) loadIfNeeded(context)
+        return pool.any { it.isHealthy(nowMs) }
+    }
+
     /** Returns healthy keys ranked fastest-first (lowest avgLatencyMs). */
     @Synchronized
     fun getRankedHealthyKeys(

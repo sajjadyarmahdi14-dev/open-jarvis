@@ -1323,11 +1323,11 @@ private fun JarvisTopBar(
                     )
 
                 }
-                val host = ServerConfig.formatHeaderHostLabel(ServerConfig.isStandaloneMode(LocalContext.current), ServerConfig.isLegacyVpsEnabled(LocalContext.current), serverUrl)
-                val statusText = if (isServiceActive) "● Listening" else "● Ready"
+                val modeBadge = NetworkMonitor.formatModeBadge(NetworkMonitor.currentMode(LocalContext.current))
+                val isOnlineMode = modeBadge == NetworkMonitor.BADGE_ONLINE
                 Text(
-                    text = "$host  $statusText",
-                    color = TextSecondary,
+                    text = modeBadge,
+                    color = if (isOnlineMode) GreenActive else Color(0xFFFFB74D),
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
