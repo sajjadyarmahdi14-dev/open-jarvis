@@ -1664,6 +1664,9 @@ class JarvisAccessibilityService : AccessibilityService() {
         val (sw, sh) = getScreenDimensions()
         val tx = (x + jitterX).coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
         val ty = (y + jitterY).coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
+        try {
+            GhostCursorOverlay.showTap(this, tx, ty, useAccessibilityOverlay = true)
+        } catch (_: Throwable) {}
         val path = Path().apply { moveTo(tx, ty) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)

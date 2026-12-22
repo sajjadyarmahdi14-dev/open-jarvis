@@ -40,6 +40,9 @@ object LocalCommandRouter {
     fun route(context: Context, rawText: String): LocalRouteResult {
         val clean = rawText.trim()
         if (clean.isBlank()) return LocalRouteResult(handled = false)
+        if (SttHallucinationFilter.shouldDropTranscript(clean)) {
+            return LocalRouteResult(handled = true, category = "stt_hallucination_dropped", suppressFallbackSpeech = true)
+        }
 
         val isFa = NlpNormalizer.isPersian(clean)
         val lower = clean.lowercase(Locale.ROOT)

@@ -40,12 +40,13 @@ object ScreenSnapshotBuilder {
     ) {
         fun safeLabel(): String {
             if (isPassword) return ScreenControlEngine.PASSWORD_MASK
-            return when {
+            val rawLabel = when {
                 text.isNotBlank() -> text
                 contentDesc.isNotBlank() -> contentDesc
                 hint.isNotBlank() -> hint
                 else -> ""
             }
+            return SafetyGate.redactSensitiveData(rawLabel)
         }
 
         fun toCompactLine(): String {

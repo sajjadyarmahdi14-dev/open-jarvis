@@ -60,9 +60,11 @@ class BargeInController(
             Regex("""(?:جارویس|ای جارویس|هی جارویس|جرویس)""")
         )
 
+        const val MIN_CONSECUTIVE_SPEECH_FRAMES = 3
+
         private val STOP_INTERRUPT_PATTERNS = listOf(
             Regex("""\b(?:stop|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind)\b"""),
-            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|صبر کن|لغو کن)""")
+            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن)""")
         )
 
         fun thresholdForOutput(headphonesConnected: Boolean): BargeInThreshold {
@@ -132,5 +134,40 @@ class BargeInController(
             cancelStreamJob = cancelStreamJob,
             clearPrefetchQueue = clearPrefetchQueue
         )
+    }
+
+    @Volatile
+    private var consecutiveSpeechFrames: Int = 0
+
+    /**
+     * Resets the consecutive-frame energy gate counter.
+     */
+    fun resetEnergyGate() {
+        consecutiveSpeechFrames = 0
+    }
+
+    /**
+     * Returns true only after >= MIN_CONSECUTIVE_SPEECH_FRAMES (3) consecutive speech frames.
+     * Prevents single coughs, clicks, or speaker bumps from aborting playback.
+     */
+    fun evaluateEnergyFrame(isSpeechFrame: Boolean): Boolean {
+        if (isSpeechFrame) {
+            consecutiveSpeechFrames += 1
+            return consecutiveSpeechFrames >= MIN_CONSECUTIVE_SPEECH_FRAMES
+        }
+        consecutiveSpeechFrames = 0
+        return false
+    }
+
+    /**
+     * Combined gate: explicit EN/FA stop or wake phrases bypass the 3-frame wait immediately;
+     * raw energy/VAD frames require 3 consecutive speech frames.
+     */
+    fun shouldTriggerBargeIn(transcript: String?, isSpeechFrame: Boolean): Boolean {
+        if (!transcript.isNullOrBlank() && isInstantInterruptPhrase(transcript)) {
+            consecutiveSpeechFrames = 0
+            return true
+        }
+        return evaluateEnergyFrame(isSpeechFrame)
     }
 }

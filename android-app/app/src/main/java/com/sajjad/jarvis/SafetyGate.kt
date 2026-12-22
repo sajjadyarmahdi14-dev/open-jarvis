@@ -156,4 +156,71 @@ object SafetyGate {
             "This action is sensitive ($ruleLabel). Please confirm verbally before I proceed."
         }
     }
+
+    const val REDACTED_PLACEHOLDER = "[hidden]"
+
+    private val SECRET_TOKEN_PATTERNS = listOf(
+        Regex("""-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"""),
+        Regex("""\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}"""),
+        Regex("""\bnvapi-[A-Za-z0-9_-]{20,}"""),
+        Regex("""\bAIza[0-9A-Za-z_-]{30,}"""),
+        Regex("""\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}"""),
+        Regex("""\bAKIA[0-9A-Z]{16}\b"""),
+        Regex("""\bxox[abpr]-[A-Za-z0-9-]{10,}"""),
+        Regex("""\b\d{8,10}:AA[A-Za-z0-9_-]{30,}"""),
+        Regex("""\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}""")
+    )
+
+    private val LABELED_SECRET_RE = Regex(
+        """(?i)(?:\b(?:password|passcode|passwd|pwd|pin|cvv|cvc|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)\b|(?:رمز\s*عبور|رمز|کد\s*تایید|کد\s*تأیید|کد\s*امنیتی|پین))(\s*(?:is|است|:|=|-)\s*)(\S+)"""
+    )
+
+    private val OTP_CODE_RE = Regex(
+        """(?i)(?:\b(?:otp|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation|code)\b|(?:کد\s*تایید|کد\s*تأیید|کد\s*ورود|کد\s*امنیتی|رمز\s*یکبار\s*مصرف))([^.\n\d]{0,36}?)\b(\d{4,8})\b"""
+    )
+
+    private val CARD_CANDIDATE_RE = Regex("""\b(?:\d[ -]?){13,19}\b""")
+
+    /** Pure-JVM Luhn checksum validation for credit/debit card detection. */
+    fun passesLuhn(rawDigits: String): Boolean {
+        val digits = rawDigits.filter { it.isDigit() }
+        if (digits.length !in 13..19) return false
+        var sum = 0
+        var alternate = false
+        for (i in digits.length - 1 downTo 0) {
+            var n = digits[i] - '0'
+            if (alternate) {
+                n *= 2
+                if (n > 9) n -= 9
+            }
+            sum += n
+            alternate = !alternate
+        }
+        return sum % 10 == 0
+    }
+
+    /**
+     * Redacts API keys, private keys, JWTs, bot tokens, labeled secrets (EN/FA),
+     * OTP codes (4-8 digits), and valid Luhn credit card numbers before sending
+     * any screen snapshot or clipboard text to cloud LLMs.
+     */
+    fun redactSensitiveData(raw: String): String {
+        if (raw.isBlank()) return raw
+        var out = raw
+        for (re in SECRET_TOKEN_PATTERNS) {
+            out = out.replace(re, REDACTED_PLACEHOLDER)
+        }
+        out = out.replace(LABELED_SECRET_RE) { mr ->
+            val labelEnd = mr.value.substring(0, mr.value.indexOf(mr.groupValues[1]) + mr.groupValues[1].length)
+            "$labelEnd$REDACTED_PLACEHOLDER"
+        }
+        out = out.replace(OTP_CODE_RE) { mr ->
+            val prefixLen = mr.value.lastIndexOf(mr.groupValues[2])
+            if (prefixLen >= 0) mr.value.substring(0, prefixLen) + REDACTED_PLACEHOLDER else REDACTED_PLACEHOLDER
+        }
+        out = out.replace(CARD_CANDIDATE_RE) { mr ->
+            if (passesLuhn(mr.value)) REDACTED_PLACEHOLDER else mr.value
+        }
+        return out
+    }
 }

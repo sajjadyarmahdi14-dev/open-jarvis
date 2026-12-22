@@ -355,6 +355,35 @@ object ServerConfig {
     }
 
     /**
+     * Returns all configured BYOK provider configs ordered with the active provider first,
+     * enabling automatic failover on HTTP 429, 5xx, or timeout (zero VPS dependency).
+     */
+    fun loadFailoverConfigs(context: Context): List<DirectLlmClient.LlmConfig> {
+        val active = loadDirectLlmConfig(context)
+        val tz = getTimezoneId(context)
+        val allProviders = listOf(
+            DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO,
+            DirectLlmClient.PROVIDER_OPENROUTER,
+            DirectLlmClient.PROVIDER_CUSTOM_OPENAI
+        )
+        val backups = allProviders
+            .filter { it != active.provider }
+            .mapNotNull { prov ->
+                val key = getApiKeyForProvider(context, prov)
+                val base = if (prov == DirectLlmClient.PROVIDER_CUSTOM_OPENAI) getCustomBaseUrl(context) else ""
+                val usable = if (prov == DirectLlmClient.PROVIDER_CUSTOM_OPENAI) base.isNotBlank() else key.isNotBlank()
+                if (!usable) null else DirectLlmClient.LlmConfig(
+                    provider = prov,
+                    apiKey = key,
+                    model = getModelForProvider(context, prov),
+                    customBaseUrl = base,
+                    timezoneId = tz
+                )
+            }
+        return DirectLlmClient.buildFailoverChain(active, backups)
+    }
+
+    /**
      * Pure-JVM testable normalization + one-time legacy IP migration helper.
      */
     fun migrateOrNormalizeServerUrl(rawUrl: String?, migratedBefore: Boolean): Pair<String, Boolean> {

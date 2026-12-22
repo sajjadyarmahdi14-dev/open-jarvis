@@ -588,6 +588,70 @@ object DirectLlmClient {
      * by a text-only model, automatically and silently retries in Text-Only UI-Tree Mode
      * (logging the exact HTTP status / exception message to Log.w).
      */
+    /**
+     * Pure-JVM check: true when a failure warrants automatic failover to the next
+     * configured provider/model (HTTP 429, 5xx, timeout, or transient network error).
+     */
+    fun isRetryableFailoverError(httpCode: Int, errorMessage: String?): Boolean {
+        if (errorMessage == "Cancelled.") return false
+        if (httpCode == 429 || httpCode in 500..599) return true
+        val msg = errorMessage?.lowercase(Locale.ROOT).orEmpty()
+        return msg.contains("timeout") ||
+            msg.contains("timed out") ||
+            msg.contains("rate limit") ||
+            msg.contains("overloaded") ||
+            msg.contains("connection") ||
+            msg.contains("unreachable") ||
+            msg.contains("unable to resolve host")
+    }
+
+    /**
+     * Pure-JVM builder returning a deduplicated failover chain with primary first.
+     */
+    fun buildFailoverChain(primary: LlmConfig, backups: List<LlmConfig>): List<LlmConfig> {
+        val seen = mutableSetOf<Pair<String, String>>()
+        val chain = mutableListOf<LlmConfig>()
+        for (cfg in listOf(primary) + backups) {
+            val key = cfg.provider.trim().lowercase(Locale.ROOT) to cfg.model.trim().lowercase(Locale.ROOT)
+            if (seen.add(key)) {
+                chain.add(cfg)
+            }
+        }
+        return chain
+    }
+
+    /**
+     * Runs completeVisionJson across the configured provider/model failover chain.
+     * Moves to the next configured provider automatically on HTTP 429, 5xx, or timeout.
+     */
+    fun completeVisionJsonWithFailover(
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        primary: LlmConfig,
+        backups: List<LlmConfig> = emptyList(),
+        allowTextOnlyFallback: Boolean = true
+    ): LlmResult {
+        val chain = buildFailoverChain(primary, backups)
+        var lastResult = LlmResult(ok = false, provider = primary.provider, model = primary.model, errorMessage = "No provider configured.")
+        val attemptsSummary = mutableListOf<String>()
+        for ((idx, cfg) in chain.withIndex()) {
+            val res = completeVisionJson(prompt, screenshotBase64Jpeg, cfg, allowTextOnlyFallback)
+            if (res.ok) return res
+            lastResult = res
+            attemptsSummary.add("${cfg.provider}/${cfg.model}: HTTP ${res.httpCode}")
+            if (idx < chain.lastIndex && isRetryableFailoverError(res.httpCode, res.errorMessage)) {
+                logWarn("Failover triggered from ${cfg.provider}/${cfg.model} (${res.httpCode}: ${res.errorMessage}); trying next provider.")
+                continue
+            }
+            break
+        }
+        return if (attemptsSummary.size > 1) {
+            lastResult.copy(errorMessage = "${lastResult.errorMessage ?: "Failed"} (tried: ${attemptsSummary.joinToString(" -> ")})")
+        } else {
+            lastResult
+        }
+    }
+
     fun completeVisionJson(
         prompt: String,
         screenshotBase64Jpeg: String?,

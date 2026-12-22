@@ -17,6 +17,7 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 data class AppEntry(
@@ -449,6 +450,11 @@ object AppLauncher {
             }
 
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            applyFreshSearchIdentifier(launchIntent)
+            if (!validateComponentLaunchable(context, launchIntent, entry.packageName)) {
+                Log.w(TAG, "Component failed launch safety revalidation: ${entry.packageName}")
+                return false
+            }
 
             // Android 14+ (SDK 34) Background Activity Start Guarantee
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -598,6 +604,33 @@ object AppLauncher {
             sb.toString()
         } catch (e: Exception) {
             "[]"
+        }
+    }
+
+    /**
+     * Re-verifies that the target activity component is enabled, exported, and requires no
+     * restricted permission before launching (Freedive-inspired safety check).
+     */
+    fun validateComponentLaunchable(context: Context, intent: Intent, expectedPackage: String): Boolean {
+        return try {
+            val info = context.packageManager.resolveActivity(intent, 0)?.activityInfo ?: return true
+            val pkgMatches = expectedPackage.isBlank() || info.packageName == expectedPackage
+            pkgMatches && info.enabled && info.exported && info.permission.isNullOrEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Assigns a fresh UUID identifier to search intents (Android 10+/API 29+) so Android
+     * does not silently drop query extras when reusing an existing task.
+     */
+    fun applyFreshSearchIdentifier(intent: Intent) {
+        val action = intent.action
+        if (action == Intent.ACTION_SEARCH || action == Intent.ACTION_WEB_SEARCH) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                intent.identifier = UUID.randomUUID().toString()
+            }
         }
     }
 }
