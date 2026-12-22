@@ -110,10 +110,16 @@ object UnifiedAgentBrain {
         if (raw.isBlank()) return ""
         var clean = DirectLlmClient.stripThinkingTags(raw)
         clean = RAW_BRACKET_ACTION_RE.replace(clean, " ")
+        clean = UNCLOSED_ACTION_TAG_RE.replace(clean, " ")
         clean = GENERIC_UPPER_TAG_RE.replace(clean, " ")
         clean = clean.replace(Regex("""\s{2,}"""), " ").trim()
         return clean
     }
+
+    private val UNCLOSED_ACTION_TAG_RE = Regex(
+        """\[\s*(?:ACTION|CMD|TOOL|CALL|SYSTEM|OPEN_?CAMERA|OPEN_?APP|OPEN_?URL|TAP|TYPE|SWIPE|SCROLL)\b[^\]]*$""",
+        RegexOption.IGNORE_CASE
+    )
 
     /**
      * Parses a structured JSON response from the LLM:
@@ -593,6 +599,8 @@ object UnifiedAgentBrain {
                 null
             }
 
+            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "Thinking...")
+
             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
             val ranked = ApiKeyPool.getRankedHealthyKeys()
@@ -707,7 +715,16 @@ object UnifiedAgentBrain {
         val rect = Rect()
         found.getBoundsInScreen(rect)
         if (!rect.isEmpty) {
-            GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
+            val cx = rect.centerX().toFloat()
+            val cy = rect.centerY().toFloat()
+            StickerPilotOverlay.glideTo(
+                context,
+                cx,
+                cy,
+                StickerPilotOverlay.BuddyState.TAPPING,
+                "Tapping ${rawLabel.trim().take(16)}"
+            )
+            GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
         }
         return if (found.isClickable) {
             found.performAction(AccessibilityNodeInfo.ACTION_CLICK)

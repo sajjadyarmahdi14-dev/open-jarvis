@@ -31,7 +31,7 @@ class V500Phase1Test {
     fun dynamicIsland_resolvesAllStatesAndWidths() {
         val idle = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.IDLE)
         assertEquals("", idle.caption)
-        assertEquals(84f, idle.targetWidthDp, 0.01f)
+        assertEquals(44f, idle.targetWidthDp, 0.01f)
         assertNull(idle.autoCollapseMs)
 
         val listeningEn = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.LISTENING, isFa = false)

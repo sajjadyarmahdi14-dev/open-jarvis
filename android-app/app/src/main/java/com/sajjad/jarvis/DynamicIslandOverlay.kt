@@ -64,9 +64,10 @@ object DynamicIslandOverlay {
             IslandState.DONE -> if (isFa) "انجام شد" else "Done"
             IslandState.ERROR -> if (isFa) "خطا رخ داد" else "Something went wrong"
         }
-        val cleanCaption = rawCaption.trim().ifBlank { defaultCaption }.take(34)
+        val sanitizedCaption = UnifiedAgentBrain.stripRawActionTags(rawCaption)
+        val cleanCaption = sanitizedCaption.trim().ifBlank { defaultCaption }.take(34)
         val widthDp = when (state) {
-            IslandState.IDLE -> 84f
+            IslandState.IDLE -> 44f
             IslandState.LISTENING -> 212f
             IslandState.WORKING -> 236f
             IslandState.SPEAKING -> 196f
@@ -137,7 +138,7 @@ object DynamicIslandOverlay {
                         PixelFormat.TRANSLUCENT
                     ).apply {
                         gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                        y = dp(appCtx, 8f).roundToInt()
+                        y = dp(appCtx, 4f).roundToInt()
                     }
                     created.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     wm.addView(created, lp)
@@ -282,15 +283,22 @@ object DynamicIslandOverlay {
             val r = (h - pad * 2f) / 2f
 
             pillRect.set(pad, pad, w - pad, h - pad)
+            if (snapshot.state == IslandState.IDLE) {
+                pillPaint.color = Color.argb(120, 11, 14, 20)
+                borderPaint.color = Color.argb(45, 56, 189, 248)
+            } else {
+                pillPaint.color = Color.argb(236, 11, 14, 20)
+                borderPaint.color = Color.argb(95, 56, 189, 248)
+            }
             canvas.drawRoundRect(pillRect, r, r, pillPaint)
             canvas.drawRoundRect(pillRect, r, r, borderPaint)
 
             val cy = h / 2f
             when (snapshot.state) {
                 IslandState.IDLE -> {
-                    val pulse = 0.7f + 0.3f * abs(sin(phase * Math.PI)).toFloat()
-                    accentPaint.color = Color.argb((pulse * 220).roundToInt(), 34, 211, 238)
-                    canvas.drawCircle(w / 2f, cy, (4.2f + pulse * 1.4f) * density, accentPaint)
+                    val pulse = 0.65f + 0.35f * abs(sin(phase * Math.PI)).toFloat()
+                    accentPaint.color = Color.argb((pulse * 170).roundToInt(), 34, 211, 238)
+                    canvas.drawCircle(w / 2f, cy, (3.0f + pulse * 0.9f) * density, accentPaint)
                 }
                 IslandState.LISTENING -> {
                     accentPaint.color = Color.rgb(34, 211, 238)

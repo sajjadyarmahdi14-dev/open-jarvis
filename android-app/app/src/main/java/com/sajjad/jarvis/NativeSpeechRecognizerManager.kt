@@ -82,11 +82,26 @@ class NativeSpeechRecognizerManager(
         const val INITIAL_BACKOFF_MS = 300L
         const val MAX_BACKOFF_MS = 4_000L
         const val MAX_FOLLOW_UP_LISTENS = 1
-        // v4.0.0 Patient end-of-speech silence tolerance (never cuts off mid-sentence)
-        const val DEFAULT_COMPLETE_SILENCE_MS = 3000L
-        const val PERSIAN_COMPLETE_SILENCE_MS = 3000L
-        const val POSSIBLY_COMPLETE_SILENCE_MS = 2500L
-        const val MIN_SPEECH_LENGTH_MS = 1500L
+        // v6.5.0 Patient end-of-speech silence tolerance for long multi-clause commands
+        const val DEFAULT_COMPLETE_SILENCE_MS = 3500L
+        const val PERSIAN_COMPLETE_SILENCE_MS = 3500L
+        const val POSSIBLY_COMPLETE_SILENCE_MS = 3000L
+        const val MIN_SPEECH_LENGTH_MS = 2000L
+
+        /**
+         * Preserves earlier spoken clauses when Android resets partial recognition buffers mid-sentence.
+         */
+        fun accumulatePartialTranscript(previous: String, incoming: String): String {
+            val prev = previous.trim()
+            val next = incoming.trim()
+            if (next.isBlank()) return prev
+            if (prev.isBlank()) return next
+            val prevLow = prev.lowercase(Locale.ROOT)
+            val nextLow = next.lowercase(Locale.ROOT)
+            if (nextLow.startsWith(prevLow) || nextLow.contains(prevLow)) return next
+            if (prevLow.startsWith(nextLow)) return prev
+            return if (prev.length >= 12 && next.length < prev.length / 2) "$prev $next" else next
+        }
 
         fun resolveSilenceLengthMs(languageCode: String): Long {
             val lang = languageCode.trim().lowercase(Locale.ROOT)
@@ -360,8 +375,8 @@ class NativeSpeechRecognizerManager(
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val text = matches?.firstOrNull()?.trim().orEmpty()
             if (text.isBlank()) return
-            lastPartialTranscript = text
-            onPartialTranscript?.invoke(text)
+            lastPartialTranscript = accumulatePartialTranscript(lastPartialTranscript, text)
+            onPartialTranscript?.invoke(lastPartialTranscript)
 
             // Instant barge-in if speaking when wake word or stop phrase appears in partial transcript
             if (isSpeakingProvider() && BargeInController.isInstantInterruptPhrase(text)) {

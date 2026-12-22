@@ -1163,8 +1163,25 @@ class JarvisVoiceService : Service() {
                     updateNotification("Processing speech: $transcript")
 
                     // -------------------------------------------------------------
-                    // Check Zero-Token LocalCommandRouter FIRST on Dispatchers.IO!
+                    // v6.5.0 Strict Dual-Mode Routing:
+                    // - ONLINE: NEVER hijack via LocalCommandRouter or legacy [ACTION:...] chat stream!
+                    //   Route EVERY utterance straight into UnifiedAgentBrain.runAutonomousGoalLoop.
+                    // - OFFLINE: fall back to LocalCommandRouter only.
                     // -------------------------------------------------------------
+                    if (BargeInController.isExplicitStopPhrase(transcript)) {
+                        emitCommandTrace(transcript, "STOP", SystemClock.elapsedRealtime() - turnStartMs)
+                        executeAtomicBargeIn(isFa = isFa)
+                        return@withTimeout
+                    }
+                    val activeRoutingMode = NetworkMonitor.currentMode(applicationContext)
+                    if (activeRoutingMode == NetworkMonitor.RoutingMode.ONLINE_AI_ONLY) {
+                        emitCommandTrace(transcript, "AGENT", SystemClock.elapsedRealtime() - turnStartMs)
+                        Log.i(TAG, "ONLINE mode: bypassing LocalCommandRouter & legacy chat stream -> UnifiedAgentBrain for '$transcript'")
+                        handleStandaloneCommand(transcript)
+                        return@withTimeout
+                    }
+
+                    // OFFLINE_LOCAL fallback ONLY
                     val localResult = withContext(Dispatchers.IO) {
                         LocalCommandRouter.route(applicationContext, transcript)
                     }
@@ -2910,6 +2927,8 @@ class JarvisVoiceService : Service() {
         // Strip raw URLs
         clean = clean.replace(Regex("https?://\\S+"), "")
         clean = clean.replace(Regex("www\\.\\S+"), "")
+        // v6.5.0: Defensively strip any raw [ACTION:...] or internal bracket tags before TTS
+        clean = UnifiedAgentBrain.stripRawActionTags(clean)
         // Strip markdown formatting (*, #, `, ~, _)
         clean = clean.replace(Regex("[*_#~]"), "")
         return clean.trim()
@@ -3088,32 +3107,34 @@ class JarvisVoiceService : Service() {
     }
 
     fun speakBritish(text: String, onFinished: (() -> Unit)? = null) {
-        val clean = UtteranceStitcher.sanitizeLiteralText(text)
+        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
+        val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
         if (clean.isNotBlank()) {
             lastSpokenText = clean
         }
-        if (text.isBlank()) {
+        if (sanitized.isBlank()) {
             isProcessing = false
             acousticState = AcousticState.IDLE
             onFinished?.invoke()
             return
         }
-        enqueueSpeech(text, onFinished)
+        enqueueSpeech(sanitized, onFinished)
     }
 
     fun speakWithLanguage(text: String, languageHint: String?, onFinished: (() -> Unit)? = null) {
-        val clean = UtteranceStitcher.sanitizeLiteralText(text)
+        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
+        val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
         if (clean.isNotBlank()) {
             lastSpokenText = clean
         }
-        if (text.isBlank()) {
+        if (sanitized.isBlank()) {
             isProcessing = false
             acousticState = AcousticState.IDLE
             onFinished?.invoke()
             return
         }
         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.SPEAKING, isFa = languageHint == "fa")
-        enqueueSpeech(text, onFinished, languageHint)
+        enqueueSpeech(sanitized, onFinished, languageHint)
     }
 
     private fun stopCurrentPlayback() {
@@ -3612,6 +3633,12 @@ class JarvisVoiceService : Service() {
             },
             onInterruptCue = { cue ->
                 if (BargeInController.isExplicitStopPhrase(cue)) {
+                    activeTurnJob?.cancel()
+                    activeTurnJob = null
+                    isProcessingUserTurn.set(false)
+                    isCommandInFlight.set(false)
+                    isProcessing = false
+                    proVoiceEngine?.notifyProcessing(false)
                     executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
                     runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
                 }
@@ -3661,43 +3688,79 @@ class JarvisVoiceService : Service() {
         }
 
         // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
-        scope.launch(Dispatchers.IO) {
-            DynamicIslandOverlay.show(
-                applicationContext,
-                DynamicIslandOverlay.IslandState.WORKING,
-                if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
-                isFa
-            )
-            UnifiedAgentBrain.runAutonomousGoalLoop(
-                context = applicationContext,
-                goal = clean,
-                maxSteps = UnifiedAgentBrain.MAX_STEPS,
-                onNetworkDrop = { _ ->
-                    // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
-                    val fallback = LocalCommandRouter.route(applicationContext, clean)
-                    val fbReply = if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
-                        fallback.spokenFeedback
-                    } else {
-                        if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
-                    }
-                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
-                    broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
-                    enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
-                }
-            ) { progressReply, step, isDone ->
-                val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
-                if (cleanReply.isNotBlank()) {
-                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
-                    enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
-                }
+        activeTurnJob?.cancel()
+        val agentJob = scope.launch(Dispatchers.IO) {
+            isProcessingUserTurn.set(true)
+            isCommandInFlight.set(true)
+            isProcessing = true
+            try {
                 DynamicIslandOverlay.show(
                     applicationContext,
-                    if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
-                    cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
+                    DynamicIslandOverlay.IslandState.WORKING,
+                    if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
                     isFa
                 )
+                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
+                withTimeout(60_000L) {
+                    UnifiedAgentBrain.runAutonomousGoalLoop(
+                        context = applicationContext,
+                        goal = clean,
+                        maxSteps = UnifiedAgentBrain.MAX_STEPS,
+                        onNetworkDrop = { _ ->
+                            // Mid-flight network drop: graceful single-command fallback to LocalCommandRouter
+                            val fallback = LocalCommandRouter.route(applicationContext, clean)
+                            val fbReply = UnifiedAgentBrain.stripRawActionTags(
+                                if (fallback.handled && !fallback.spokenFeedback.isNullOrBlank()) {
+                                    fallback.spokenFeedback
+                                } else {
+                                    if (isFa) "ارتباط اینترنت قطع شد — حالت آفلاین فعال شد." else "Connection dropped — switched to offline local mode."
+                                }
+                            )
+                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, NetworkMonitor.BADGE_OFFLINE, isFa)
+                            broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
+                            enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
+                        }
+                    ) { progressReply, step, isDone ->
+                        val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
+                        if (cleanReply.isNotBlank()) {
+                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
+                            enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+                        }
+                        DynamicIslandOverlay.show(
+                            applicationContext,
+                            if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
+                            cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
+                            isFa
+                        )
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                val msg = if (isFa) "زمان انجام دستور تمام شد قربان." else "That took too long, sir. Ready for your next command."
+                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Timed out")
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Timed out", isFa)
+                broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
+                enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                Log.i(TAG, "Standalone agent turn cancelled cleanly for '$clean'")
+            } catch (e: Exception) {
+                val msg = UnifiedAgentBrain.stripRawActionTags(
+                    e.message?.take(60) ?: if (isFa) "خطایی رخ داد قربان." else "Something went wrong, sir."
+                )
+                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Error")
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Error", isFa)
+                broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
+                enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+            } finally {
+                isProcessingUserTurn.set(false)
+                isCommandInFlight.set(false)
+                isProcessing = false
+                proVoiceEngine?.notifyProcessing(false)
+                if (activeTurnJob === coroutineContext[Job]) {
+                    activeTurnJob = null
+                }
             }
         }
+        activeTurnJob = agentJob
     }
 
     /**

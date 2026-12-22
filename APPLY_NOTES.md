@@ -1,19 +1,21 @@
-# OpenJarvis v6.4.0 — Visible Sticker Pilot & Fixed Connection Test
+# OpenJarvis v6.5.0 — Real Voice Routing, Tag Sanitization & Patient Mic
 
-- Branch: `feat/v6.4.0-sticker-pilot`
-- Commit: `06ffdf46`
-- Base: `929c6fbe` (`v6.3.0`)
-- App Version: `versionCode = 66`, `versionName = "6.4.0"`
+Branch: `feat/v6.5.0-real-voice-routing-fix`
+Base commit: `06ffdf46` (OpenJarvis v6.4.0, versionCode 66)
+Version: `6.5.0` (`versionCode = 67`)
 
-## Apply on top of `929c6fbe`
+## Apply on top of v6.4.0 (`06ffdf46`)
 ```bash
-git checkout 929c6fbe
-git checkout -b feat/v6.4.0-sticker-pilot
-git apply --binary OpenJarvis-v6.4.0-StickerPilot.patch
+git apply --check OpenJarvis-v6.5.0-RealFix.patch
+git apply OpenJarvis-v6.5.0-RealFix.patch
 ```
 
-## What Changed in v6.4.0
-1. **Fixed `⚡ Test AI Connection` Result Display (`MainActivity.kt`, `DirectLlmClient.kt`)**: Added persistent result card directly underneath the button showing `OK 200`, `COOLDOWN 429`, `ERROR 401/403/404`, or `OFFLINE`, plus exact provider, model, latency ms, short reply/raw error, and `Fallback ready: <provider> · <model>` when another healthy key exists in `ApiKeyPool`.
-2. **Visible Expressive Floating Sticker Buddy (`StickerPilotOverlay.kt`, `JarvisHubSheet.kt`, `JarvisVoiceService.kt`)**: Pure-Canvas mascot (`Paint.Cap.ROUND` only, `IMPORTANT_FOR_ACCESSIBILITY_NO`) with expressive animated eyes/mouth/antenna, curved Bezier arc gliding, impact ripple, compact live speech bubble, drag-to-move, tap-to-act callback, and `Sticker Pilot: Visible` toggle (default ON).
-3. **Narration & Submit Flow (`UnifiedAgentBrain.kt`)**: Wired `LOOKING`/`THINKING`/`TAPPING`/`TYPING`/`SCROLLING`/`DONE`/`429 -> Switching key` updates into `StickerPilotOverlay`, and added `submit`/`enter` support on `type` actions.
-4. **Tests (`V640StickerPilotTest.kt`)**: Pure-JVM tests for bubble formatting, Bezier arc curve, connection test summary formatting + fallback label, and `type` + `press_enter` parsing.
+## Included Files (8)
+- `android-app/app/build.gradle.kts`
+- `android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt`
+- `android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt`
+- `android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt`
+- `android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt`
+- `android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt`
+- `android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt`
+- `android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt`
