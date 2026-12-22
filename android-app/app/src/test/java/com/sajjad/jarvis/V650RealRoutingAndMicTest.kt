@@ -43,7 +43,7 @@ class V650RealRoutingAndMicTest {
     @Test
     fun onlineRoutingMode_bypassesLocalShortcutsForAllUtterances() {
         assertEquals(
-            NetworkMonitor.RoutingMode.ONLINE_AI_ONLY,
+            NetworkMonitor.RoutingMode.ONLINE_AI,
             NetworkMonitor.resolveRoutingMode(hasValidatedInternet = true, hasHealthyApiKey = true)
         )
         assertEquals(

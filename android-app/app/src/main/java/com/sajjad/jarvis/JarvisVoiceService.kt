@@ -1174,7 +1174,7 @@ class JarvisVoiceService : Service() {
                         return@withTimeout
                     }
                     val activeRoutingMode = NetworkMonitor.currentMode(applicationContext)
-                    if (activeRoutingMode == NetworkMonitor.RoutingMode.ONLINE_AI_ONLY) {
+                    if (activeRoutingMode == NetworkMonitor.RoutingMode.ONLINE_AI) {
                         emitCommandTrace(transcript, "AGENT", SystemClock.elapsedRealtime() - turnStartMs)
                         Log.i(TAG, "ONLINE mode: bypassing LocalCommandRouter & legacy chat stream -> UnifiedAgentBrain for '$transcript'")
                         handleStandaloneCommand(transcript)

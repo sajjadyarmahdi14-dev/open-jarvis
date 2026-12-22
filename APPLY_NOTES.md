@@ -1,13 +1,17 @@
-# OpenJarvis v6.5.0 — Real Voice Routing, Tag Sanitization & Patient Mic
+# OpenJarvis v6.5.0 (RealFix v2)
 
 Branch: `feat/v6.5.0-real-voice-routing-fix`
+Commit: `19acd439`
 Base commit: `06ffdf46` (OpenJarvis v6.4.0, versionCode 66)
 Version: `6.5.0` (`versionCode = 67`)
 
+## Fix in v2
+- Replaced `NetworkMonitor.RoutingMode.ONLINE_AI_ONLY` with `NetworkMonitor.RoutingMode.ONLINE_AI` in `JarvisVoiceService.kt:1177` and `V650RealRoutingAndMicTest.kt:46`.
+
 ## Apply on top of v6.4.0 (`06ffdf46`)
 ```bash
-git apply --check OpenJarvis-v6.5.0-RealFix.patch
-git apply OpenJarvis-v6.5.0-RealFix.patch
+git apply --check OpenJarvis-v6.5.0-RealFix-v2.patch
+git apply OpenJarvis-v6.5.0-RealFix-v2.patch
 ```
 
 ## Included Files (8)
