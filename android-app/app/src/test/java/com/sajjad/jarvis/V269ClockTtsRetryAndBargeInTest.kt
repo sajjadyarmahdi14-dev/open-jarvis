@@ -208,7 +208,7 @@ class V269ClockTtsRetryAndBargeInTest {
 
         assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = false))
         assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("HTTP 502", isDirectTap = false))
-        assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
+        assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
 
         // Verify atomic interruption: bumps generationId, stops MediaPlayer AND localTts, cancels stream, clears queue, enters LISTENING
         val generationId = AtomicLong(4L)

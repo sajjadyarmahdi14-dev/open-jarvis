@@ -51,7 +51,18 @@ object LocalCommandRouter {
         val clean = text.trim()
         if (clean.isBlank()) return false
         val low = clean.lowercase(Locale.ROOT)
-        // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
+        // Pure clock / time / date queries stay atomic zero-LLM when no multi-step action verb is present
+        val isClockOrDateQuery = Regex("""\b(?:time|clock|date)\b""", RegexOption.IGNORE_CASE).containsMatchIn(low) ||
+            clean.contains("ساعت") || clean.contains("تاریخ")
+        val hasActionVerb = Regex(
+            """\b(?:open|swipe|scroll|tap|click|press|type|write|send|message|email|play|search|camera|alarm|timer|and|then)\b""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(low) || listOf("باز کن", "سوایپ", "اسکرول", "تایپ", "بفرست", "پیام", "دوربین", " و ").any { " $clean ".contains(it) }
+        if (isClockOrDateQuery && !hasActionVerb) {
+            return false
+        }
+
+                // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
         val hasCamera = low.contains("camera") || low.contains("دوربین")
         if (hasCamera && CAMERA_GOAL_MODIFIERS.any { low.contains(it) }) {
             return true

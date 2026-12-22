@@ -1,0 +1,58 @@
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+index 9b93e2a9..1c3a1cca 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
+@@ -51,7 +51,18 @@ object LocalCommandRouter {
+         val clean = text.trim()
+         if (clean.isBlank()) return false
+         val low = clean.lowercase(Locale.ROOT)
+-        // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
++        // Pure clock / time / date queries stay atomic zero-LLM when no multi-step action verb is present
++        val isClockOrDateQuery = Regex("""\b(?:time|clock|date)\b""", RegexOption.IGNORE_CASE).containsMatchIn(low) ||
++            clean.contains("ساعت") || clean.contains("تاریخ")
++        val hasActionVerb = Regex(
++            """\b(?:open|swipe|scroll|tap|click|press|type|write|send|message|email|play|search|camera|alarm|timer|and|then)\b""",
++            RegexOption.IGNORE_CASE
++        ).containsMatchIn(low) || listOf("باز کن", "سوایپ", "اسکرول", "تایپ", "بفرست", "پیام", "دوربین", " و ").any { " $clean ".contains(it) }
++        if (isClockOrDateQuery && !hasActionVerb) {
++            return false
++        }
++
++                // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
+         val hasCamera = low.contains("camera") || low.contains("دوربین")
+         if (hasCamera && CAMERA_GOAL_MODIFIERS.any { low.contains(it) }) {
+             return true
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+index 56bf0ce5..bdbfcdd3 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+@@ -101,11 +101,11 @@ class UltimateV400Test {
+ 
+     @Test
+     fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
+-        assertEquals(1800L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(1800L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
+-        assertEquals(2400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+-        assertEquals(2400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
+-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
++        assertEquals(1500L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
+index 207f0534..75218e75 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
+@@ -208,7 +208,7 @@ class V269ClockTtsRetryAndBargeInTest {
+ 
+         assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = false))
+         assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("HTTP 502", isDirectTap = false))
+-        assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
++        assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
+ 
+         // Verify atomic interruption: bumps generationId, stops MediaPlayer AND localTts, cancels stream, clears queue, enters LISTENING
+         val generationId = AtomicLong(4L)

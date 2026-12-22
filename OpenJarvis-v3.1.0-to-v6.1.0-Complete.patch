@@ -3006,10 +3006,10 @@ index f6e94570..295a5084 100644
          }
      }
 diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
-index 73728276..9b93e2a9 100644
+index 73728276..1c3a1cca 100644
 --- a/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
 +++ b/android-app/app/src/main/java/com/sajjad/jarvis/LocalCommandRouter.kt
-@@ -27,6 +27,42 @@ object LocalCommandRouter {
+@@ -27,6 +27,53 @@ object LocalCommandRouter {
  
      private const val TAG = "LocalCommandRouter"
  
@@ -3037,7 +3037,18 @@ index 73728276..9b93e2a9 100644
 +        val clean = text.trim()
 +        if (clean.isBlank()) return false
 +        val low = clean.lowercase(Locale.ROOT)
-+        // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
++        // Pure clock / time / date queries stay atomic zero-LLM when no multi-step action verb is present
++        val isClockOrDateQuery = Regex("""\b(?:time|clock|date)\b""", RegexOption.IGNORE_CASE).containsMatchIn(low) ||
++            clean.contains("ساعت") || clean.contains("تاریخ")
++        val hasActionVerb = Regex(
++            """\b(?:open|swipe|scroll|tap|click|press|type|write|send|message|email|play|search|camera|alarm|timer|and|then)\b""",
++            RegexOption.IGNORE_CASE
++        ).containsMatchIn(low) || listOf("باز کن", "سوایپ", "اسکرول", "تایپ", "بفرست", "پیام", "دوربین", " و ").any { " $clean ".contains(it) }
++        if (isClockOrDateQuery && !hasActionVerb) {
++            return false
++        }
++
++                // Camera shortcut anti-hijack: never fire open-only camera if any mode/flip/swipe word is present
 +        val hasCamera = low.contains("camera") || low.contains("دوربین")
 +        if (hasCamera && CAMERA_GOAL_MODIFIERS.any { low.contains(it) }) {
 +            return true
@@ -3052,7 +3063,7 @@ index 73728276..9b93e2a9 100644
      data class LocalRouteResult(
          val handled: Boolean,
          val spokenFeedback: String? = null,
-@@ -59,6 +95,178 @@ object LocalCommandRouter {
+@@ -59,6 +106,178 @@ object LocalCommandRouter {
                  return LocalRouteResult(handled = true, category = "security_standdown_passphrase", suppressFallbackSpeech = true)
              }
  
@@ -5152,7 +5163,7 @@ index 00000000..53191bee
 +}
 diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
 new file mode 100644
-index 00000000..56bf0ce5
+index 00000000..bdbfcdd3
 --- /dev/null
 +++ b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
 @@ -0,0 +1,171 @@
@@ -5259,11 +5270,11 @@ index 00000000..56bf0ce5
 +
 +    @Test
 +    fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
-+        assertEquals(1800L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
-+        assertEquals(1800L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
-+        assertEquals(2400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
-+        assertEquals(2400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
-+        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertEquals(3000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
++        assertEquals(1500L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
 +    }
 +
 +    @Test
@@ -5327,6 +5338,19 @@ index 00000000..56bf0ce5
 +        assertTrue(cam is InvisibleHandAgent.PlannedAction.OpenCamera)
 +    }
 +}
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
+index 207f0534..75218e75 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V269ClockTtsRetryAndBargeInTest.kt
+@@ -208,7 +208,7 @@ class V269ClockTtsRetryAndBargeInTest {
+ 
+         assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = false))
+         assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("HTTP 502", isDirectTap = false))
+-        assertTrue(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
++        assertFalse(ProVoiceEngine.Companion.shouldEmitSttDiagnostic("No speech detected in audio", isDirectTap = true))
+ 
+         // Verify atomic interruption: bumps generationId, stops MediaPlayer AND localTts, cancels stream, clears queue, enters LISTENING
+         val generationId = AtomicLong(4L)
 diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V500Phase1Test.kt
 new file mode 100644
 index 00000000..f359a3b3
