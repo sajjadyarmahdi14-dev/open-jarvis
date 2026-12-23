@@ -277,6 +277,11 @@ object UnifiedAgentBrain {
             }
         }
 
+        // Check exact single-clause OpenComments BEFORE FAST_COMPLEX_BLOCK_WORDS (which contains "open" / "باز")
+        if (low in setOf("open comments", "comments", "comment", "show comments", "view comments", "کامنت", "کامنتها", "کامنت‌ها", "نظرات", "باز کردن کامنت")) {
+            return FastAction.OpenComments
+        }
+
         // Reject complex multi-step commands for non-type fast actions
         if (tokens.any { it in FAST_COMPLEX_BLOCK_WORDS }) return null
         if (tokens.contains("and") || tokens.contains("و")) return null
