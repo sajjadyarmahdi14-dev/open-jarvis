@@ -144,7 +144,7 @@ object UnifiedAgentBrain {
 
     fun normalizeAppAlias(rawApp: String): String {
         val clean = rawApp.trim().replace(Regex("""[?!.,،؟]+$"""), "").trim()
-        return PERSIAN_APP_ALIASES[clean] ?: clean
+        return PERSIAN_APP_ALIASES[clean] ?: clean.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
     }
 
     /**
