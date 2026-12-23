@@ -1,29 +1,17 @@
-# OpenJarvis v7.1.0 — Smart Screen Verify & Stop (Commit 827feb6b)
+# OpenJarvis v8.0.0 — Device-Aware Agent (Commit f6ad37e0)
 
-- Branch: `feat/v7.1.0-smart-screen-verify-and-stop`
-- Base commit: `10f66763` (v7.0.0, versionCode 75)
-- New HEAD: `827feb6b` (v7.1.0, versionCode 76)
-- Patch: `OpenJarvis-v7.1.0-SmartVerifyAndStop.patch` (`10f66763..827feb6b`, verified with `git apply --reverse --check`)
+- Branch: `feat/v8.0.0-device-awareness-memory-verify`
+- Base commit: `827feb6b` (v7.1.0, versionCode 76)
+- New HEAD: `f6ad37e0` (v8.0.0, versionCode 77)
+- Patch: `OpenJarvis-v8.0.0-DeviceAwareAgent.patch` (`827feb6b..f6ad37e0`, verified with `git apply --reverse --check`)
 
-## Changes
-1. **Already-Typed & Duplicate-Action Verification (`UnifiedAgentBrain.kt`):**
-   - Added pure-JVM `isTextAlreadyPresentInField(...)`, `goalWantsSubmitOrEnter(...)`, and `getFocusedOrSearchFieldText(...)`. If requested text is already in the field, skips re-typing and presses Enter/Send (or completes if no submit is requested).
-   - Added `lastExecutedActionKey` + `lastScreenSignature` duplicate-action guard to stop spinning on identical actions on unchanged screens.
-   - Lowered `MAX_CONSECUTIVE_STALLS` from `5` to `3`.
-   - Updated compact prompt with screen-first verification rule (`already in the field` / `done:true`).
-2. **Neutral Camera Prompt (`UnifiedAgentBrain.kt`):**
-   - Removed `"Inside Camera, 'video'/'videos'/'swipe to video'=switch Video mode (tap/swipe), NEVER open Gallery."` from the global prompt so plain `"open camera"` stays neutral.
-   - Kept `shouldBlockGalleryLaunchFromCamera(...)` silently in Kotlin code only.
-3. **Longer Stop Sentences & Tight Abort Checks (`BargeInController.kt`, `UnifiedAgentBrain.kt`):**
-   - Expanded `STOP_INTERRUPT_PATTERNS` with `stop doing that`, `already done`, `you have already done that`, `you already did that`, `cancel that`, `that's enough`, `دیگه تمومه`, and `انجام شد`.
-   - Added `abortRequested.get()` checks right before and right after every LLM call, action execution, and progress callback in `runAutonomousGoalLoop(...)`.
-   - Hard-stop check in `JarvisVoiceService.handleStandaloneCommand` already executes before the TTS echo gate.
-4. **Tests & Version:**
-   - Bumped `versionCode = 76`, `versionName = "7.1.0"`.
-   - Updated `V661NullActionFixTest.kt` (`MAX_CONSECUTIVE_STALLS == 3`) and `V670ContextAndTokenSaverTest.kt` (neutral prompt check).
-   - Added pure-JVM `V710SmartVerifyAndStopTest.kt`.
+## 4 Architectural Pillars
+1. **`DeviceAwarenessIndex.kt`**: Zero-token async local scanner & cache for all launchable apps with category inference (`music`, `video`, `browser`, `messaging`, `camera`, `gallery`, `notes`, `social`, `files`, `settings`, `other`). Smart resolution checks `JarvisUserMemory` first, then exact label match, never hardcoding YouTube Music. Surfaces compact `DEV:` snippet only when relevant.
+2. **`JarvisUserMemory.kt`**: Persistent SharedPreferences JSON store for preferred apps by category & people/relationship aliases. Zero-token EN/FA teaching handler in `JarvisVoiceService.handleStandaloneCommand`, automatic goal alias resolution, and clean read/clear card in `JarvisHubSheet.kt`.
+3. **Real Post-Action Verification Cascade (`JarvisAccessibilityService.kt`, `UnifiedAgentBrain.kt`)**: 4-step `submitAndVerify(...)` cascade (A: `ACTION_IME_ENTER`, B: text/`contentDescription`/`viewIdResourceName` node click walking up to 4 clickable parents, C: bottom-right compose/keyboard tap fallback, D: `verifySubmitSucceeded(...)`). Never claims `"Sent!"` or `"Done!"` while text is still unsent in the compose box.
+4. **Honest Multi-Step Prompt & Invariants**: Updated compact system prompt (`150` est. tokens) requiring field clear or screen change before `done:true` on `send/reply/search/post`. Preserves all v7.x wins (removed StickerPilotOverlay, BargeInController echo shield + long stop phrases, DirectLlmClient RPM pacing & 429 cooldown, `MAX_STEPS = 0`, `MAX_CONSECUTIVE_STALLS = 3`).
 
-## Apply on clean `10f66763`
+## Apply on clean `827feb6b`
 ```bash
-git apply OpenJarvis-v7.1.0-SmartVerifyAndStop.patch
+git apply OpenJarvis-v8.0.0-DeviceAwareAgent.patch
 ```

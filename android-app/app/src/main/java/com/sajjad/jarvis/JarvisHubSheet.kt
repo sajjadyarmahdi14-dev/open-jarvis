@@ -93,6 +93,11 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
     // Local Memory state
     var memoryItems by remember { mutableStateOf(JarvisMemoryStore.recall("", context)) }
     var newMemoryText by remember { mutableStateOf("") }
+    var learnedApps by remember {
+        JarvisUserMemory.load(context)
+        mutableStateOf(JarvisUserMemory.getPreferredAppsSnapshot())
+    }
+    var learnedPeople by remember { mutableStateOf(JarvisUserMemory.getRelationshipsSnapshot()) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = Color(0xFF00E5FF),
@@ -432,6 +437,32 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                             }) {
                                 Text("×", color = Color(0xFFF87171), fontSize = 15.sp, fontWeight = FontWeight.Bold)
                             }
+                        }
+                    }
+                }
+
+                // 5b. Learned Preferences & People (v8.0.0)
+                HubSectionCard("Learned Preferences (${learnedApps.size + learnedPeople.size})") {
+                    if (learnedApps.isEmpty() && learnedPeople.isEmpty()) {
+                        Text(
+                            "Say 'my music app is Spotify' or 'my boss is Ali' to teach Jarvis.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 10.sp
+                        )
+                    } else {
+                        learnedApps.entries.forEach { (cat, app) ->
+                            Text("App ($cat): $app", color = Color(0xFFE2E8F0), fontSize = 10.sp)
+                        }
+                        learnedPeople.entries.forEach { (alias, person) ->
+                            Text("Person ($alias): $person", color = Color(0xFFE2E8F0), fontSize = 10.sp)
+                        }
+                        TextButton(onClick = {
+                            JarvisUserMemory.clearAll(context)
+                            learnedApps = emptyMap()
+                            learnedPeople = emptyMap()
+                            hubStatusBanner = "Cleared learned preferences."
+                        }) {
+                            Text("Clear Learned", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

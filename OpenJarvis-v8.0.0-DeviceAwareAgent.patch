@@ -1,0 +1,923 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 9400015f..f29da323 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 76
+-        versionName = "7.1.0"
++        versionCode = 77
++        versionName = "8.0.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+new file mode 100644
+index 00000000..3dd0c3ad
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+@@ -0,0 +1,217 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import android.content.Intent
++import java.util.Locale
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicBoolean
++
++/**
++ * Pillar #1 (v8.0.0): Full On-Device Awareness Index (0 cloud tokens).
++ * Scans & caches ALL launchable apps locally with inferred categories so app resolution
++ * never hardcodes specific vendor apps (e.g. YouTube Music) and always respects JarvisUserMemory.
++ */
++object DeviceAwarenessIndex {
++
++    data class AppEntry(
++        val label: String,
++        val packageName: String,
++        val category: String
++    )
++
++    sealed class ResolutionResult {
++        data class Exact(val app: AppEntry) : ResolutionResult()
++        data class Ambiguous(val category: String, val options: List<AppEntry>) : ResolutionResult()
++        object None : ResolutionResult()
++    }
++
++    val CATEGORY_KEYWORDS: Map<String, List<String>> = mapOf(
++        "music" to listOf("music", "spotify", "soundcloud", "deezer", "tidal", "audio", "player", "mp3", "radio", "موزیک", "آهنگ", "موسیقی"),
++        "video" to listOf("video", "youtube", "netflix", "vimeo", "twitch", "movie", "vlc", "mxplayer", "ویدیو", "فیلم"),
++        "browser" to listOf("browser", "chrome", "firefox", "edge", "brave", "opera", "safari", "مرورگر"),
++        "messaging" to listOf("telegram", "whatsapp", "signal", "messenger", "messages", "sms", "discord", "slack", "پیام", "تلگرام", "واتساپ"),
++        "camera" to listOf("camera", "cam", "دوربین"),
++        "gallery" to listOf("gallery", "photos", "album", "media", "گالری", "عکس"),
++        "notes" to listOf("notes", "note", "keep", "notion", "obsidian", "یادداشت"),
++        "social" to listOf("instagram", "tiktok", "twitter", "threads", "facebook", "reddit", "snapchat", "linkedin", "اینستاگرام", "اجتماعی"),
++        "files" to listOf("files", "file", "explorer", "manager", "drive", "فایل"),
++        "settings" to listOf("settings", "preferences", "تنظیمات")
++    )
++
++    private val CATEGORY_ALIASES: Map<String, String> = mapOf(
++        "music" to "music", "songs" to "music", "audio" to "music", "موزیک" to "music", "آهنگ" to "music", "موسیقی" to "music",
++        "video" to "video", "videos" to "video", "movies" to "video", "ویدیو" to "video", "فیلم" to "video",
++        "browser" to "browser", "web" to "browser", "internet" to "browser", "مرورگر" to "browser",
++        "messaging" to "messaging", "messages" to "messaging", "chat" to "messaging", "پیام" to "messaging", "پیام‌رسان" to "messaging",
++        "camera" to "camera", "cam" to "camera", "دوربین" to "camera",
++        "gallery" to "gallery", "photos" to "gallery", "گالری" to "gallery", "عکس‌ها" to "gallery",
++        "notes" to "notes", "note" to "notes", "یادداشت" to "notes",
++        "social" to "social", "شبکه اجتماعی" to "social",
++        "files" to "files", "file manager" to "files", "فایل" to "files",
++        "settings" to "settings", "تنظیمات" to "settings"
++    )
++
++    @Volatile
++    var cachedApps: List<AppEntry> = emptyList()
++        private set
++
++    private val refreshInFlight = AtomicBoolean(false)
++    private val bgExecutor = Executors.newSingleThreadExecutor()
++
++    /**
++     * Pure-JVM category inference for any installed app based on label & packageName.
++     */
++    fun inferCategory(label: String, packageName: String): String {
++        val hay = "${label.trim().lowercase(Locale.ROOT)} ${packageName.trim().lowercase(Locale.ROOT)}"
++        for ((cat, words) in CATEGORY_KEYWORDS) {
++            if (words.any { hay.contains(it) }) return cat
++        }
++        return "other"
++    }
++
++    /**
++     * Pure-JVM category normalization (e.g. "songs" -> "music", "مرورگر" -> "browser").
++     */
++    fun normalizeCategory(raw: String): String? {
++        val clean = raw.trim().lowercase(Locale.ROOT)
++            .replace(Regex("""\b(?:app|application|my|the|default|preferred)\b"""), "")
++            .replace(Regex("""\s+"""), " ")
++            .trim()
++        if (clean.isEmpty()) return null
++        CATEGORY_ALIASES[clean]?.let { return it }
++        return CATEGORY_ALIASES.entries.firstOrNull { (k, _) -> clean == k || clean.contains(k) }?.value
++    }
++
++    /**
++     * Pure-JVM smart app resolution across ALL installed apps + JarvisUserMemory preferences.
++     * NEVER hardcodes a specific vendor app (e.g. YouTube Music).
++     */
++    fun resolveBestAppForQuery(
++        query: String,
++        apps: List<AppEntry>,
++        preferredByCategory: Map<String, String> = emptyMap()
++    ): ResolutionResult {
++        val q = query.trim().lowercase(Locale.ROOT)
++        if (q.isEmpty() || apps.isEmpty()) return ResolutionResult.None
++
++        // 1. If query maps directly to a category (e.g. "music", "music app", "browser")
++        val cat = normalizeCategory(q)
++        val isPureCategoryQuery = cat != null && (
++            q == cat ||
++            CATEGORY_ALIASES.keys.any { q == it || q == "$it app" || q == "my $it app" || q == "اپ $it" }
++        )
++        if (isPureCategoryQuery && cat != null) {
++            // Check saved user preference first
++            val pref = preferredByCategory[cat]?.trim()?.lowercase(Locale.ROOT).orEmpty()
++            if (pref.isNotEmpty()) {
++                val prefMatch = apps.firstOrNull {
++                    it.label.equals(pref, ignoreCase = true) ||
++                        it.packageName.equals(pref, ignoreCase = true) ||
++                        it.label.lowercase(Locale.ROOT).contains(pref)
++                }
++                if (prefMatch != null) return ResolutionResult.Exact(prefMatch)
++            }
++            // Exact label match (e.g. an app literally named "Music")
++            val exactLabel = apps.firstOrNull { it.label.equals(cat, ignoreCase = true) }
++            if (exactLabel != null) return ResolutionResult.Exact(exactLabel)
++
++            // Otherwise check all apps in that category
++            val inCat = apps.filter { it.category == cat }
++            return when {
++                inCat.size == 1 -> ResolutionResult.Exact(inCat.first())
++                inCat.size > 1 -> ResolutionResult.Ambiguous(cat, inCat.take(4))
++                else -> ResolutionResult.None
++            }
++        }
++
++        // 2. Exact label match across ALL installed apps
++        apps.firstOrNull { it.label.equals(q, ignoreCase = true) }?.let {
++            return ResolutionResult.Exact(it)
++        }
++        // 3. Exact package match
++        apps.firstOrNull { it.packageName.equals(q, ignoreCase = true) }?.let {
++            return ResolutionResult.Exact(it)
++        }
++        // 4. Starts-with or contains match
++        val partial = apps.filter {
++            it.label.lowercase(Locale.ROOT).contains(q)
++        }
++        return when {
++            partial.size == 1 -> ResolutionResult.Exact(partial.first())
++            partial.size > 1 -> {
++                val shortest = partial.minByOrNull { it.label.length } ?: partial.first()
++                ResolutionResult.Exact(shortest)
++            }
++            else -> ResolutionResult.None
++        }
++    }
++
++    /**
++     * Compact device-awareness snippet (max ~40 tokens / ~160 chars) injected ONLY
++     * when the goal references a known app category or learned relationship alias.
++     */
++    fun buildRelevantSnippet(
++        goal: String,
++        apps: List<AppEntry> = cachedApps,
++        preferredApps: Map<String, String> = JarvisUserMemory.getPreferredAppsSnapshot(),
++        relationships: Map<String, String> = JarvisUserMemory.getRelationshipsSnapshot()
++    ): String {
++        val g = goal.trim().lowercase(Locale.ROOT)
++        if (g.isEmpty()) return ""
++        val parts = mutableListOf<String>()
++
++        // Relevant category app choices
++        val cat = normalizeCategory(g)
++        if (cat != null) {
++            val pref = preferredApps[cat]
++            val choices = apps.filter { it.category == cat }.map { it.label }.distinct().take(3)
++            if (!pref.isNullOrBlank()) {
++                parts.add("PREF($cat)=$pref")
++            } else if (choices.isNotEmpty()) {
++                parts.add("APPS($cat)=${choices.joinToString(",")}")
++            }
++        }
++
++        // Relevant known contacts/relationships
++        val matchedPeople = relationships.entries
++            .filter { (alias, _) -> g.contains(alias.lowercase(Locale.ROOT)) }
++            .take(2)
++            .map { (alias, person) -> "$alias=$person" }
++        if (matchedPeople.isNotEmpty()) {
++            parts.add("PEOPLE(${matchedPeople.joinToString(",")})")
++        }
++
++        val joined = parts.joinToString("; ")
++        return if (joined.length > 160) joined.take(160) else joined
++    }
++
++    /**
++     * Async local scan of ALL launchable apps on device (0 cloud tokens).
++     */
++    fun refreshAsync(context: Context, force: Boolean = false) {
++        if (!force && cachedApps.isNotEmpty()) return
++        if (!refreshInFlight.compareAndSet(false, true)) return
++        val appCtx = context.applicationContext
++        bgExecutor.execute {
++            try {
++                val pm = appCtx.packageManager
++                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
++                val resolved = pm.queryIntentActivities(intent, 0)
++                val entries = resolved.mapNotNull { ri ->
++                    val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
++                    if (pkg.isEmpty()) return@mapNotNull null
++                    val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
++                    AppEntry(
++                        label = label,
++                        packageName = pkg,
++                        category = inferCategory(label, pkg)
++                    )
++                }.distinctBy { it.packageName }
++                cachedApps = entries
++            } catch (_: Throwable) {
++            } finally {
++                refreshInFlight.set(false)
++            }
++        }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index ce3fa6c7..7f877304 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -1729,6 +1729,65 @@ class JarvisAccessibilityService : AccessibilityService() {
+         return false
+     }
+ 
++    /**
++     * Strategy B (v8.0.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
++     * matching text, contentDescription, or viewIdResourceName (walking up to 4 clickable parents).
++     */
++    fun findAndClickSubmitNode(
++        labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
++        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
++    ): Boolean {
++        val root = rootInActiveWindow ?: return false
++        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return false
++        var cur: AccessibilityNodeInfo? = target
++        var hops = 0
++        while (cur != null && hops < 4) {
++            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
++                return true
++            }
++            cur = cur.parent
++            hops++
++        }
++        val rect = Rect()
++        target.getBoundsInScreen(rect)
++        return if (!rect.isEmpty) {
++            tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
++        } else {
++            false
++        }
++    }
++
++    private fun findSubmitNodeRecursive(
++        node: AccessibilityNodeInfo?,
++        labelKeywords: List<String>,
++        viewIdKeywords: List<String>
++    ): AccessibilityNodeInfo? {
++        if (node == null) return null
++        if (node.isVisibleToUser && !node.isEditable) {
++            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
++            val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
++            val vid = node.viewIdResourceName?.trim()?.lowercase(Locale.ROOT).orEmpty()
++            val labelHit = labelKeywords.any { k -> txt == k || desc == k || (k.length >= 4 && (txt.contains(k) || desc.contains(k))) }
++            val idHit = vid.isNotEmpty() && viewIdKeywords.any { k -> vid.contains(k) }
++            if (labelHit || idHit) return node
++        }
++        for (i in 0 until node.childCount) {
++            val found = findSubmitNodeRecursive(node.getChild(i), labelKeywords, viewIdKeywords)
++            if (found != null) return found
++        }
++        return null
++    }
++
++    /**
++     * Strategy C (v8.0.0): Bottom-right keyboard/compose action tap fallback (~92% width).
++     */
++    fun tapBottomRightActionArea(yFraction: Float = 0.92f): Boolean {
++        val (sw, sh) = getScreenDimensions()
++        val x = sw * 0.92f
++        val y = sh * yFraction.coerceIn(0.45f, 0.96f)
++        return tapAtCoordinates(x, y)
++    }
++
+     fun performOpenUrl(rawUrl: String): Boolean {
+         val trimmed = rawUrl.trim()
+         if (trimmed.isBlank()) return false
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index 8e85eaac..66c7e8b9 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -93,6 +93,11 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+     // Local Memory state
+     var memoryItems by remember { mutableStateOf(JarvisMemoryStore.recall("", context)) }
+     var newMemoryText by remember { mutableStateOf("") }
++    var learnedApps by remember {
++        JarvisUserMemory.load(context)
++        mutableStateOf(JarvisUserMemory.getPreferredAppsSnapshot())
++    }
++    var learnedPeople by remember { mutableStateOf(JarvisUserMemory.getRelationshipsSnapshot()) }
+ 
+     val fieldColors = OutlinedTextFieldDefaults.colors(
+         focusedBorderColor = Color(0xFF00E5FF),
+@@ -436,6 +441,32 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                     }
+                 }
+ 
++                // 5b. Learned Preferences & People (v8.0.0)
++                HubSectionCard("Learned Preferences (${learnedApps.size + learnedPeople.size})") {
++                    if (learnedApps.isEmpty() && learnedPeople.isEmpty()) {
++                        Text(
++                            "Say 'my music app is Spotify' or 'my boss is Ali' to teach Jarvis.",
++                            color = Color(0xFF94A3B8),
++                            fontSize = 10.sp
++                        )
++                    } else {
++                        learnedApps.entries.forEach { (cat, app) ->
++                            Text("App ($cat): $app", color = Color(0xFFE2E8F0), fontSize = 10.sp)
++                        }
++                        learnedPeople.entries.forEach { (alias, person) ->
++                            Text("Person ($alias): $person", color = Color(0xFFE2E8F0), fontSize = 10.sp)
++                        }
++                        TextButton(onClick = {
++                            JarvisUserMemory.clearAll(context)
++                            learnedApps = emptyMap()
++                            learnedPeople = emptyMap()
++                            hubStatusBanner = "Cleared learned preferences."
++                        }) {
++                            Text("Clear Learned", color = Color(0xFFF87171), fontSize = 11.sp, fontWeight = FontWeight.Bold)
++                        }
++                    }
++                }
++
+                 // 6. Always-On Permissions Quick Check
+                 HubSectionCard("Always-On Permissions") {
+                     HubSwitchRow("Always-On Screen Eye", alwaysOnEye) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisUserMemory.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisUserMemory.kt
+new file mode 100644
+index 00000000..321fdffc
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisUserMemory.kt
+@@ -0,0 +1,247 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import org.json.JSONObject
++import java.util.Locale
++
++/**
++ * Pillar #2 (v8.0.0): Persistent Learning Memory (0 cloud tokens).
++ * Stores preferred apps by category & people/relationship aliases in SharedPreferences JSON.
++ */
++object JarvisUserMemory {
++
++    private const val PREFS_NAME = "jarvis_user_memory_prefs"
++    private const val KEY_JSON = "memory_json"
++
++    sealed class TeachingIntent {
++        data class SetPreferredApp(val category: String, val appName: String) : TeachingIntent()
++        data class SetRelationship(val alias: String, val personName: String) : TeachingIntent()
++    }
++
++    private val preferredApps: MutableMap<String, String> = LinkedHashMap()
++    private val relationships: MutableMap<String, String> = LinkedHashMap()
++
++    @Volatile
++    private var loaded = false
++
++    private val EN_ALWAYS_USE_RE = Regex(
++        """^(?:always\s+)?use\s+(.+?)\s+for\s+(?:my\s+)?(.+?)(?:\s+app)?$""",
++        RegexOption.IGNORE_CASE
++    )
++    private val EN_MY_CAT_APP_RE = Regex(
++        """^(?:my\s+)?(.+?)\s+app\s+is\s+(.+?)$""",
++        RegexOption.IGNORE_CASE
++    )
++    private val EN_NOT_OPEN_RE = Regex(
++        """^not\s+.+?,\s*(?:open|use)\s+(.+?)$""",
++        RegexOption.IGNORE_CASE
++    )
++    private val EN_REL_RE = Regex(
++        """^(?:my\s+)?(boss|mom|mother|dad|father|brother|sister|wife|husband|partner|friend|girlfriend|boyfriend|manager|doctor)\s+is\s+(.+?)$""",
++        RegexOption.IGNORE_CASE
++    )
++    private val FA_CAT_APP_RE = Regex(
++        """^(?:اپ\s+)?(.+?)\s+(?:من\s+)?(.+?)\s+(?:هست|است)$"""
++    )
++    private val FA_USE_FOR_RE = Regex(
++        """^برای\s+(.+?)\s+(?:همیشه\s+)?از\s+(.+?)\s+استفاده\s+کن$"""
++    )
++    private val FA_REL_RE = Regex(
++        """^(رئیسم|رئیس\s+من|مادرم|مامانم|پدرم|بابام|برادرم|خواهرم|همسرم|دوستم)\s+(.+?)\s+(?:هست|است)$"""
++    )
++
++    private val FA_REL_CANONICAL = mapOf(
++        "رئیسم" to "boss",
++        "رئیس من" to "boss",
++        "مادرم" to "mom",
++        "مامانم" to "mom",
++        "پدرم" to "dad",
++        "بابام" to "dad",
++        "برادرم" to "brother",
++        "خواهرم" to "sister",
++        "همسرم" to "partner",
++        "دوستم" to "friend"
++    )
++
++    @Synchronized
++    fun load(context: Context, force: Boolean = false) {
++        if (loaded && !force) return
++        try {
++            val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            val raw = sp.getString(KEY_JSON, "").orEmpty()
++            if (raw.isNotBlank()) {
++                loadFromJsonString(raw)
++            }
++        } catch (_: Throwable) {
++        }
++        loaded = true
++    }
++
++    @Synchronized
++    fun save(context: Context) {
++        try {
++            val sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            sp.edit().putString(KEY_JSON, toJsonString()).apply()
++        } catch (_: Throwable) {
++        }
++    }
++
++    @Synchronized
++    fun clearAll(context: Context? = null) {
++        preferredApps.clear()
++        relationships.clear()
++        context?.let { save(it) }
++    }
++
++    @Synchronized
++    fun setPreferredApp(category: String, appName: String, context: Context? = null) {
++        val cat = DeviceAwarenessIndex.normalizeCategory(category) ?: category.trim().lowercase(Locale.ROOT)
++        val app = appName.trim()
++        if (cat.isEmpty() || app.isEmpty()) return
++        preferredApps[cat] = app
++        context?.let { save(it) }
++    }
++
++    @Synchronized
++    fun setRelationship(alias: String, personName: String, context: Context? = null) {
++        val key = alias.trim().lowercase(Locale.ROOT)
++        val person = personName.trim()
++        if (key.isEmpty() || person.isEmpty()) return
++        relationships[key] = person
++        context?.let { save(it) }
++    }
++
++    @Synchronized
++    fun getPreferredApp(category: String): String? {
++        val cat = DeviceAwarenessIndex.normalizeCategory(category) ?: category.trim().lowercase(Locale.ROOT)
++        return preferredApps[cat]
++    }
++
++    @Synchronized
++    fun getPreferredAppsSnapshot(): Map<String, String> = LinkedHashMap(preferredApps)
++
++    @Synchronized
++    fun getRelationshipsSnapshot(): Map<String, String> = LinkedHashMap(relationships)
++
++    @Synchronized
++    fun totalCount(): Int = preferredApps.size + relationships.size
++
++    @Synchronized
++    fun toJsonString(): String {
++        val root = JSONObject()
++        val appsObj = JSONObject()
++        for ((k, v) in preferredApps) appsObj.put(k, v)
++        val relObj = JSONObject()
++        for ((k, v) in relationships) relObj.put(k, v)
++        root.put("preferredApps", appsObj)
++        root.put("relationships", relObj)
++        return root.toString()
++    }
++
++    @Synchronized
++    fun loadFromJsonString(json: String) {
++        preferredApps.clear()
++        relationships.clear()
++        val root = JSONObject(json)
++        val appsObj = root.optJSONObject("preferredApps")
++        if (appsObj != null) {
++            val keys = appsObj.keys()
++            while (keys.hasNext()) {
++                val k = keys.next()
++                val v = appsObj.optString(k, "").trim()
++                if (k.isNotBlank() && v.isNotBlank()) preferredApps[k.lowercase(Locale.ROOT)] = v
++            }
++        }
++        val relObj = root.optJSONObject("relationships")
++        if (relObj != null) {
++            val keys = relObj.keys()
++            while (keys.hasNext()) {
++                val k = keys.next()
++                val v = relObj.optString(k, "").trim()
++                if (k.isNotBlank() && v.isNotBlank()) relationships[k.lowercase(Locale.ROOT)] = v
++            }
++        }
++    }
++
++    /**
++     * Zero-token parser for teaching commands such as:
++     * - "always use Spotify for music"
++     * - "my music app is Spotify"
++     * - "my boss is Ali"
++     * - "رئیسم علی هست"
++     */
++    fun parseTeachingCommand(rawText: String): TeachingIntent? {
++        val clean = rawText.trim()
++            .replace(Regex("""^(?:hey\s+)?jarvis[,:\s]+""", RegexOption.IGNORE_CASE), "")
++            .replace(Regex("""^(?:هی\s+)?جارویس[،,:\s]+"""), "")
++            .trim()
++        if (clean.isEmpty()) return null
++
++        EN_ALWAYS_USE_RE.matchEntire(clean)?.let { m ->
++            val app = m.groupValues[1].trim()
++            val catRaw = m.groupValues[2].trim()
++            val cat = DeviceAwarenessIndex.normalizeCategory(catRaw) ?: return@let
++            return TeachingIntent.SetPreferredApp(cat, app)
++        }
++        EN_MY_CAT_APP_RE.matchEntire(clean)?.let { m ->
++            val catRaw = m.groupValues[1].trim()
++            val app = m.groupValues[2].trim()
++            val cat = DeviceAwarenessIndex.normalizeCategory(catRaw) ?: return@let
++            return TeachingIntent.SetPreferredApp(cat, app)
++        }
++        EN_REL_RE.matchEntire(clean)?.let { m ->
++            val alias = m.groupValues[1].trim().lowercase(Locale.ROOT)
++            val person = m.groupValues[2].trim()
++            if (person.isNotBlank()) return TeachingIntent.SetRelationship(alias, person)
++        }
++        FA_USE_FOR_RE.matchEntire(clean)?.let { m ->
++            val catRaw = m.groupValues[1].trim()
++            val app = m.groupValues[2].trim()
++            val cat = DeviceAwarenessIndex.normalizeCategory(catRaw) ?: return@let
++            return TeachingIntent.SetPreferredApp(cat, app)
++        }
++        FA_REL_RE.matchEntire(clean)?.let { m ->
++            val rawAlias = m.groupValues[1].trim()
++            val person = m.groupValues[2].trim()
++            val canonical = FA_REL_CANONICAL[rawAlias] ?: rawAlias
++            if (person.isNotBlank()) return TeachingIntent.SetRelationship(canonical, person)
++        }
++        FA_CAT_APP_RE.matchEntire(clean)?.let { m ->
++            val catRaw = m.groupValues[1].trim()
++            val app = m.groupValues[2].trim()
++            val cat = DeviceAwarenessIndex.normalizeCategory(catRaw) ?: return@let
++            return TeachingIntent.SetPreferredApp(cat, app)
++        }
++        EN_NOT_OPEN_RE.matchEntire(clean)?.let { m ->
++            val app = m.groupValues[1].trim()
++            if (app.isNotBlank()) {
++                val cat = DeviceAwarenessIndex.inferCategory(app, app)
++                if (cat != "other") return TeachingIntent.SetPreferredApp(cat, app)
++            }
++        }
++        return null
++    }
++
++    /**
++     * Resolves learned relationship aliases inside a user goal:
++     * e.g. "message my boss" -> "message Ali"
++     */
++    fun resolveAliasesInGoal(
++        goal: String,
++        aliasMap: Map<String, String> = getRelationshipsSnapshot()
++    ): String {
++        if (goal.isBlank() || aliasMap.isEmpty()) return goal
++        var out = goal
++        for ((alias, person) in aliasMap) {
++            val escaped = Regex.escape(alias.trim())
++            out = out.replace(Regex("""\bmy\s+$escaped\b""", RegexOption.IGNORE_CASE), person)
++            out = out.replace(Regex("""\b$escaped\b""", RegexOption.IGNORE_CASE), person)
++            // Also resolve common Persian possessive aliases when canonical key is stored
++            val faWords = FA_REL_CANONICAL.entries.filter { it.value.equals(alias, ignoreCase = true) }.map { it.key }
++            for (fw in faWords) {
++                out = out.replace(fw, person)
++            }
++        }
++        return out
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index bcfbd934..c8c6e1df 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3734,10 +3734,51 @@ class JarvisVoiceService : Service() {
+         val mode = NetworkMonitor.currentMode(applicationContext)
+ 
+         AppLauncher.ensureIndexWarmedAsync(applicationContext)
++        DeviceAwarenessIndex.refreshAsync(applicationContext)
++        JarvisUserMemory.load(applicationContext)
++
++        // v8.0.0 Pillar #2: Zero-token persistent teaching handler ("my boss is Ali", "always use Spotify for music")
++        val teachIntent = JarvisUserMemory.parseTeachingCommand(clean)
++        if (teachIntent != null) {
++            when (teachIntent) {
++                is JarvisUserMemory.TeachingIntent.SetPreferredApp ->
++                    JarvisUserMemory.setPreferredApp(teachIntent.category, teachIntent.appName, applicationContext)
++                is JarvisUserMemory.TeachingIntent.SetRelationship ->
++                    JarvisUserMemory.setRelationship(teachIntent.alias, teachIntent.personName, applicationContext)
++            }
++            val ack = if (isFa) "متوجه شدم، یادم می‌ماند." else "Got it, I'll remember that."
++            recordStandaloneSpoken(ack)
++            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, ack, isFa)
++            broadcastUiUpdate(assistantReply = ack, isAppend = false, wakeStatus = "speaking")
++            enqueueSpeech(ack, languageHint = if (isFa) "fa" else "en")
++            return
++        }
++
++        // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
++        val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
+ 
+         // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
+-        val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(clean)
++        val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(resolvedClean)
+         if (pureAppTarget != null) {
++            val smartRes = DeviceAwarenessIndex.resolveBestAppForQuery(
++                query = pureAppTarget,
++                apps = DeviceAwarenessIndex.cachedApps,
++                preferredByCategory = JarvisUserMemory.getPreferredAppsSnapshot()
++            )
++            if (smartRes is DeviceAwarenessIndex.ResolutionResult.Ambiguous) {
++                val opts = smartRes.options.joinToString(", ") { it.label }
++                val ask = if (isFa) "کدام اپ ${smartRes.category}؟ $opts" else "Which ${smartRes.category} app? $opts"
++                recordStandaloneSpoken(ask)
++                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, ask.take(48), isFa)
++                broadcastUiUpdate(assistantReply = ask, isAppend = false, wakeStatus = "speaking")
++                enqueueSpeech(ask, languageHint = if (isFa) "fa" else "en")
++                return
++            }
++            val launchQuery = if (smartRes is DeviceAwarenessIndex.ResolutionResult.Exact) {
++                smartRes.app.packageName
++            } else {
++                pureAppTarget
++            }
+             UnifiedAgentBrain.glideStickerToVisibleLabelOrFallback(
+                 applicationContext,
+                 pureAppTarget,
+@@ -3747,7 +3788,7 @@ class JarvisVoiceService : Service() {
+                 DeviceController.openCamera(applicationContext)
+                 true
+             } else {
+-                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, pureAppTarget))
++                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, launchQuery))
+             }
+             if (launched) {
+                 val doneLabel = "Opened $pureAppTarget"
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 291bf0af..efe187e0 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         val pkg = currentPackage.ifBlank { lastPackage }
+         val appName = friendlyAppLabel(pkg)
+-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when user explicitly asks for that mode/tab. Check screen FIRST: if requested text is already in the field, press enter/submit instead of re-typing; if goal is already done on screen, set done:true immediately.\n")
++        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
+         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
+@@ -1367,6 +1367,10 @@ object UnifiedAgentBrain {
+         if (compactScreen.isNotBlank()) {
+             append("UI: $compactScreen\n")
+         }
++        val devSnippet = DeviceAwarenessIndex.buildRelevantSnippet(goal)
++        if (devSnippet.isNotBlank()) {
++            append("DEV: $devSnippet\n")
++        }
+         append("GOAL: ")
+         append(goal.trim())
+     }
+@@ -1604,18 +1608,16 @@ object UnifiedAgentBrain {
+                 val accNow = JarvisAccessibilityService.instance
+                 val currentFieldText = getFocusedOrSearchFieldText(accNow)
+                 if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
+-                    if (goalWantsSubmitOrEnter(activeGoal)) {
+-                        val submitted = if (accNow != null) {
+-                            accNow.performPressEnter() || tryTapSendButton(context, accNow)
+-                        } else {
+-                            false
+-                        }
+-                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "ok" else "fail"}")
+-                        val msg = if (submitted) "Submitted." else "Already typed."
++                    if (goalWantsSubmitOrEnter(activeGoal) || goalWantsVerifiedSubmit(activeGoal)) {
++                        val submitted = submitAndVerify(context, accNow, currentFieldText)
++                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "verified" else "unverified"}")
++                        val msg = if (submitted) "Sent!" else "Typed, couldn't press Send"
+                         onProgress(msg, step + 1, submitted)
+                         if (submitted) {
+                             return decision.copy(action = "press_enter", reply = msg, done = true)
+                         }
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, msg)
++                        return decision.copy(reply = msg, done = false)
+                     } else {
+                         history.add("${currentStep + 1}:ALREADY_TYPED ok")
+                         onProgress("Already typed.", step + 1, true)
+@@ -1685,6 +1687,21 @@ object UnifiedAgentBrain {
+                 DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying another way...")
+             }
+ 
++            // v8.0.0 Never fake "Sent! Done!" if text is still sitting unsent in the compose box
++            if (decision.action == "type" && ok && goalWantsVerifiedSubmit(activeGoal)) {
++                val verified = submitAndVerify(context, JarvisAccessibilityService.instance, decision.text)
++                if (verified) {
++                    val sentMsg = "Sent!"
++                    onProgress(sentMsg, step + 1, true)
++                    return decision.copy(reply = sentMsg, done = true)
++                } else {
++                    val failMsg = "Typed, couldn't press Send"
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
++                    onProgress(failMsg, step + 1, false)
++                    return decision.copy(reply = failMsg, done = false)
++                }
++            }
++
+             if (decision.done) {
+                 val doneMsg = safeReply.ifBlank { "Done!" }
+                 onProgress(doneMsg, step + 1, true)
+@@ -1753,6 +1770,78 @@ object UnifiedAgentBrain {
+         return null
+     }
+ 
++    val SUBMIT_LABEL_KEYWORDS = listOf(
++        "send", "submit", "search", "go", "done", "post", "reply", "ارسال", "جستجو", "ثبت", "پست"
++    )
++    val SUBMIT_VIEW_ID_KEYWORDS = listOf(
++        "btn_send", "send_button", "send_btn", "send", "submit", "search_go_btn", "search", "action_send", "post"
++    )
++
++    /**
++     * Pillar #3 (v8.0.0) pure-JVM verification: returns true ONLY if the input field
++     * actually cleared/emptied or the screen materially changed without the text still sitting unsent.
++     */
++    fun verifySubmitSucceeded(
++        preText: String,
++        postText: String,
++        preSig: String,
++        postSig: String
++    ): Boolean {
++        val pre = preText.trim()
++        val post = postText.trim()
++        if (pre.isNotEmpty() && post.isEmpty()) return true
++        if (pre.isNotEmpty() && isTextAlreadyPresentInField(post, pre)) return false
++        if (preSig.isNotBlank() && postSig.isNotBlank() && preSig != postSig) return true
++        return false
++    }
++
++    /**
++     * Pure-JVM check for goals that require verified submission (never fake "Sent! Done!").
++     */
++    fun goalWantsVerifiedSubmit(goal: String): Boolean {
++        val g = goal.trim().lowercase(Locale.ROOT)
++        return listOf(
++            "send", "reply", "search", "post", "submit", "enter", "comment",
++            "بفرست", "ارسال", "پاسخ", "ریپلای", "سرچ", "جستجو", "پست", "ثبت"
++        ).any { g.contains(it) }
++    }
++
++    /**
++     * Universal 4-step post-action submit & verification cascade (v8.0.0):
++     * A: ACTION_IME_ENTER (API 30+)
++     * B: Click visible Send/Submit/Search/Go/Post/Reply node (text, contentDescription, viewId)
++     * C: Bottom-right keyboard/compose action tap fallback (~92% width)
++     * D: Verify via verifySubmitSucceeded (field cleared or screen changed)
++     */
++    suspend fun submitAndVerify(
++        context: Context,
++        acc: JarvisAccessibilityService?,
++        preTextHint: String = ""
++    ): Boolean {
++        if (acc == null) return false
++        val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
++        val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
++
++        suspend fun checkVerified(): Boolean {
++            delay(320L)
++            val postText = getFocusedOrSearchFieldText(acc)
++            val postSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
++            return verifySubmitSucceeded(preText, postText, preSig, postSig)
++        }
++
++        // Strategy A: IME Enter
++        if (acc.performPressEnter() && checkVerified()) return true
++
++        // Strategy B: Node matching text / contentDescription / viewIdResourceName
++        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS) && checkVerified()) return true
++
++        // Strategy C: Bottom-right action tap fallback
++        if (acc.tapBottomRightActionArea(0.92f) && checkVerified()) return true
++
++        // Strategy D: Final re-check in case UI settled slowly
++        return checkVerified()
++    }
++
+     /**
+      * Pure-JVM check: returns true if the current editable/search field already contains
+      * the requested text (case-insensitive, whitespace-normalized), preventing redundant re-typing.
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V800AwarenessMemoryAndVerifyTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V800AwarenessMemoryAndVerifyTest.kt
+new file mode 100644
+index 00000000..29a3d854
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V800AwarenessMemoryAndVerifyTest.kt
+@@ -0,0 +1,91 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v8.0.0:
++ * 1. DeviceAwarenessIndex category inference & smart resolution (no hardcoded YouTube Music).
++ * 2. JarvisUserMemory teaching command parsing & relationship alias resolution.
++ * 3. verifySubmitSucceeded rejects unsent text sitting in compose box and accepts cleared/changed state.
++ * 4. Honest prompt rule + goalWantsVerifiedSubmit keywords.
++ */
++class V800AwarenessMemoryAndVerifyTest {
++
++    @Test
++    fun deviceAwarenessIndex_infersCategoriesAndRespectsSavedPreference() {
++        assertEquals("music", DeviceAwarenessIndex.inferCategory("Spotify", "com.spotify.music"))
++        assertEquals("browser", DeviceAwarenessIndex.inferCategory("Chrome", "com.android.chrome"))
++        assertEquals("messaging", DeviceAwarenessIndex.inferCategory("Telegram", "org.telegram.messenger"))
++        assertEquals("notes", DeviceAwarenessIndex.inferCategory("Keep Notes", "com.google.android.keep"))
++
++        val apps = listOf(
++            DeviceAwarenessIndex.AppEntry("YouTube Music", "com.google.android.apps.youtube.music", "music"),
++            DeviceAwarenessIndex.AppEntry("Spotify", "com.spotify.music", "music"),
++            DeviceAwarenessIndex.AppEntry("Chrome", "com.android.chrome", "browser")
++        )
++
++        // Without saved preference, multiple music apps return Ambiguous (never hardcoded to YouTube Music)
++        val amb = DeviceAwarenessIndex.resolveBestAppForQuery("music", apps, emptyMap())
++        assertTrue(amb is DeviceAwarenessIndex.ResolutionResult.Ambiguous)
++
++        // With saved preference, returns Spotify directly
++        val resolved = DeviceAwarenessIndex.resolveBestAppForQuery("music", apps, mapOf("music" to "Spotify"))
++        assertTrue(resolved is DeviceAwarenessIndex.ResolutionResult.Exact)
++        assertEquals("com.spotify.music", (resolved as DeviceAwarenessIndex.ResolutionResult.Exact).app.packageName)
++    }
++
++    @Test
++    fun jarvisUserMemory_parsesTeachingCommandsAndResolvesAliases() {
++        val t1 = JarvisUserMemory.parseTeachingCommand("Jarvis, my boss is Ali")
++        assertTrue(t1 is JarvisUserMemory.TeachingIntent.SetRelationship)
++        assertEquals("boss", (t1 as JarvisUserMemory.TeachingIntent.SetRelationship).alias)
++        assertEquals("Ali", t1.personName)
++
++        val t2 = JarvisUserMemory.parseTeachingCommand("always use Spotify for music")
++        assertTrue(t2 is JarvisUserMemory.TeachingIntent.SetPreferredApp)
++        assertEquals("music", (t2 as JarvisUserMemory.TeachingIntent.SetPreferredApp).category)
++        assertEquals("Spotify", t2.appName)
++
++        val t3 = JarvisUserMemory.parseTeachingCommand("رئیسم علی هست")
++        assertTrue(t3 is JarvisUserMemory.TeachingIntent.SetRelationship)
++        assertEquals("boss", (t3 as JarvisUserMemory.TeachingIntent.SetRelationship).alias)
++        assertEquals("علی", t3.personName)
++
++        val resolvedGoal = JarvisUserMemory.resolveAliasesInGoal("message my boss hello", mapOf("boss" to "Ali"))
++        assertEquals("message Ali hello", resolvedGoal)
++    }
++
++    @Test
++    fun verifySubmitSucceeded_blocksFakeSentWhenTextStillInBox() {
++        // Still unsent in compose box -> MUST return false
++        assertFalse(UnifiedAgentBrain.verifySubmitSucceeded("hello", "hello", "sig1", "sig1"))
++        assertFalse(UnifiedAgentBrain.verifySubmitSucceeded("hello", "hello ", "sig1", "sig2"))
++        // Cleared input box -> TRUE
++        assertTrue(UnifiedAgentBrain.verifySubmitSucceeded("hello", "", "sig1", "sig1"))
++        // Screen changed and text is gone -> TRUE
++        assertTrue(UnifiedAgentBrain.verifySubmitSucceeded("hello", "Message...", "sig1", "sig2"))
++    }
++
++    @Test
++    fun goalWantsVerifiedSubmit_andHonestPromptRuleArePresent() {
++        assertTrue(UnifiedAgentBrain.goalWantsVerifiedSubmit("send hello to Ali"))
++        assertTrue(UnifiedAgentBrain.goalWantsVerifiedSubmit("reply hello"))
++        assertTrue(UnifiedAgentBrain.goalWantsVerifiedSubmit("search best song 2026"))
++        assertTrue(UnifiedAgentBrain.goalWantsVerifiedSubmit("سلام بفرست"))
++        assertFalse(UnifiedAgentBrain.goalWantsVerifiedSubmit("open camera"))
++
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "reply hello",
++            stepIndex = 0,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = emptyList(),
++            screenJson = "",
++            currentPackage = "org.telegram.messenger"
++        )
++        assertTrue(prompt.contains("NEVER return done:true after typing"))
++        assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
++    }
++}

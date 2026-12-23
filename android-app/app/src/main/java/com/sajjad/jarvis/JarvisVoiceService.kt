@@ -3734,10 +3734,51 @@ class JarvisVoiceService : Service() {
         val mode = NetworkMonitor.currentMode(applicationContext)
 
         AppLauncher.ensureIndexWarmedAsync(applicationContext)
+        DeviceAwarenessIndex.refreshAsync(applicationContext)
+        JarvisUserMemory.load(applicationContext)
+
+        // v8.0.0 Pillar #2: Zero-token persistent teaching handler ("my boss is Ali", "always use Spotify for music")
+        val teachIntent = JarvisUserMemory.parseTeachingCommand(clean)
+        if (teachIntent != null) {
+            when (teachIntent) {
+                is JarvisUserMemory.TeachingIntent.SetPreferredApp ->
+                    JarvisUserMemory.setPreferredApp(teachIntent.category, teachIntent.appName, applicationContext)
+                is JarvisUserMemory.TeachingIntent.SetRelationship ->
+                    JarvisUserMemory.setRelationship(teachIntent.alias, teachIntent.personName, applicationContext)
+            }
+            val ack = if (isFa) "متوجه شدم، یادم می‌ماند." else "Got it, I'll remember that."
+            recordStandaloneSpoken(ack)
+            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, ack, isFa)
+            broadcastUiUpdate(assistantReply = ack, isAppend = false, wakeStatus = "speaking")
+            enqueueSpeech(ack, languageHint = if (isFa) "fa" else "en")
+            return
+        }
+
+        // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
+        val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
 
         // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
-        val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(clean)
+        val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(resolvedClean)
         if (pureAppTarget != null) {
+            val smartRes = DeviceAwarenessIndex.resolveBestAppForQuery(
+                query = pureAppTarget,
+                apps = DeviceAwarenessIndex.cachedApps,
+                preferredByCategory = JarvisUserMemory.getPreferredAppsSnapshot()
+            )
+            if (smartRes is DeviceAwarenessIndex.ResolutionResult.Ambiguous) {
+                val opts = smartRes.options.joinToString(", ") { it.label }
+                val ask = if (isFa) "کدام اپ ${smartRes.category}؟ $opts" else "Which ${smartRes.category} app? $opts"
+                recordStandaloneSpoken(ask)
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, ask.take(48), isFa)
+                broadcastUiUpdate(assistantReply = ask, isAppend = false, wakeStatus = "speaking")
+                enqueueSpeech(ask, languageHint = if (isFa) "fa" else "en")
+                return
+            }
+            val launchQuery = if (smartRes is DeviceAwarenessIndex.ResolutionResult.Exact) {
+                smartRes.app.packageName
+            } else {
+                pureAppTarget
+            }
             UnifiedAgentBrain.glideStickerToVisibleLabelOrFallback(
                 applicationContext,
                 pureAppTarget,
@@ -3747,7 +3788,7 @@ class JarvisVoiceService : Service() {
                 DeviceController.openCamera(applicationContext)
                 true
             } else {
-                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, pureAppTarget))
+                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, launchQuery))
             }
             if (launched) {
                 val doneLabel = "Opened $pureAppTarget"

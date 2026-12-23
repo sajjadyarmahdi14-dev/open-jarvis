@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
     ): String = buildString {
         val pkg = currentPackage.ifBlank { lastPackage }
         val appName = friendlyAppLabel(pkg)
-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when user explicitly asks for that mode/tab. Check screen FIRST: if requested text is already in the field, press enter/submit instead of re-typing; if goal is already done on screen, set done:true immediately.\n")
+        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
@@ -1366,6 +1366,10 @@ object UnifiedAgentBrain {
         val compactScreen = compressScreenTree(screenJson)
         if (compactScreen.isNotBlank()) {
             append("UI: $compactScreen\n")
+        }
+        val devSnippet = DeviceAwarenessIndex.buildRelevantSnippet(goal)
+        if (devSnippet.isNotBlank()) {
+            append("DEV: $devSnippet\n")
         }
         append("GOAL: ")
         append(goal.trim())
@@ -1604,18 +1608,16 @@ object UnifiedAgentBrain {
                 val accNow = JarvisAccessibilityService.instance
                 val currentFieldText = getFocusedOrSearchFieldText(accNow)
                 if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
-                    if (goalWantsSubmitOrEnter(activeGoal)) {
-                        val submitted = if (accNow != null) {
-                            accNow.performPressEnter() || tryTapSendButton(context, accNow)
-                        } else {
-                            false
-                        }
-                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "ok" else "fail"}")
-                        val msg = if (submitted) "Submitted." else "Already typed."
+                    if (goalWantsSubmitOrEnter(activeGoal) || goalWantsVerifiedSubmit(activeGoal)) {
+                        val submitted = submitAndVerify(context, accNow, currentFieldText)
+                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "verified" else "unverified"}")
+                        val msg = if (submitted) "Sent!" else "Typed, couldn't press Send"
                         onProgress(msg, step + 1, submitted)
                         if (submitted) {
                             return decision.copy(action = "press_enter", reply = msg, done = true)
                         }
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, msg)
+                        return decision.copy(reply = msg, done = false)
                     } else {
                         history.add("${currentStep + 1}:ALREADY_TYPED ok")
                         onProgress("Already typed.", step + 1, true)
@@ -1685,6 +1687,21 @@ object UnifiedAgentBrain {
                 DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying another way...")
             }
 
+            // v8.0.0 Never fake "Sent! Done!" if text is still sitting unsent in the compose box
+            if (decision.action == "type" && ok && goalWantsVerifiedSubmit(activeGoal)) {
+                val verified = submitAndVerify(context, JarvisAccessibilityService.instance, decision.text)
+                if (verified) {
+                    val sentMsg = "Sent!"
+                    onProgress(sentMsg, step + 1, true)
+                    return decision.copy(reply = sentMsg, done = true)
+                } else {
+                    val failMsg = "Typed, couldn't press Send"
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
+                    onProgress(failMsg, step + 1, false)
+                    return decision.copy(reply = failMsg, done = false)
+                }
+            }
+
             if (decision.done) {
                 val doneMsg = safeReply.ifBlank { "Done!" }
                 onProgress(doneMsg, step + 1, true)
@@ -1751,6 +1768,78 @@ object UnifiedAgentBrain {
             if (res != null) return res
         }
         return null
+    }
+
+    val SUBMIT_LABEL_KEYWORDS = listOf(
+        "send", "submit", "search", "go", "done", "post", "reply", "ارسال", "جستجو", "ثبت", "پست"
+    )
+    val SUBMIT_VIEW_ID_KEYWORDS = listOf(
+        "btn_send", "send_button", "send_btn", "send", "submit", "search_go_btn", "search", "action_send", "post"
+    )
+
+    /**
+     * Pillar #3 (v8.0.0) pure-JVM verification: returns true ONLY if the input field
+     * actually cleared/emptied or the screen materially changed without the text still sitting unsent.
+     */
+    fun verifySubmitSucceeded(
+        preText: String,
+        postText: String,
+        preSig: String,
+        postSig: String
+    ): Boolean {
+        val pre = preText.trim()
+        val post = postText.trim()
+        if (pre.isNotEmpty() && post.isEmpty()) return true
+        if (pre.isNotEmpty() && isTextAlreadyPresentInField(post, pre)) return false
+        if (preSig.isNotBlank() && postSig.isNotBlank() && preSig != postSig) return true
+        return false
+    }
+
+    /**
+     * Pure-JVM check for goals that require verified submission (never fake "Sent! Done!").
+     */
+    fun goalWantsVerifiedSubmit(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        return listOf(
+            "send", "reply", "search", "post", "submit", "enter", "comment",
+            "بفرست", "ارسال", "پاسخ", "ریپلای", "سرچ", "جستجو", "پست", "ثبت"
+        ).any { g.contains(it) }
+    }
+
+    /**
+     * Universal 4-step post-action submit & verification cascade (v8.0.0):
+     * A: ACTION_IME_ENTER (API 30+)
+     * B: Click visible Send/Submit/Search/Go/Post/Reply node (text, contentDescription, viewId)
+     * C: Bottom-right keyboard/compose action tap fallback (~92% width)
+     * D: Verify via verifySubmitSucceeded (field cleared or screen changed)
+     */
+    suspend fun submitAndVerify(
+        context: Context,
+        acc: JarvisAccessibilityService?,
+        preTextHint: String = ""
+    ): Boolean {
+        if (acc == null) return false
+        val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
+        val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
+
+        suspend fun checkVerified(): Boolean {
+            delay(320L)
+            val postText = getFocusedOrSearchFieldText(acc)
+            val postSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
+            return verifySubmitSucceeded(preText, postText, preSig, postSig)
+        }
+
+        // Strategy A: IME Enter
+        if (acc.performPressEnter() && checkVerified()) return true
+
+        // Strategy B: Node matching text / contentDescription / viewIdResourceName
+        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS) && checkVerified()) return true
+
+        // Strategy C: Bottom-right action tap fallback
+        if (acc.tapBottomRightActionArea(0.92f) && checkVerified()) return true
+
+        // Strategy D: Final re-check in case UI settled slowly
+        return checkVerified()
     }
 
     /**

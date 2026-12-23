@@ -1729,6 +1729,65 @@ class JarvisAccessibilityService : AccessibilityService() {
         return false
     }
 
+    /**
+     * Strategy B (v8.0.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
+     * matching text, contentDescription, or viewIdResourceName (walking up to 4 clickable parents).
+     */
+    fun findAndClickSubmitNode(
+        labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
+        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
+    ): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return false
+        var cur: AccessibilityNodeInfo? = target
+        var hops = 0
+        while (cur != null && hops < 4) {
+            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            cur = cur.parent
+            hops++
+        }
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        return if (!rect.isEmpty) {
+            tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+        } else {
+            false
+        }
+    }
+
+    private fun findSubmitNodeRecursive(
+        node: AccessibilityNodeInfo?,
+        labelKeywords: List<String>,
+        viewIdKeywords: List<String>
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isVisibleToUser && !node.isEditable) {
+            val txt = node.text?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val desc = node.contentDescription?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val vid = node.viewIdResourceName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val labelHit = labelKeywords.any { k -> txt == k || desc == k || (k.length >= 4 && (txt.contains(k) || desc.contains(k))) }
+            val idHit = vid.isNotEmpty() && viewIdKeywords.any { k -> vid.contains(k) }
+            if (labelHit || idHit) return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findSubmitNodeRecursive(node.getChild(i), labelKeywords, viewIdKeywords)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * Strategy C (v8.0.0): Bottom-right keyboard/compose action tap fallback (~92% width).
+     */
+    fun tapBottomRightActionArea(yFraction: Float = 0.92f): Boolean {
+        val (sw, sh) = getScreenDimensions()
+        val x = sw * 0.92f
+        val y = sh * yFraction.coerceIn(0.45f, 0.96f)
+        return tapAtCoordinates(x, y)
+    }
+
     fun performOpenUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isBlank()) return false
