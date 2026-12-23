@@ -120,6 +120,131 @@ object UnifiedAgentBrain {
         return (listOf(low) + (group ?: emptyList())).distinct()
     }
 
+    private val LAUNCH_CHAIN_BLOCK_WORDS = setOf(
+        "and", "then", "search", "find", "message", "send", "play", "download",
+        "type", "swipe", "scroll", "tap", "click", "call", "write", "ask",
+        "video", "videos", "photo", "photos", "image", "images", "timer", "record",
+        "و", "بعد", "بگو", "پیام", "جستجو", "سرچ", "دانلود", "تایپ", "پخش", "بزن", "برو", "ویدیو", "عکس"
+    )
+
+    private val PERSIAN_APP_ALIASES = mapOf(
+        "تلگرام" to "Telegram",
+        "کروم" to "Chrome",
+        "دوربین" to "Camera",
+        "واتساپ" to "WhatsApp",
+        "اینستاگرام" to "Instagram",
+        "یوتیوب" to "YouTube",
+        "تنظیمات" to "Settings",
+        "گالری" to "Gallery",
+        "یادداشت" to "Notes",
+        "تقویم" to "Calendar",
+        "موزیک" to "Music",
+        "ساعت" to "Clock"
+    )
+
+    fun normalizeAppAlias(rawApp: String): String {
+        val clean = rawApp.trim().replace(Regex("""[?!.,،؟]+$"""), "").trim()
+        return PERSIAN_APP_ALIASES[clean] ?: clean
+    }
+
+    /**
+     * Returns the target app name ONLY for pure single-clause app launches (e.g. "open telegram",
+     * "تلگرام رو باز کن"). Rejects any multi-step/chained command so complex goals still go to the LLM.
+     */
+    fun parsePureAppLaunchTarget(rawCommand: String): String? {
+        var clean = rawCommand.trim()
+            .replace(Regex("""[?!.,،؟]+$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (clean.isBlank()) return null
+
+        // Strip optional leading wake word / politeness
+        clean = clean.replace(Regex("""^(?:hey\s+|ok\s+|hi\s+)?(?:jarvis|جارویس)\s+""", RegexOption.IGNORE_CASE), "").trim()
+        clean = clean.replace(Regex("""^please\s+""", RegexOption.IGNORE_CASE), "").trim()
+
+        val tokens = clean.lowercase(Locale.ROOT).split(" ")
+        if (tokens.any { it in LAUNCH_CHAIN_BLOCK_WORDS }) return null
+
+        val enMatch = Regex("""^(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+app)?$""", RegexOption.IGNORE_CASE).find(clean)
+        if (enMatch != null) {
+            val target = normalizeAppAlias(enMatch.groupValues[1])
+            return target.takeIf { it.isNotBlank() && it.length <= 28 }
+        }
+        val faSuffix = Regex("""^(?:برنامه\s+)?(.+?)\s+(?:رو|را)?\s*باز\s*کن$""").find(clean)
+        if (faSuffix != null) {
+            val target = normalizeAppAlias(faSuffix.groupValues[1])
+            return target.takeIf { it.isNotBlank() && it.length <= 28 }
+        }
+        val faPrefix = Regex("""^باز\s*کن\s+(?:برنامه\s+)?(.+)$""").find(clean)
+        if (faPrefix != null) {
+            val target = normalizeAppAlias(faPrefix.groupValues[1])
+            return target.takeIf { it.isNotBlank() && it.length <= 28 }
+        }
+        return null
+    }
+
+    /**
+     * Detects `"open <app> and <rest>"` so the leading app launch runs in 0 tokens before calling the LLM.
+     */
+    fun splitLeadingAppLaunchGoal(goal: String): Pair<String, String>? {
+        val m = Regex("""^(?:open|launch|start)\s+(?:the\s+)?([a-zA-Z0-9\s]{2,22}?)\s+(?:and|then)\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .find(goal.trim()) ?: return null
+        val app = normalizeAppAlias(m.groupValues[1])
+        val rest = m.groupValues[2].trim()
+        return if (app.isNotBlank() && rest.isNotBlank()) app to rest else null
+    }
+
+    /**
+     * Maps HTTP codes and raw errors into crisp, honest short labels for Dynamic Island & Sticker Pilot.
+     */
+    fun formatShortErrorReason(httpCode: Int, errorMessage: String?): String {
+        val low = errorMessage?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            httpCode == 429 || low.contains("429") || low.contains("rate") || low.contains("quota") -> "Rate limit (429)"
+            httpCode == 401 || httpCode == 403 || low.contains("api key") || low.contains("unauthorized") || low.contains("forbidden") -> "API key error"
+            httpCode == 404 || low.contains("not found") || low.contains("model_not_found") -> "Model not found (404)"
+            httpCode == 408 || low.contains("timeout") || low.contains("timed out") -> "Timed out"
+            low.contains("offline") || low.contains("unable to resolve") || low.contains("network") || low.contains("connect") -> "Offline"
+            else -> "No reply from AI"
+        }
+    }
+
+    /**
+     * Glides StickerPilotOverlay onto the real visible icon/button bounds matching [label] on screen
+     * (falling back to a subtle upper-right corner glide only when the label is not on screen).
+     */
+    fun glideStickerToVisibleLabelOrFallback(context: Context, label: String, statusText: String): Boolean {
+        val acc = JarvisAccessibilityService.instance
+        val root = acc?.rootInActiveWindow
+        val needles = expandSynonyms(label)
+        if (root != null && needles.isNotEmpty()) {
+            val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) }
+            if (found != null) {
+                val rect = Rect()
+                found.getBoundsInScreen(rect)
+                if (!rect.isEmpty) {
+                    StickerPilotOverlay.glideTo(
+                        context,
+                        rect.centerX().toFloat(),
+                        rect.centerY().toFloat(),
+                        StickerPilotOverlay.BuddyState.TAPPING,
+                        statusText
+                    )
+                    return true
+                }
+            }
+        }
+        val dm = context.resources.displayMetrics
+        StickerPilotOverlay.glideTo(
+            context,
+            dm.widthPixels * 0.80f,
+            dm.heightPixels * 0.25f,
+            StickerPilotOverlay.BuddyState.TAPPING,
+            statusText
+        )
+        return false
+    }
+
     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
     const val PER_STEP_TIMEOUT_MS = 18_000L
     const val DEFAULT_SCREEN_WIDTH_PX = 1080
@@ -820,26 +945,12 @@ object UnifiedAgentBrain {
                 if (pkg.isBlank()) {
                     false
                 } else {
-                    val dm = context.resources.displayMetrics
-                    StickerPilotOverlay.glideTo(
-                        context,
-                        dm.widthPixels * 0.5f,
-                        dm.heightPixels * 0.45f,
-                        StickerPilotOverlay.BuddyState.TAPPING,
-                        "Opening ${pkg.take(14)}"
-                    )
+                    glideStickerToVisibleLabelOrFallback(context, pkg, "Opening ${pkg.take(14)}")
                     AppLauncher.launchApp(context, pkg).isNotBlank()
                 }
             }
             "open_camera" -> {
-                val dm = context.resources.displayMetrics
-                StickerPilotOverlay.glideTo(
-                    context,
-                    dm.widthPixels * 0.5f,
-                    dm.heightPixels * 0.45f,
-                    StickerPilotOverlay.BuddyState.TAPPING,
-                    "Opening Camera"
-                )
+                glideStickerToVisibleLabelOrFallback(context, "Camera", "Opening Camera")
                 DeviceController.openCamera(context)
                 true
             }
@@ -939,6 +1050,25 @@ object UnifiedAgentBrain {
         var lastFailureSig = ""
         var consecutiveFailures = 0
         var step = 0
+        var activeGoal = goal
+
+        // 0-token pre-step: if goal is "open <app> and <rest>", launch <app> immediately first
+        val lead = splitLeadingAppLaunchGoal(goal)
+        if (lead != null) {
+            val (leadApp, restGoal) = lead
+            glideStickerToVisibleLabelOrFallback(context, leadApp, "Opening $leadApp")
+            val opened = if (leadApp.equals("Camera", ignoreCase = true)) {
+                DeviceController.openCamera(context); true
+            } else {
+                AppLauncher.launchApp(context, leadApp).isNotBlank()
+            }
+            if (opened) {
+                history.add("0:open_app $leadApp ok")
+                activeGoal = restGoal
+                onProgress("Opening $leadApp...", 0, false)
+                delay(STEP_SETTLE_DELAY_MS)
+            }
+        }
 
         while (maxSteps <= 0 || step < maxSteps) {
             val currentStep = step
@@ -950,7 +1080,7 @@ object UnifiedAgentBrain {
             lastPackage = latestEntry?.packageName.orEmpty()
             lastNodeCount = nodeCount
 
-            val prompt = buildAutonomousStepPrompt(goal, currentStep, maxSteps, history, screenJson, lastPackage)
+            val prompt = buildAutonomousStepPrompt(activeGoal, currentStep, maxSteps, history, screenJson, lastPackage)
             android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
 
             // Vision-on-demand: attach compact 480px/48% shot only when tree is sparse, visual, or after a stall
@@ -1046,13 +1176,16 @@ object UnifiedAgentBrain {
 
             val finalRes = result
             if (finalRes == null || !finalRes.ok) {
-                val errMsg = sanitizeDisplayAndSpeechText(finalRes?.errorMessage ?: "Unable to reach AI provider.")
-                if (step == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(errMsg)) && onNetworkDrop != null) {
-                    onNetworkDrop(errMsg)
+                val rawErr = finalRes?.errorMessage.orEmpty()
+                val shortErr = formatShortErrorReason(finalRes?.httpCode ?: 0, rawErr)
+                if (currentStep == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(rawErr)) && onNetworkDrop != null) {
+                    onNetworkDrop(shortErr)
                     return AgentDecision(reply = "", action = "none", done = true)
                 }
-                onProgress(errMsg, step + 1, true)
-                return AgentDecision(reply = errMsg, action = "none", done = true)
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, shortErr)
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, shortErr)
+                onProgress(shortErr, currentStep + 1, false)
+                return AgentDecision(reply = shortErr, action = "none", done = false)
             }
 
             if (winningEntry != null) {
@@ -1077,10 +1210,10 @@ object UnifiedAgentBrain {
                     StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
                     onProgress(safeReply, step + 1, true)
                 } else {
-                    val failMsg = "Couldn't complete that, sir."
-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Couldn't do that")
-                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, "Couldn't do that")
-                    onProgress(failMsg, step + 1, false)
+                    val failMsg = formatShortErrorReason(finalRes.httpCode, finalRes.text)
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, failMsg)
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
+                    onProgress(failMsg, currentStep + 1, false)
                 }
                 return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
             }

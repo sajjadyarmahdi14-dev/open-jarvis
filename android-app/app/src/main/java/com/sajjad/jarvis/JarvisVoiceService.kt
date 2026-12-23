@@ -3673,6 +3673,31 @@ class JarvisVoiceService : Service() {
         val isFa = isPersianOrArabic(clean)
         val mode = NetworkMonitor.currentMode(applicationContext)
 
+        // v6.7.1 Zero-token instant app launch fast-path for pure single-clause commands (even in ONLINE_AI mode!)
+        val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(clean)
+        if (pureAppTarget != null) {
+            UnifiedAgentBrain.glideStickerToVisibleLabelOrFallback(
+                applicationContext,
+                pureAppTarget,
+                "Opening $pureAppTarget"
+            )
+            val launched = if (pureAppTarget.equals("Camera", ignoreCase = true)) {
+                DeviceController.openCamera(applicationContext)
+                true
+            } else {
+                AppLauncher.launchApp(applicationContext, pureAppTarget).isNotBlank()
+            }
+            if (launched) {
+                val doneLabel = "Opened $pureAppTarget"
+                val spoken = if (isFa) "$pureAppTarget باز شد قربان." else "Opening $pureAppTarget, sir."
+                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, doneLabel)
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
+                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                return
+            }
+        }
+
         // OFFLINE MODE ONLY: route to LocalCommandRouter as offline fallback
         if (mode == NetworkMonitor.RoutingMode.OFFLINE_LOCAL) {
             val local = LocalCommandRouter.route(applicationContext, clean)
