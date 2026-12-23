@@ -1,20 +1,20 @@
-# OpenJarvis v6.9.0 — Rate-Limit Protection, Zero-Token Compound Chaining & Faster Voice
+# OpenJarvis v6.9.1 — Fix Step-2 Timeout & Tap Blocking
 
-- **Branch**: `feat/v6.9.0-rate-limit-and-speed`
-- **Base commit**: `56baf3c4` (`v6.8.0`)
-- **Head commit**: `545d428d` (`versionCode = 73`, `versionName = "6.9.0"`)
+- **Branch**: `feat/v6.9.1-fix-step2-timeout-and-tap`
+- **Base commit**: `545d428d` (`v6.9.0`)
+- **Head commit**: `b5778e3f` (`versionCode = 74`, `versionName = "6.9.1"`)
 - **Do NOT push automatically** — apply locally or via `git apply`.
 
 ## Apply
 ```bash
-git checkout 56baf3c4
-git checkout -b feat/v6.9.0-rate-limit-and-speed
-git apply OpenJarvis-v6.9.0-RateLimitAndSpeed.patch
+git checkout 545d428d
+git checkout -b feat/v6.9.1-fix-step2-timeout-and-tap
+git apply OpenJarvis-v6.9.1-Step2TimeoutAndTapFix.patch
 ```
 
 ## Included Fixes
-1. **Stops 429 rate-limit storms**: `MIN_LLM_CALL_GAP_MS = 1500L` pacing between consecutive cloud LLM calls, HTTP `Retry-After` parsing (`parseRetryAfterMs`), and per-`(key, model)` cooldown (`15s` default) so sibling healthy models on the same key stay usable.
-2. **Kills `"No reply from AI"`**: automatic clean retry WITHOUT optional `thinkingConfig`/`reasoning` flags on `400`/`422` or blank output; `parseOpenAiResponse` now extracts from string `content`, array-of-parts `content`, `reasoning_content`, and `reasoning`.
-3. **Zero-token universal compound chaining**: `parseZeroTokenCompoundSteps` + `executeZeroTokenCompoundSteps` runs `"open Telegram and swipe to Personal"`, `"open Chrome and type hello and enter"`, `"open Instagram and scroll down"`, etc. locally in `<1s` and 0 tokens, handing only remaining AI clauses to `UnifiedAgentBrain`.
-4. **Snappier voice response**: tightened silence thresholds to `2000L` / `2000L` / `1800L` / `1200L` (updated `UltimateV400Test.kt`, `V600RedesignTest.kt`, and `V650RealRoutingAndMicTest.kt`).
-5. **New tests**: `V690RateLimitAndSpeedTest.kt`.
+1. **Explicit timeout & cooldown errors**: Added `TEXT_STEP_TIMEOUT_MS = 14_000L` and `VISION_STEP_TIMEOUT_MS = 25_000L` (keeping `PER_STEP_TIMEOUT_MS = 18_000L` for existing tests). Timeouts (`408`, `SocketTimeoutException`, `InterruptedIOException`) report `"Timed out"` and exhausted cooling-down models report `"Rate limit (429)"` instead of `"No reply from AI"`.
+2. **Skips slow vision screenshot on rich context menus**: Added `isRichContextMenuVisible(screenText)` detecting Reply/Copy/Pin/Translate/Delete/etc. so Step 2 finishes fast in pure text-only mode.
+3. **Zero-token universal Reply guard**: When the goal asks to reply (`reply`/`پاسخ`/`ریپلای`) and a rich context menu is already open, immediately taps `Reply` in 0 tokens.
+4. **StickerPilotOverlay never swallows automated taps**: Added `computeOffsetAnchor(...)` placing the mascot beside `(targetX, targetY)`, temporary `FLAG_NOT_TOUCHABLE` pass-through during taps (`setTemporarilyPassThrough`), and clickable ancestor walking (up to 4 parents) inside `findAndTapLabelNode(...)`.
+5. **New tests**: `V691Step2TimeoutAndTapTest.kt`.

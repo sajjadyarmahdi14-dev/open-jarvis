@@ -105,7 +105,56 @@ object StickerPilotOverlay {
     }
 
     /**
-     * Glides the sticker visibly in a curved arc right to `(targetX, targetY)` and triggers a crisp ripple.
+     * Pure-JVM helper computing a mascot top-left anchor offset BESIDE `(targetX, targetY)`
+     * so the floating sticker NEVER sits directly on top of the exact pixel being tapped.
+     */
+    fun computeOffsetAnchor(
+        targetX: Float,
+        targetY: Float,
+        screenW: Int,
+        screenH: Int,
+        density: Float
+    ): Pair<Int, Int> {
+        val mascotSize = (88f * density).toInt().coerceAtLeast(1)
+        val margin = (24f * density).toInt().coerceAtLeast(8)
+        val placeLeft = targetX > screenW * 0.55f
+        val rawX = if (placeLeft) {
+            targetX.toInt() - mascotSize - margin
+        } else {
+            targetX.toInt() + margin
+        }
+        val maxX = (screenW - mascotSize).coerceAtLeast(0)
+        val maxY = (screenH - mascotSize).coerceAtLeast(48)
+        val destX = rawX.coerceIn(0, maxX)
+        val destY = (targetY.toInt() - mascotSize / 2).coerceIn(48, maxY)
+        return destX to destY
+    }
+
+    /**
+     * Temporarily toggles FLAG_NOT_TOUCHABLE so automated Accessibility dispatchGesture taps
+     * pass cleanly through the mascot without blocking touches (normal drag still works when idle).
+     */
+    fun setTemporarilyPassThrough(passThrough: Boolean, autoRestoreMs: Long = 450L) {
+        mainHandler.post {
+            val v = rootView ?: return@post
+            val lp = layoutParams ?: return@post
+            val wm = runCatching { v.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull() ?: return@post
+            val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            lp.flags = if (passThrough) (lp.flags or flag) else (lp.flags and flag.inv())
+            runCatching { wm.updateViewLayout(v, lp) }
+            if (passThrough && autoRestoreMs > 0L) {
+                mainHandler.postDelayed({
+                    val rv = rootView ?: return@postDelayed
+                    val rlp = layoutParams ?: return@postDelayed
+                    rlp.flags = rlp.flags and flag.inv()
+                    runCatching { wm.updateViewLayout(rv, rlp) }
+                }, autoRestoreMs)
+            }
+        }
+    }
+
+    /**
+     * Glides the sticker visibly in a curved arc right beside `(targetX, targetY)` and triggers a crisp ripple.
      */
     fun glideTo(
         context: Context,
@@ -118,15 +167,22 @@ object StickerPilotOverlay {
         currentBubble = formatBubbleText(state, detail)
         if (!isVisibleEnabled) return
         val appCtx = context.applicationContext
+        if (state == BuddyState.TAPPING) {
+            setTemporarilyPassThrough(true, autoRestoreMs = 520L)
+        }
         mainHandler.post {
             val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
             val view = ensureAttached(appCtx) ?: return@post
             val lp = layoutParams ?: return@post
 
-            val density = appCtx.resources.displayMetrics.density
-            val halfW = (44f * density).toInt()
-            val destX = (targetX.toInt() - halfW).coerceAtLeast(0)
-            val destY = (targetY.toInt() - halfW).coerceAtLeast(48)
+            val dm = appCtx.resources.displayMetrics
+            val (destX, destY) = computeOffsetAnchor(
+                targetX = targetX,
+                targetY = targetY,
+                screenW = dm.widthPixels.coerceAtLeast(1),
+                screenH = dm.heightPixels.coerceAtLeast(1),
+                density = dm.density.coerceAtLeast(1f)
+            )
             val startX = lp.x.toFloat()
             val startY = lp.y.toFloat()
 

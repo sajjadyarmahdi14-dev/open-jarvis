@@ -205,9 +205,10 @@ object UnifiedAgentBrain {
             httpCode == 429 || low.contains("429") || low.contains("rate") || low.contains("quota") -> "Rate limit (429)"
             httpCode == 401 || httpCode == 403 || low.contains("api key") || low.contains("unauthorized") || low.contains("forbidden") -> "API key error"
             httpCode == 404 || low.contains("not found") || low.contains("model_not_found") -> "Model not found (404)"
-            httpCode == 408 || low.contains("timeout") || low.contains("timed out") -> "Timed out"
+            httpCode == 408 || low.contains("timeout") || low.contains("timed out") || low.contains("sockettimeout") || low.contains("interruptedio") -> "Timed out"
             low.contains("offline") || low.contains("unable to resolve") || low.contains("network") || low.contains("connect") -> "Offline"
             low.contains("empty output") || low.contains("empty response") -> "Empty AI reply"
+            low.contains("cooldown") || low.contains("cooling down") -> "Rate limit (429)"
             else -> "No reply from AI"
         }
     }
@@ -588,6 +589,8 @@ object UnifiedAgentBrain {
 
     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
     const val PER_STEP_TIMEOUT_MS = 18_000L
+    const val TEXT_STEP_TIMEOUT_MS = 14_000L
+    const val VISION_STEP_TIMEOUT_MS = 25_000L
     const val DEFAULT_SCREEN_WIDTH_PX = 1080
     const val DEFAULT_SCREEN_HEIGHT_PX = 2400
 
@@ -764,12 +767,36 @@ object UnifiedAgentBrain {
      * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
      * User never needs to say "look at my screen".
      */
+    private val CONTEXT_MENU_TOKENS = listOf(
+        "reply", "copy", "copy link", "pin", "translate", "report", "delete", "forward", "share",
+        "پاسخ", "کپی", "سنجاق", "ترجمه", "گزارش", "حذف", "فوروارد", "اشتراک"
+    )
+
+    /**
+     * Detects when a rich text context menu or dialog (e.g. Telegram Reply/Copy/Pin/Delete) is open
+     * so we skip slow screenshot uploads and finish Step 2 in 2-4s via pure UI-tree mode.
+     */
+    fun isRichContextMenuVisible(screenText: String): Boolean {
+        if (screenText.isBlank()) return false
+        val low = screenText.lowercase(Locale.ROOT)
+        var hits = 0
+        for (tok in CONTEXT_MENU_TOKENS) {
+            if (low.contains(tok)) {
+                hits++
+                if (hits >= 2) return true
+            }
+        }
+        return false
+    }
+
     fun shouldAttachPixelVision(
         nodeCount: Int,
         packageName: String,
         goal: String,
-        prevStepFailed: Boolean = false
+        prevStepFailed: Boolean = false,
+        screenText: String = ""
     ): Boolean {
+        if (isRichContextMenuVisible(screenText)) return false
         if (prevStepFailed) return true
         if (nodeCount < MIN_NODES_SKIP_VISION) return true
         val pkgLow = packageName.lowercase(Locale.ROOT)
@@ -1422,11 +1449,24 @@ object UnifiedAgentBrain {
             lastPackage = latestEntry?.packageName.orEmpty()
             lastNodeCount = nodeCount
 
+            // v6.9.1 Zero-token universal Reply menu guard: if goal wants to reply and a Reply button is already open, tap it immediately
+            val goalLowGuard = activeGoal.lowercase(Locale.ROOT)
+            val wantsReplyTap = goalLowGuard.contains("reply") || goalLowGuard.contains("پاسخ") || goalLowGuard.contains("ریپلای")
+            if (wantsReplyTap && isRichContextMenuVisible(screenJson)) {
+                val acc = JarvisAccessibilityService.instance
+                if (acc != null && findAndTapLabelNode(context, acc, "Reply")) {
+                    history.add("${currentStep + 1}:tap Reply ok (0-tok)")
+                    onProgress("Tapping Reply...", currentStep + 1, false)
+                    delay(450L)
+                    continue
+                }
+            }
+
             val prompt = buildAutonomousStepPrompt(activeGoal, currentStep, maxSteps, history, screenJson, lastPackage)
             android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
 
-            // Vision-on-demand: attach compact 480px/48% shot only when tree is sparse, visual, or after a stall
-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0)
+            // Vision-on-demand: skip screenshot when rich text context menu is open (Reply/Copy/Pin/Delete)
+            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
             val screenshotB64 = if (wantsShot) {
                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
                 if (!b64.isNullOrBlank()) {
@@ -1485,7 +1525,8 @@ object UnifiedAgentBrain {
                     lastLlmCallStartMs = System.currentTimeMillis()
                     val tryCfg = candidateCfg.copy(model = tryModel)
                     val startMs = lastLlmCallStartMs
-                    val r = kotlinx.coroutines.withTimeoutOrNull(PER_STEP_TIMEOUT_MS) {
+                    val stepTimeoutMs = if (!screenshotB64.isNullOrBlank()) VISION_STEP_TIMEOUT_MS else TEXT_STEP_TIMEOUT_MS
+                    val r = kotlinx.coroutines.withTimeoutOrNull(stepTimeoutMs) {
                         DirectLlmClient.completeVisionJson(
                             prompt = prompt,
                             screenshotBase64Jpeg = screenshotB64,
@@ -1497,7 +1538,7 @@ object UnifiedAgentBrain {
                         provider = tryCfg.provider,
                         model = tryCfg.model,
                         httpCode = 408,
-                        errorMessage = "Step timed out — trying next model"
+                        errorMessage = "Timed out after ${stepTimeoutMs / 1000}s"
                     )
                     val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                     result = r
@@ -1531,8 +1572,8 @@ object UnifiedAgentBrain {
 
             val finalRes = result
             if (finalRes == null || !finalRes.ok) {
-                val rawErr = finalRes?.errorMessage.orEmpty()
-                val shortErr = formatShortErrorReason(finalRes?.httpCode ?: 0, rawErr)
+                val rawErr = finalRes?.errorMessage ?: "All models cooling down"
+                val shortErr = formatShortErrorReason(finalRes?.httpCode ?: 429, rawErr)
                 if (currentStep == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(rawErr)) && onNetworkDrop != null) {
                     onNetworkDrop(shortErr)
                     return AgentDecision(reply = "", action = "none", done = true)
@@ -1641,9 +1682,19 @@ object UnifiedAgentBrain {
             )
             GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
         }
-        return if (found.isClickable) {
-            found.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } else if (!rect.isEmpty) {
+        // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
+        var target: AccessibilityNodeInfo? = found
+        var depth = 0
+        while (target != null && depth < 4) {
+            if (target.isClickable) {
+                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                break
+            }
+            target = target.parent
+            depth++
+        }
+        return if (!rect.isEmpty) {
+            StickerPilotOverlay.setTemporarilyPassThrough(true, autoRestoreMs = 520L)
             acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
         } else {
             false

@@ -1,0 +1,312 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 58dc2a99..e335e1c3 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 73
+-        versionName = "6.9.0"
++        versionCode = 74
++        versionName = "6.9.1"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+index 69478a3b..91d0e987 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+@@ -105,7 +105,56 @@ object StickerPilotOverlay {
+     }
+ 
+     /**
+-     * Glides the sticker visibly in a curved arc right to `(targetX, targetY)` and triggers a crisp ripple.
++     * Pure-JVM helper computing a mascot top-left anchor offset BESIDE `(targetX, targetY)`
++     * so the floating sticker NEVER sits directly on top of the exact pixel being tapped.
++     */
++    fun computeOffsetAnchor(
++        targetX: Float,
++        targetY: Float,
++        screenW: Int,
++        screenH: Int,
++        density: Float
++    ): Pair<Int, Int> {
++        val mascotSize = (88f * density).toInt().coerceAtLeast(1)
++        val margin = (24f * density).toInt().coerceAtLeast(8)
++        val placeLeft = targetX > screenW * 0.55f
++        val rawX = if (placeLeft) {
++            targetX.toInt() - mascotSize - margin
++        } else {
++            targetX.toInt() + margin
++        }
++        val maxX = (screenW - mascotSize).coerceAtLeast(0)
++        val maxY = (screenH - mascotSize).coerceAtLeast(48)
++        val destX = rawX.coerceIn(0, maxX)
++        val destY = (targetY.toInt() - mascotSize / 2).coerceIn(48, maxY)
++        return destX to destY
++    }
++
++    /**
++     * Temporarily toggles FLAG_NOT_TOUCHABLE so automated Accessibility dispatchGesture taps
++     * pass cleanly through the mascot without blocking touches (normal drag still works when idle).
++     */
++    fun setTemporarilyPassThrough(passThrough: Boolean, autoRestoreMs: Long = 450L) {
++        mainHandler.post {
++            val v = rootView ?: return@post
++            val lp = layoutParams ?: return@post
++            val wm = runCatching { v.context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager }.getOrNull() ?: return@post
++            val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++            lp.flags = if (passThrough) (lp.flags or flag) else (lp.flags and flag.inv())
++            runCatching { wm.updateViewLayout(v, lp) }
++            if (passThrough && autoRestoreMs > 0L) {
++                mainHandler.postDelayed({
++                    val rv = rootView ?: return@postDelayed
++                    val rlp = layoutParams ?: return@postDelayed
++                    rlp.flags = rlp.flags and flag.inv()
++                    runCatching { wm.updateViewLayout(rv, rlp) }
++                }, autoRestoreMs)
++            }
++        }
++    }
++
++    /**
++     * Glides the sticker visibly in a curved arc right beside `(targetX, targetY)` and triggers a crisp ripple.
+      */
+     fun glideTo(
+         context: Context,
+@@ -118,15 +167,22 @@ object StickerPilotOverlay {
+         currentBubble = formatBubbleText(state, detail)
+         if (!isVisibleEnabled) return
+         val appCtx = context.applicationContext
++        if (state == BuddyState.TAPPING) {
++            setTemporarilyPassThrough(true, autoRestoreMs = 520L)
++        }
+         mainHandler.post {
+             val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
+             val view = ensureAttached(appCtx) ?: return@post
+             val lp = layoutParams ?: return@post
+ 
+-            val density = appCtx.resources.displayMetrics.density
+-            val halfW = (44f * density).toInt()
+-            val destX = (targetX.toInt() - halfW).coerceAtLeast(0)
+-            val destY = (targetY.toInt() - halfW).coerceAtLeast(48)
++            val dm = appCtx.resources.displayMetrics
++            val (destX, destY) = computeOffsetAnchor(
++                targetX = targetX,
++                targetY = targetY,
++                screenW = dm.widthPixels.coerceAtLeast(1),
++                screenH = dm.heightPixels.coerceAtLeast(1),
++                density = dm.density.coerceAtLeast(1f)
++            )
+             val startX = lp.x.toFloat()
+             val startY = lp.y.toFloat()
+ 
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index fb790490..2f144107 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -205,9 +205,10 @@ object UnifiedAgentBrain {
+             httpCode == 429 || low.contains("429") || low.contains("rate") || low.contains("quota") -> "Rate limit (429)"
+             httpCode == 401 || httpCode == 403 || low.contains("api key") || low.contains("unauthorized") || low.contains("forbidden") -> "API key error"
+             httpCode == 404 || low.contains("not found") || low.contains("model_not_found") -> "Model not found (404)"
+-            httpCode == 408 || low.contains("timeout") || low.contains("timed out") -> "Timed out"
++            httpCode == 408 || low.contains("timeout") || low.contains("timed out") || low.contains("sockettimeout") || low.contains("interruptedio") -> "Timed out"
+             low.contains("offline") || low.contains("unable to resolve") || low.contains("network") || low.contains("connect") -> "Offline"
+             low.contains("empty output") || low.contains("empty response") -> "Empty AI reply"
++            low.contains("cooldown") || low.contains("cooling down") -> "Rate limit (429)"
+             else -> "No reply from AI"
+         }
+     }
+@@ -588,6 +589,8 @@ object UnifiedAgentBrain {
+ 
+     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
+     const val PER_STEP_TIMEOUT_MS = 18_000L
++    const val TEXT_STEP_TIMEOUT_MS = 14_000L
++    const val VISION_STEP_TIMEOUT_MS = 25_000L
+     const val DEFAULT_SCREEN_WIDTH_PX = 1080
+     const val DEFAULT_SCREEN_HEIGHT_PX = 2400
+ 
+@@ -764,12 +767,36 @@ object UnifiedAgentBrain {
+      * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
+      * User never needs to say "look at my screen".
+      */
++    private val CONTEXT_MENU_TOKENS = listOf(
++        "reply", "copy", "copy link", "pin", "translate", "report", "delete", "forward", "share",
++        "پاسخ", "کپی", "سنجاق", "ترجمه", "گزارش", "حذف", "فوروارد", "اشتراک"
++    )
++
++    /**
++     * Detects when a rich text context menu or dialog (e.g. Telegram Reply/Copy/Pin/Delete) is open
++     * so we skip slow screenshot uploads and finish Step 2 in 2-4s via pure UI-tree mode.
++     */
++    fun isRichContextMenuVisible(screenText: String): Boolean {
++        if (screenText.isBlank()) return false
++        val low = screenText.lowercase(Locale.ROOT)
++        var hits = 0
++        for (tok in CONTEXT_MENU_TOKENS) {
++            if (low.contains(tok)) {
++                hits++
++                if (hits >= 2) return true
++            }
++        }
++        return false
++    }
++
+     fun shouldAttachPixelVision(
+         nodeCount: Int,
+         packageName: String,
+         goal: String,
+-        prevStepFailed: Boolean = false
++        prevStepFailed: Boolean = false,
++        screenText: String = ""
+     ): Boolean {
++        if (isRichContextMenuVisible(screenText)) return false
+         if (prevStepFailed) return true
+         if (nodeCount < MIN_NODES_SKIP_VISION) return true
+         val pkgLow = packageName.lowercase(Locale.ROOT)
+@@ -1422,11 +1449,24 @@ object UnifiedAgentBrain {
+             lastPackage = latestEntry?.packageName.orEmpty()
+             lastNodeCount = nodeCount
+ 
++            // v6.9.1 Zero-token universal Reply menu guard: if goal wants to reply and a Reply button is already open, tap it immediately
++            val goalLowGuard = activeGoal.lowercase(Locale.ROOT)
++            val wantsReplyTap = goalLowGuard.contains("reply") || goalLowGuard.contains("پاسخ") || goalLowGuard.contains("ریپلای")
++            if (wantsReplyTap && isRichContextMenuVisible(screenJson)) {
++                val acc = JarvisAccessibilityService.instance
++                if (acc != null && findAndTapLabelNode(context, acc, "Reply")) {
++                    history.add("${currentStep + 1}:tap Reply ok (0-tok)")
++                    onProgress("Tapping Reply...", currentStep + 1, false)
++                    delay(450L)
++                    continue
++                }
++            }
++
+             val prompt = buildAutonomousStepPrompt(activeGoal, currentStep, maxSteps, history, screenJson, lastPackage)
+             android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
+ 
+-            // Vision-on-demand: attach compact 480px/48% shot only when tree is sparse, visual, or after a stall
+-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0)
++            // Vision-on-demand: skip screenshot when rich text context menu is open (Reply/Copy/Pin/Delete)
++            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
+             val screenshotB64 = if (wantsShot) {
+                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+                 if (!b64.isNullOrBlank()) {
+@@ -1485,7 +1525,8 @@ object UnifiedAgentBrain {
+                     lastLlmCallStartMs = System.currentTimeMillis()
+                     val tryCfg = candidateCfg.copy(model = tryModel)
+                     val startMs = lastLlmCallStartMs
+-                    val r = kotlinx.coroutines.withTimeoutOrNull(PER_STEP_TIMEOUT_MS) {
++                    val stepTimeoutMs = if (!screenshotB64.isNullOrBlank()) VISION_STEP_TIMEOUT_MS else TEXT_STEP_TIMEOUT_MS
++                    val r = kotlinx.coroutines.withTimeoutOrNull(stepTimeoutMs) {
+                         DirectLlmClient.completeVisionJson(
+                             prompt = prompt,
+                             screenshotBase64Jpeg = screenshotB64,
+@@ -1497,7 +1538,7 @@ object UnifiedAgentBrain {
+                         provider = tryCfg.provider,
+                         model = tryCfg.model,
+                         httpCode = 408,
+-                        errorMessage = "Step timed out — trying next model"
++                        errorMessage = "Timed out after ${stepTimeoutMs / 1000}s"
+                     )
+                     val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                     result = r
+@@ -1531,8 +1572,8 @@ object UnifiedAgentBrain {
+ 
+             val finalRes = result
+             if (finalRes == null || !finalRes.ok) {
+-                val rawErr = finalRes?.errorMessage.orEmpty()
+-                val shortErr = formatShortErrorReason(finalRes?.httpCode ?: 0, rawErr)
++                val rawErr = finalRes?.errorMessage ?: "All models cooling down"
++                val shortErr = formatShortErrorReason(finalRes?.httpCode ?: 429, rawErr)
+                 if (currentStep == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(rawErr)) && onNetworkDrop != null) {
+                     onNetworkDrop(shortErr)
+                     return AgentDecision(reply = "", action = "none", done = true)
+@@ -1641,9 +1682,19 @@ object UnifiedAgentBrain {
+             )
+             GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+         }
+-        return if (found.isClickable) {
+-            found.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+-        } else if (!rect.isEmpty) {
++        // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
++        var target: AccessibilityNodeInfo? = found
++        var depth = 0
++        while (target != null && depth < 4) {
++            if (target.isClickable) {
++                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
++                break
++            }
++            target = target.parent
++            depth++
++        }
++        return if (!rect.isEmpty) {
++            StickerPilotOverlay.setTemporarilyPassThrough(true, autoRestoreMs = 520L)
+             acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+         } else {
+             false
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V691Step2TimeoutAndTapTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V691Step2TimeoutAndTapTest.kt
+new file mode 100644
+index 00000000..b20a42dc
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V691Step2TimeoutAndTapTest.kt
+@@ -0,0 +1,59 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class V691Step2TimeoutAndTapTest {
++
++    @Test
++    fun formatShortErrorReason_distinguishesTimeoutCooldownAndEmptyReply() {
++        assertEquals("Timed out", UnifiedAgentBrain.formatShortErrorReason(408, "Timed out after 14s"))
++        assertEquals("Timed out", UnifiedAgentBrain.formatShortErrorReason(0, "SocketTimeoutException: Read timed out"))
++        assertEquals("Timed out", UnifiedAgentBrain.formatShortErrorReason(0, "InterruptedIOException"))
++        assertEquals("Rate limit (429)", UnifiedAgentBrain.formatShortErrorReason(429, "All models cooling down"))
++        assertEquals("Empty AI reply", UnifiedAgentBrain.formatShortErrorReason(200, "Planner returned empty output."))
++        assertEquals(14_000L, UnifiedAgentBrain.TEXT_STEP_TIMEOUT_MS)
++        assertEquals(25_000L, UnifiedAgentBrain.VISION_STEP_TIMEOUT_MS)
++    }
++
++    @Test
++    fun shouldAttachPixelVision_skipsVisionWhenRichContextMenuIsVisible() {
++        val telegramMenu = """{"elements":[{"text":"Reply"},{"text":"Copy"},{"text":"Pin"},{"text":"Translate"},{"text":"Delete"}]}"""
++        assertTrue(UnifiedAgentBrain.isRichContextMenuVisible(telegramMenu))
++        // Even with prevStepFailed or low nodeCount, a rich context menu should run fast text-only
++        assertFalse(
++            UnifiedAgentBrain.shouldAttachPixelVision(
++                nodeCount = 5,
++                packageName = "org.telegram.messenger",
++                goal = "reply hello",
++                prevStepFailed = true,
++                screenText = telegramMenu
++            )
++        )
++        assertFalse(UnifiedAgentBrain.isRichContextMenuVisible("Home screen wallpaper"))
++        assertTrue(
++            UnifiedAgentBrain.shouldAttachPixelVision(
++                nodeCount = 3,
++                packageName = "com.example.app",
++                goal = "tap button",
++                screenText = "Home screen wallpaper"
++            )
++        )
++    }
++
++    @Test
++    fun computeOffsetAnchor_keepsStickerClearOfExactTapPixel() {
++        val density = 3f
++        val mascotSize = (88f * density).toInt()
++
++        // Target on left side of screen -> mascot sits to the RIGHT of targetX
++        val (lx, _) = StickerPilotOverlay.computeOffsetAnchor(200f, 900f, 1080, 2400, density)
++        assertTrue("Expected mascot left edge > targetX (200), got $lx", lx > 200)
++
++        // Target on right side of screen -> mascot sits to the LEFT of targetX
++        val (rx, _) = StickerPilotOverlay.computeOffsetAnchor(880f, 900f, 1080, 2400, density)
++        assertTrue("Expected mascot right edge < targetX (880), got ${rx + mascotSize}", rx + mascotSize < 880)
++    }
++}
