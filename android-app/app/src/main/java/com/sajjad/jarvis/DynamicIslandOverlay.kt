@@ -65,7 +65,11 @@ object DynamicIslandOverlay {
             IslandState.ERROR -> if (isFa) "خطا رخ داد" else "Something went wrong"
         }
         val sanitizedCaption = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(rawCaption)
-        val cleanCaption = sanitizedCaption.trim().ifBlank { defaultCaption }.take(34)
+        val cleanCaption = sanitizedCaption.trim()
+            .takeUnless { UnifiedAgentBrain.isNullLikePlaceholder(it) }
+            .orEmpty()
+            .ifBlank { defaultCaption }
+            .take(34)
         val widthDp = when (state) {
             IslandState.IDLE -> 44f
             IslandState.LISTENING -> 212f

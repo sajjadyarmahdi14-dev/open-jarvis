@@ -3729,7 +3729,7 @@ class JarvisVoiceService : Service() {
                         DynamicIslandOverlay.show(
                             applicationContext,
                             if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
-                            cleanReply.ifBlank { if (isDone) "Done" else "Step $step" }.take(38),
+                            cleanReply.ifBlank { if (isDone) "Done" else "Working..." }.take(38),
                             isFa
                         )
                     }

@@ -80,7 +80,7 @@ class V620DualModeVisionTest {
 
     @Test
     fun universalActionsParseCleanlyAndMaxStepsHasMultiStepHeadroom() {
-        assertEquals(12, UnifiedAgentBrain.MAX_STEPS)
+        assertEquals(0, UnifiedAgentBrain.MAX_STEPS)
         val actions = listOf("tap_label", "long_press", "double_tap", "scroll", "drag", "recents", "wait", "done")
         for (a in actions) {
             val res = UnifiedAgentBrain.parseResponse("""{"reply":"ok","action":"$a","done":false,"x":100,"y":200,"x2":100,"y2":800,"label":"Pro"}""")

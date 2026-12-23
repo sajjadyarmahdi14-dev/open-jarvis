@@ -30,7 +30,9 @@ object UnifiedAgentBrain {
         "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
     )
 
-    const val MAX_STEPS = 12
+    /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
+    const val MAX_STEPS = 0
+    const val MAX_CONSECUTIVE_STALLS = 5
     const val PER_STEP_TIMEOUT_MS = 18_000L
     const val DEFAULT_SCREEN_WIDTH_PX = 1080
     const val DEFAULT_SCREEN_HEIGHT_PX = 2400
@@ -60,14 +62,75 @@ object UnifiedAgentBrain {
         }
     }
 
+    private val NULL_PLACEHOLDERS = setOf("null", "none", "undefined", "nan", "n/a", "nil")
+
+    fun isNullLikePlaceholder(text: String?): Boolean {
+        val low = text?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return low.isBlank() || low in NULL_PLACEHOLDERS
+    }
+
     /**
-     * Hard firewall preventing raw JSON syntax/keys (`"reply":`, `"action":`, `{`, `}`) or bracket
-     * action tags from EVER leaking to TTS or the Dynamic Island UI.
+     * Android `JSONObject.optString(key, "")` returns literal `"null"` when a field is JSON null.
+     * This helper guarantees JSON null / missing / placeholder values always become `""`.
+     */
+    fun safeJsonString(json: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (json.has(k) && !json.isNull(k)) {
+                val v = json.optString(k, "").trim()
+                if (!isNullLikePlaceholder(v)) return v
+            }
+        }
+        return ""
+    }
+
+    /**
+     * Maps LLM action aliases (`launchApp`, `launch_app`, `open`, `start_app`, etc.) onto VALID_ACTIONS.
+     */
+    fun normalizeActionName(rawAction: String): String {
+        val norm = rawAction.trim().lowercase(Locale.ROOT)
+        if (norm in VALID_ACTIONS) return norm
+        return when (norm) {
+            "openapp", "launch_app", "launchapp", "open", "start_app", "startapp", "app" -> "open_app"
+            "opencamera", "camera", "launch_camera", "launchcamera" -> "open_camera"
+            "taplabel", "click", "click_label", "press_label" -> "tap_label"
+            "pressenter", "enter", "submit" -> "press_enter"
+            "switchcamera", "flip_camera", "flipcamera" -> "switch_camera"
+            "takephoto", "shutter", "capture_photo" -> "take_photo"
+            else -> "none"
+        }
+    }
+
+    /**
+     * Generates a concise human-readable status message when the LLM omits or nulls `reply`.
+     */
+    fun describeActionStatus(action: String, label: String = "", text: String = "", direction: String = ""): String {
+        val target = label.ifBlank { text }.trim()
+        return when (action) {
+            "open_app" -> if (target.isNotBlank()) "Opening $target..." else "Opening app..."
+            "open_camera" -> "Opening Camera..."
+            "switch_camera" -> "Switching camera..."
+            "take_photo" -> "Taking photo..."
+            "tap_label" -> if (target.isNotBlank()) "Tapping $target..." else "Tapping..."
+            "tap" -> if (target.isNotBlank()) "Tapping $target..." else "Tapping..."
+            "type" -> if (text.isNotBlank()) "Typing ${text.take(18)}..." else "Typing..."
+            "press_enter" -> "Pressing Enter..."
+            "swipe" -> if (direction.isNotBlank()) "Swiping $direction..." else "Swiping..."
+            "scroll" -> if (direction.isNotBlank()) "Scrolling $direction..." else "Scrolling..."
+            "back" -> "Going back..."
+            "home" -> "Going home..."
+            "done" -> "Done!"
+            else -> ""
+        }
+    }
+
+    /**
+     * Hard firewall preventing raw JSON syntax/keys (`"reply":`, `"action":`, `{`, `}`), literal
+     * `"null"` / `"None"` / `"undefined"`, or bracket action tags from EVER leaking to TTS or UI.
      */
     fun sanitizeDisplayAndSpeechText(raw: String): String {
-        if (raw.isBlank()) return ""
+        if (isNullLikePlaceholder(raw)) return ""
         var clean = stripRawActionTags(raw)
-        if (clean.isBlank()) return ""
+        if (isNullLikePlaceholder(clean)) return ""
         val looksLikeJson = JSON_LEAK_RE.containsMatchIn(clean) ||
             (clean.contains('{') && clean.contains(':')) ||
             (clean.contains('}') && clean.contains('"'))
@@ -81,12 +144,12 @@ object UnifiedAgentBrain {
                     .replace("\\'", "'")
                     .trim()
                 val safe = stripRawActionTags(unescaped)
-                return if (JSON_LEAK_RE.containsMatchIn(safe)) "" else safe
+                return if (isNullLikePlaceholder(safe) || JSON_LEAK_RE.containsMatchIn(safe)) "" else safe
             }
-            // Strip raw JSON object/fragments cleanly rather than speaking braces/keys aloud
             return ""
         }
-        return clean.replace("{", "").replace("}", "").replace(Regex("""\s{2,}"""), " ").trim()
+        val finalClean = clean.replace("{", "").replace("}", "").replace(Regex("""\s{2,}"""), " ").trim()
+        return if (isNullLikePlaceholder(finalClean)) "" else finalClean
     }
 
     private fun extractStringField(src: String, vararg keys: String): String {
@@ -227,11 +290,13 @@ object UnifiedAgentBrain {
                 .replace(Regex(""",\s*([}\]])"""), "$1")
             val parsed = runCatching {
                 val json = JSONObject(candidate)
-                val rawAction = json.optString("action", "none").trim().lowercase(Locale.ROOT)
-                val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
-                val reply = sanitizeDisplayAndSpeechText(json.optString("reply", ""))
-                val rawDir = json.optString("direction", json.optString("dir", "")).trim().lowercase(Locale.ROOT)
-                val rawLabel = json.optString("label", json.optString("target", "")).trim()
+                val rawAction = safeJsonString(json, "action").lowercase(Locale.ROOT)
+                val safeAction = normalizeActionName(rawAction)
+                val rawDir = safeJsonString(json, "direction", "dir").lowercase(Locale.ROOT)
+                val rawLabel = safeJsonString(json, "label", "target", "app", "package", "name")
+                val textVal = safeJsonString(json, "text")
+                val parsedReply = sanitizeDisplayAndSpeechText(safeJsonString(json, "reply"))
+                val reply = parsedReply.ifBlank { describeActionStatus(safeAction, rawLabel, textVal, rawDir) }
                 val xVal = normalizeCoord(json.optDouble("x", 0.0), screenWidthPx)
                 val yVal = normalizeCoord(json.optDouble("y", 0.0), screenHeightPx)
                 val x2Val = normalizeCoord(json.optDouble("x2", 0.0), screenWidthPx)
@@ -245,7 +310,7 @@ object UnifiedAgentBrain {
                     y = yVal,
                     x2 = x2Val,
                     y2 = y2Val,
-                    text = json.optString("text", "").trim(),
+                    text = textVal,
                     label = rawLabel,
                     direction = rawDir
                 )
@@ -256,13 +321,13 @@ object UnifiedAgentBrain {
         // Tolerant regex fallback for truncated, malformed, or single-quoted JSON outputs
         if (JSON_LEAK_RE.containsMatchIn(unwrapped) || unwrapped.startsWith("{")) {
             val rawAction = extractStringField(unwrapped, "action").lowercase(Locale.ROOT)
-            val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
+            val safeAction = normalizeActionName(rawAction)
+            val rawDir = extractStringField(unwrapped, "direction", "dir").lowercase(Locale.ROOT)
+            val rawLabel = extractStringField(unwrapped, "label", "target", "app", "package", "name")
+            val textVal = extractStringField(unwrapped, "text")
             val reply = sanitizeDisplayAndSpeechText(
                 extractStringField(unwrapped, "reply").ifBlank { unwrapped }
-            )
-            val rawDir = extractStringField(unwrapped, "direction", "dir").lowercase(Locale.ROOT)
-            val rawLabel = extractStringField(unwrapped, "label", "target")
-            val textVal = extractStringField(unwrapped, "text")
+            ).ifBlank { describeActionStatus(safeAction, rawLabel, textVal, rawDir) }
             val xVal = normalizeCoord(extractDoubleField(unwrapped, "x") ?: 0.0, screenWidthPx)
             val yVal = normalizeCoord(extractDoubleField(unwrapped, "y") ?: 0.0, screenHeightPx)
             val x2Val = normalizeCoord(extractDoubleField(unwrapped, "x2") ?: 0.0, screenWidthPx)
@@ -651,9 +716,29 @@ object UnifiedAgentBrain {
             "home" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME) ?: false
             "open_app" -> {
                 val pkg = if (decision.label.isNotBlank()) decision.label else decision.text
-                if (pkg.isBlank()) false else AppLauncher.launchApp(context, pkg).isNotBlank()
+                if (pkg.isBlank()) {
+                    false
+                } else {
+                    val dm = context.resources.displayMetrics
+                    StickerPilotOverlay.glideTo(
+                        context,
+                        dm.widthPixels * 0.5f,
+                        dm.heightPixels * 0.45f,
+                        StickerPilotOverlay.BuddyState.TAPPING,
+                        "Opening ${pkg.take(14)}"
+                    )
+                    AppLauncher.launchApp(context, pkg).isNotBlank()
+                }
             }
             "open_camera" -> {
+                val dm = context.resources.displayMetrics
+                StickerPilotOverlay.glideTo(
+                    context,
+                    dm.widthPixels * 0.5f,
+                    dm.heightPixels * 0.45f,
+                    StickerPilotOverlay.BuddyState.TAPPING,
+                    "Opening Camera"
+                )
                 DeviceController.openCamera(context)
                 true
             }
@@ -716,7 +801,11 @@ object UnifiedAgentBrain {
         append("""{"reply":"short natural progress update","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
         append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
         append("Set done=true ONLY when the entire goal is finished on screen.\n")
-        append("Step: ${stepIndex + 1}/$maxSteps\n")
+        if (maxSteps > 0) {
+            append("Step: ${stepIndex + 1}/$maxSteps\n")
+        } else {
+            append("Step: ${stepIndex + 1}\n")
+        }
         if (stepHistory.isNotEmpty()) {
             append("PREVIOUS_STEPS:\n")
             stepHistory.takeLast(5).forEachIndexed { idx, h -> append("${idx + 1}. $h\n") }
@@ -745,8 +834,13 @@ object UnifiedAgentBrain {
         val baseCfg = ServerConfig.loadDirectLlmConfig(context)
         val history = mutableListOf<String>()
         var lastDecision = AgentDecision(reply = "", action = "none", done = true)
+        var lastFailureSig = ""
+        var consecutiveFailures = 0
+        var step = 0
 
-        for (step in 0 until maxSteps) {
+        while (maxSteps <= 0 || step < maxSteps) {
+            val currentStep = step
+            step++
             val screenJson = readRedactedScreenJson(context)
             val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
 
@@ -773,9 +867,9 @@ object UnifiedAgentBrain {
                 null
             }
 
-            val stepLabel = "Step ${step + 1}/$maxSteps"
-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, stepLabel)
-            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, stepLabel)
+            val humanStatus = if (currentStep == 0) "Checking screen..." else "Working..."
+            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, humanStatus)
+            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, humanStatus)
 
             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
@@ -871,24 +965,58 @@ object UnifiedAgentBrain {
                 screenHeightPx = dm.heightPixels.coerceAtLeast(1)
             )
             lastDecision = decision
-            val safeReply = sanitizeDisplayAndSpeechText(decision.reply)
-            if (safeReply.isNotBlank()) {
-                onProgress(safeReply, step + 1, decision.done || decision.action == "none")
+            val rawSafeReply = sanitizeDisplayAndSpeechText(decision.reply)
+            val safeReply = rawSafeReply.ifBlank {
+                describeActionStatus(decision.action, decision.label, decision.text, decision.direction)
             }
 
             if (decision.action == "none") {
-                return decision.copy(reply = safeReply, done = true)
+                if (safeReply.isNotBlank()) {
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
+                    onProgress(safeReply, step + 1, true)
+                } else {
+                    val failMsg = "Couldn't complete that, sir."
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Couldn't do that")
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, "Couldn't do that")
+                    onProgress(failMsg, step + 1, false)
+                }
+                return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
+            }
+
+            if (safeReply.isNotBlank()) {
+                onProgress(safeReply, step + 1, false)
             }
 
             val ok = executeDecision(context, decision)
             history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
 
+            if (ok) {
+                lastFailureSig = ""
+                consecutiveFailures = 0
+            } else {
+                val failSig = "${decision.action}|${decision.label}|${decision.direction}"
+                consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
+                lastFailureSig = failSig
+                val errMsg = "Couldn't ${decision.action.replace('_', ' ')}."
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Retrying...")
+                if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {
+                    val stallMsg = "Got stuck after $consecutiveFailures tries — stopping."
+                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Stuck — stopped")
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stallMsg)
+                    return decision.copy(reply = stallMsg, done = false)
+                }
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying another way...")
+            }
+
             if (decision.done) {
                 StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
-                return decision.copy(reply = safeReply, done = true)
+                val doneMsg = safeReply.ifBlank { "Done!" }
+                onProgress(doneMsg, step + 1, true)
+                return decision.copy(reply = doneMsg, done = true)
             }
             delay(STEP_SETTLE_DELAY_MS)
         }
+        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
         return lastDecision.copy(done = true)
     }
 
