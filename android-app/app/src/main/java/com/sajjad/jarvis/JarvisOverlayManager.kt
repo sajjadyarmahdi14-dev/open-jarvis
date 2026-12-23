@@ -264,7 +264,7 @@ class JarvisOverlayManager(private val context: Context) {
         var isMainActivityForeground: Boolean = false
 
         @Volatile
-        var isEnabled: Boolean = true
+        var isEnabled: Boolean = false
 
         fun init(context: Context): JarvisOverlayManager {
             val existing = instance
@@ -276,7 +276,7 @@ class JarvisOverlayManager(private val context: Context) {
 
         fun readOverlayEnabled(context: Context): Boolean {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val enabled = prefs.getBoolean(PREF_OVERLAY_ENABLED, true)
+            val enabled = prefs.getBoolean(PREF_OVERLAY_ENABLED, false)
             isEnabled = enabled
             return enabled
         }

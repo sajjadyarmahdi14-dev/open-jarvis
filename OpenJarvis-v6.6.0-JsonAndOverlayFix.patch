@@ -1,0 +1,560 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index c2c25953..c4e9857b 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 67
+-        versionName = "6.5.0"
++        versionCode = 68
++        versionName = "6.6.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index 8cf53763..65199949 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -53,8 +53,8 @@ object DirectLlmClient {
+     val httpClient: OkHttpClient by lazy {
+         OkHttpClient.Builder()
+             .connectionPool(sharedConnectionPool)
+-            .connectTimeout(15, TimeUnit.SECONDS)
+-            .readTimeout(30, TimeUnit.SECONDS)
++            .connectTimeout(8, TimeUnit.SECONDS)
++            .readTimeout(18, TimeUnit.SECONDS)
+             .writeTimeout(15, TimeUnit.SECONDS)
+             .build()
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+index cf94e500..81ebe903 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DynamicIslandOverlay.kt
+@@ -64,7 +64,7 @@ object DynamicIslandOverlay {
+             IslandState.DONE -> if (isFa) "انجام شد" else "Done"
+             IslandState.ERROR -> if (isFa) "خطا رخ داد" else "Something went wrong"
+         }
+-        val sanitizedCaption = UnifiedAgentBrain.stripRawActionTags(rawCaption)
++        val sanitizedCaption = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(rawCaption)
+         val cleanCaption = sanitizedCaption.trim().ifBlank { defaultCaption }.take(34)
+         val widthDp = when (state) {
+             IslandState.IDLE -> 44f
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt
+index ef0119f8..6133def1 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisOverlayManager.kt
+@@ -264,7 +264,7 @@ class JarvisOverlayManager(private val context: Context) {
+         var isMainActivityForeground: Boolean = false
+ 
+         @Volatile
+-        var isEnabled: Boolean = true
++        var isEnabled: Boolean = false
+ 
+         fun init(context: Context): JarvisOverlayManager {
+             val existing = instance
+@@ -276,7 +276,7 @@ class JarvisOverlayManager(private val context: Context) {
+ 
+         fun readOverlayEnabled(context: Context): Boolean {
+             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+-            val enabled = prefs.getBoolean(PREF_OVERLAY_ENABLED, true)
++            val enabled = prefs.getBoolean(PREF_OVERLAY_ENABLED, false)
+             isEnabled = enabled
+             return enabled
+         }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 3a6b0a2a..b85fada2 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -2928,7 +2928,7 @@ class JarvisVoiceService : Service() {
+         clean = clean.replace(Regex("https?://\\S+"), "")
+         clean = clean.replace(Regex("www\\.\\S+"), "")
+         // v6.5.0: Defensively strip any raw [ACTION:...] or internal bracket tags before TTS
+-        clean = UnifiedAgentBrain.stripRawActionTags(clean)
++        clean = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(clean)
+         // Strip markdown formatting (*, #, `, ~, _)
+         clean = clean.replace(Regex("[*_#~]"), "")
+         return clean.trim()
+@@ -3107,7 +3107,7 @@ class JarvisVoiceService : Service() {
+     }
+ 
+     fun speakBritish(text: String, onFinished: (() -> Unit)? = null) {
+-        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
++        val sanitized = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(text)
+         val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
+         if (clean.isNotBlank()) {
+             lastSpokenText = clean
+@@ -3122,7 +3122,7 @@ class JarvisVoiceService : Service() {
+     }
+ 
+     fun speakWithLanguage(text: String, languageHint: String?, onFinished: (() -> Unit)? = null) {
+-        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
++        val sanitized = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(text)
+         val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
+         if (clean.isNotBlank()) {
+             lastSpokenText = clean
+@@ -3721,7 +3721,7 @@ class JarvisVoiceService : Service() {
+                             enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
+                         }
+                     ) { progressReply, step, isDone ->
+-                        val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
++                        val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
+                         if (cleanReply.isNotBlank()) {
+                             broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
+                             enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index ed18664e..23b74765 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -31,6 +31,87 @@ object UnifiedAgentBrain {
+     )
+ 
+     const val MAX_STEPS = 12
++    const val PER_STEP_TIMEOUT_MS = 18_000L
++    const val DEFAULT_SCREEN_WIDTH_PX = 1080
++    const val DEFAULT_SCREEN_HEIGHT_PX = 2400
++
++    private val JSON_LEAK_RE = Regex(
++        """\{\s*["']?(?:reply|action|label|text|dir|direction|done|x|y|x2|y2|target)["']?\s*:|["'](?:reply|action|label|dir|direction|done|x|y|x2|y2|target)["']\s*:""",
++        RegexOption.IGNORE_CASE
++    )
++    private val JSON_REPLY_CLOSED_RE = Regex(
++        """["']reply["']\s*:\s*["']([^"'\\]*(?:\\.[^"'\\]*)*)["']""",
++        RegexOption.IGNORE_CASE
++    )
++    private val JSON_REPLY_TRUNCATED_RE = Regex(
++        """["']reply["']\s*:\s*["']([^"']{2,})""",
++        RegexOption.IGNORE_CASE
++    )
++
++    /**
++     * Converts normalized 0.0..1.0 coordinates to absolute screen pixels while leaving pixel coords intact.
++     */
++    fun normalizeCoord(rawValue: Double, screenMaxPx: Int): Int {
++        if (rawValue.isNaN() || rawValue.isInfinite() || rawValue <= 0.0) return 0
++        return if (rawValue <= 1.0 && screenMaxPx > 0) {
++            Math.round(rawValue * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
++        } else {
++            Math.round(rawValue).toInt().coerceAtLeast(0)
++        }
++    }
++
++    /**
++     * Hard firewall preventing raw JSON syntax/keys (`"reply":`, `"action":`, `{`, `}`) or bracket
++     * action tags from EVER leaking to TTS or the Dynamic Island UI.
++     */
++    fun sanitizeDisplayAndSpeechText(raw: String): String {
++        if (raw.isBlank()) return ""
++        var clean = stripRawActionTags(raw)
++        if (clean.isBlank()) return ""
++        val looksLikeJson = JSON_LEAK_RE.containsMatchIn(clean) ||
++            (clean.contains('{') && clean.contains(':')) ||
++            (clean.contains('}') && clean.contains('"'))
++        if (looksLikeJson) {
++            val extracted = JSON_REPLY_CLOSED_RE.find(clean)?.groupValues?.getOrNull(1)
++                ?: JSON_REPLY_TRUNCATED_RE.find(clean)?.groupValues?.getOrNull(1)
++            if (!extracted.isNullOrBlank()) {
++                val unescaped = extracted
++                    .replace("\\"", """)
++                    .replace("\\n", " ")
++                    .replace("\\'", "'")
++                    .trim()
++                val safe = stripRawActionTags(unescaped)
++                return if (JSON_LEAK_RE.containsMatchIn(safe)) "" else safe
++            }
++            // Strip raw JSON object/fragments cleanly rather than speaking braces/keys aloud
++            return ""
++        }
++        return clean.replace("{", "").replace("}", "").replace(Regex("""\s{2,}"""), " ").trim()
++    }
++
++    private fun extractStringField(src: String, vararg keys: String): String {
++        for (k in keys) {
++            val re = Regex(
++                """["']$k["']\s*:\s*["']([^"'\\]*(?:\\.[^"'\\]*)*)["']""",
++                RegexOption.IGNORE_CASE
++            )
++            val m = re.find(src)?.groupValues?.getOrNull(1)
++            if (!m.isNullOrBlank()) {
++                return m.replace("\\"", """).replace("\\n", " ").trim()
++            }
++        }
++        return ""
++    }
++
++    private fun extractDoubleField(src: String, key: String): Double? {
++        val re = Regex("""["']$key["']\s*:\s*(-?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
++        return re.find(src)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
++    }
++
++    private fun extractBooleanField(src: String, key: String): Boolean? {
++        val re = Regex("""["']$key["']\s*:\s*(true|false)""", RegexOption.IGNORE_CASE)
++        return re.find(src)?.groupValues?.getOrNull(1)?.lowercase(Locale.ROOT)?.toBooleanStrictOrNull()
++    }
+ 
+     // Live Vision Proof Metadata (v6.3.0)
+     @Volatile var lastPackage: String = ""
+@@ -126,39 +207,82 @@ object UnifiedAgentBrain {
+      * `{ "reply": "...", "action": "none|tap|type|press_enter|swipe|back|home|open_app|open_camera|switch_camera|take_photo|highlight|draw_shape", "x": 0, "y": 0, "text": "", "label": "" }`
+      * Falls back safely to sanitized plain-text reply with `action = "none"`.
+      */
+-    fun parseResponse(raw: String): AgentDecision {
++    fun parseResponse(
++        raw: String,
++        screenWidthPx: Int = DEFAULT_SCREEN_WIDTH_PX,
++        screenHeightPx: Int = DEFAULT_SCREEN_HEIGHT_PX
++    ): AgentDecision {
+         val stripped = DirectLlmClient.stripThinkingTags(raw).trim()
+-        val unwrapped = stripped
+-            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+-            .removeSuffix("```")
++        // Strip markdown fences anywhere in the response (even when wrapped in prose)
++        val fenced = Regex("""```(?:json|JSON)?\s*([\s\S]*?)```""").find(stripped)?.groupValues?.getOrNull(1)?.trim()
++        val unwrapped = (fenced ?: stripped)
++            .replace(Regex("""^```(?:json|JSON)?"""), "")
++            .replace(Regex("""```$"""), "")
+             .trim()
++
+         val start = unwrapped.indexOf('{')
+         val end = unwrapped.lastIndexOf('}')
+         if (start != -1 && end > start) {
+             val candidate = unwrapped.substring(start, end + 1)
++                .replace(Regex(""",\s*([}\]])"""), "$1")
+             val parsed = runCatching {
+                 val json = JSONObject(candidate)
+                 val rawAction = json.optString("action", "none").trim().lowercase(Locale.ROOT)
+                 val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
+-                val reply = stripRawActionTags(json.optString("reply", ""))
+-                val rawDir = json.optString("direction", "").trim().lowercase(Locale.ROOT)
++                val reply = sanitizeDisplayAndSpeechText(json.optString("reply", ""))
++                val rawDir = json.optString("direction", json.optString("dir", "")).trim().lowercase(Locale.ROOT)
++                val rawLabel = json.optString("label", json.optString("target", "")).trim()
++                val xVal = normalizeCoord(json.optDouble("x", 0.0), screenWidthPx)
++                val yVal = normalizeCoord(json.optDouble("y", 0.0), screenHeightPx)
++                val x2Val = normalizeCoord(json.optDouble("x2", 0.0), screenWidthPx)
++                val y2Val = normalizeCoord(json.optDouble("y2", 0.0), screenHeightPx)
+                 val defaultDone = safeAction == "none"
+                 AgentDecision(
+                     reply = reply,
+                     action = safeAction,
+                     done = json.optBoolean("done", defaultDone),
+-                    x = json.optInt("x", 0),
+-                    y = json.optInt("y", 0),
+-                    x2 = json.optInt("x2", 0),
+-                    y2 = json.optInt("y2", 0),
++                    x = xVal,
++                    y = yVal,
++                    x2 = x2Val,
++                    y2 = y2Val,
+                     text = json.optString("text", "").trim(),
+-                    label = json.optString("label", "").trim(),
++                    label = rawLabel,
+                     direction = rawDir
+                 )
+             }.getOrNull()
+             if (parsed != null) return parsed
+         }
+-        return AgentDecision(reply = stripRawActionTags(raw), action = "none")
++
++        // Tolerant regex fallback for truncated, malformed, or single-quoted JSON outputs
++        if (JSON_LEAK_RE.containsMatchIn(unwrapped) || unwrapped.startsWith("{")) {
++            val rawAction = extractStringField(unwrapped, "action").lowercase(Locale.ROOT)
++            val safeAction = if (rawAction in VALID_ACTIONS) rawAction else "none"
++            val reply = sanitizeDisplayAndSpeechText(
++                extractStringField(unwrapped, "reply").ifBlank { unwrapped }
++            )
++            val rawDir = extractStringField(unwrapped, "direction", "dir").lowercase(Locale.ROOT)
++            val rawLabel = extractStringField(unwrapped, "label", "target")
++            val textVal = extractStringField(unwrapped, "text")
++            val xVal = normalizeCoord(extractDoubleField(unwrapped, "x") ?: 0.0, screenWidthPx)
++            val yVal = normalizeCoord(extractDoubleField(unwrapped, "y") ?: 0.0, screenHeightPx)
++            val x2Val = normalizeCoord(extractDoubleField(unwrapped, "x2") ?: 0.0, screenWidthPx)
++            val y2Val = normalizeCoord(extractDoubleField(unwrapped, "y2") ?: 0.0, screenHeightPx)
++            val doneVal = extractBooleanField(unwrapped, "done") ?: (safeAction == "none")
++            return AgentDecision(
++                reply = reply,
++                action = safeAction,
++                done = doneVal,
++                x = xVal,
++                y = yVal,
++                x2 = x2Val,
++                y2 = y2Val,
++                text = textVal,
++                label = rawLabel,
++                direction = rawDir
++            )
++        }
++
++        return AgentDecision(reply = sanitizeDisplayAndSpeechText(stripped), action = "none")
+     }
+ 
+     /**
+@@ -436,19 +560,47 @@ object UnifiedAgentBrain {
+             "type" -> {
+                 if (acc == null || decision.text.isBlank()) return false
+                 val root = acc.rootInActiveWindow
+-                val focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++                var focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                     ?: findEditableNode(root)
++                if (focusedNode == null && root != null) {
++                    // Try clicking a visible Search icon/bar first so typing lands in the right field (e.g., YouTube/Google)
++                    val searchNode = findNodeByLabel(root, "search") ?: findNodeByLabel(root, "جستجو")
++                    if (searchNode != null) {
++                        val r = Rect()
++                        searchNode.getBoundsInScreen(r)
++                        if (!r.isEmpty) {
++                            StickerPilotOverlay.glideTo(
++                                context,
++                                r.centerX().toFloat(),
++                                r.centerY().toFloat(),
++                                StickerPilotOverlay.BuddyState.TAPPING,
++                                "Focusing Search"
++                            )
++                        }
++                        if (searchNode.isClickable) {
++                            searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++                        } else if (!r.isEmpty) {
++                            acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
++                        }
++                        try { Thread.sleep(280L) } catch (_: InterruptedException) {}
++                        val freshRoot = acc.rootInActiveWindow
++                        focusedNode = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++                            ?: findEditableNode(freshRoot)
++                    }
++                }
++                val shouldSubmit = decision.label.equals("submit", ignoreCase = true) ||
++                    decision.label.equals("enter", ignoreCase = true) ||
++                    decision.label.equals("search", ignoreCase = true)
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
+                 if (focusedNode != null) {
+-                    val shouldSubmit = decision.label.equals("submit", ignoreCase = true) || decision.label.equals("enter", ignoreCase = true)
+-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
++                    focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                     acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
+                 } else {
+-                    acc.typeText(decision.text, autoSend = false)
++                    acc.typeText(decision.text, autoSend = shouldSubmit)
+                 }
+             }
+             "swipe" -> {
+                 if (acc == null) return false
+-                // Try direct node label tap first if a target label like "Video" / "ویدیو" was specified
+                 val targetLabel = decision.label.ifBlank { decision.text }
+                 if (targetLabel.isNotBlank() && findAndTapLabelNode(context, acc, targetLabel)) {
+                     return true
+@@ -464,10 +616,32 @@ object UnifiedAgentBrain {
+                         else -> "left"
+                     }
+                 }
+-                if (decision.x > 0 && decision.y > 0) {
+-                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                val dm = context.resources.displayMetrics
++                val w = dm.widthPixels.toFloat().coerceAtLeast(1f)
++                val h = dm.heightPixels.toFloat().coerceAtLeast(1f)
++                val wantsQuickSettings = dir == "down" && (
++                    decision.reply.lowercase(Locale.ROOT).contains("quick settings") ||
++                    decision.reply.lowercase(Locale.ROOT).contains("notification") ||
++                    decision.reply.lowercase(Locale.ROOT).contains("screen record") ||
++                    (decision.y in 1..240)
++                )
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
++                when {
++                    wantsQuickSettings -> {
++                        StickerPilotOverlay.glideTo(context, w * 0.5f, h * 0.04f, StickerPilotOverlay.BuddyState.SCROLLING, "Opening Quick Settings")
++                        acc.drag(w * 0.5f, h * 0.02f, w * 0.5f, h * 0.72f)
++                    }
++                    decision.x > 0 && decision.y > 0 && decision.x2 > 0 && decision.y2 > 0 -> {
++                        GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                        acc.drag(decision.x.toFloat(), decision.y.toFloat(), decision.x2.toFloat(), decision.y2.toFloat())
++                    }
++                    else -> {
++                        if (decision.x > 0 && decision.y > 0) {
++                            GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                        }
++                        acc.swipe(dir)
++                    }
+                 }
+-                acc.swipe(dir)
+             }
+             "press_enter" -> {
+                 StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
+@@ -599,7 +773,9 @@ object UnifiedAgentBrain {
+                 null
+             }
+ 
+-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "Thinking...")
++            val stepLabel = "Step ${step + 1}/$maxSteps"
++            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, stepLabel)
++            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, stepLabel)
+ 
+             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
+             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+@@ -631,11 +807,19 @@ object UnifiedAgentBrain {
+                 for (tryModel in modelQueue) {
+                     val tryCfg = candidateCfg.copy(model = tryModel)
+                     val startMs = System.currentTimeMillis()
+-                    val r = DirectLlmClient.completeVisionJson(
+-                        prompt = prompt,
+-                        screenshotBase64Jpeg = screenshotB64,
+-                        config = tryCfg,
+-                        allowTextOnlyFallback = true
++                    val r = kotlinx.coroutines.withTimeoutOrNull(PER_STEP_TIMEOUT_MS) {
++                        DirectLlmClient.completeVisionJson(
++                            prompt = prompt,
++                            screenshotBase64Jpeg = screenshotB64,
++                            config = tryCfg,
++                            allowTextOnlyFallback = true
++                        )
++                    } ?: DirectLlmClient.LlmResult(
++                        ok = false,
++                        provider = tryCfg.provider,
++                        model = tryCfg.model,
++                        httpCode = 408,
++                        errorMessage = "Step timed out — trying next model"
+                     )
+                     val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                     result = r
+@@ -666,7 +850,7 @@ object UnifiedAgentBrain {
+ 
+             val finalRes = result
+             if (finalRes == null || !finalRes.ok) {
+-                val errMsg = stripRawActionTags(finalRes?.errorMessage ?: "Unable to reach AI provider.")
++                val errMsg = sanitizeDisplayAndSpeechText(finalRes?.errorMessage ?: "Unable to reach AI provider.")
+                 if (step == 0 && (allNetworkDrop || NetworkMonitor.isNetworkDropError(errMsg)) && onNetworkDrop != null) {
+                     onNetworkDrop(errMsg)
+                     return AgentDecision(reply = "", action = "none", done = true)
+@@ -680,9 +864,14 @@ object UnifiedAgentBrain {
+             }
+             val resultOkText = finalRes.text
+ 
+-            val decision = parseResponse(resultOkText)
++            val dm = context.resources.displayMetrics
++            val decision = parseResponse(
++                raw = resultOkText,
++                screenWidthPx = dm.widthPixels.coerceAtLeast(1),
++                screenHeightPx = dm.heightPixels.coerceAtLeast(1)
++            )
+             lastDecision = decision
+-            val safeReply = stripRawActionTags(decision.reply)
++            val safeReply = sanitizeDisplayAndSpeechText(decision.reply)
+             if (safeReply.isNotBlank()) {
+                 onProgress(safeReply, step + 1, decision.done || decision.action == "none")
+             }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
+index 9e64846e..768cf67f 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
+@@ -40,8 +40,8 @@ import java.util.concurrent.TimeUnit
+ object VisionEngine {
+ 
+     private const val TAG = "VisionEngine"
+-    private const val MAX_VISION_DIMENSION = 1024
+-    private const val JPEG_QUALITY = 75
++    private const val MAX_VISION_DIMENSION = 720
++    private const val JPEG_QUALITY = 65
+ 
+     private val httpClient = OkHttpClient.Builder()
+         .connectTimeout(10, TimeUnit.SECONDS)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt
+new file mode 100644
+index 00000000..b35e19cb
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt
+@@ -0,0 +1,96 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v6.6.0:
++ * 1. Tolerant JSON parsing (normalized 0..1 coords, pixel coords, dir/target aliases, truncated/malformed/single-quoted JSON).
++ * 2. Hard firewall ensuring raw JSON keys/braces never leak into TTS or Dynamic Island captions.
++ * 3. Single clean top floating pin default (JarvisOverlayManager OFF, StickerPilotOverlay ON).
++ * 4. Fast per-step timeout guard.
++ */
++class V660JsonParserAndOverlayTest {
++
++    @Test
++    fun parseResponse_handlesNormalizedCoordsAndMissingDone() {
++        val raw = """"reply": "Searching for Spider-Man Brand New Day content on YouTube", "action": "tap", "label": "Search", "x": 0.85, "y": 0.1"""
++        val decision = UnifiedAgentBrain.parseResponse(raw, screenWidthPx = 1080, screenHeightPx = 2400)
++
++        assertEquals("tap", decision.action)
++        assertEquals("Search", decision.label)
++        assertEquals(918, decision.x)
++        assertEquals(240, decision.y)
++        assertFalse(decision.reply.contains("\"reply\""))
++        assertTrue(decision.reply.contains("Spider-Man"))
++    }
++
++    @Test
++    fun parseResponse_handlesTruncatedSwipeJsonWithDirAndPixelCoords() {
++        val truncated = """{"reply": "Swiping down to open quick settings for screen recording", "action": "swipe", "dir": "down", "done": false, "x": 500, "y": 200, "x2":"""
++        val decision = UnifiedAgentBrain.parseResponse(truncated, screenWidthPx = 1080, screenHeightPx = 2400)
++
++        assertEquals("swipe", decision.action)
++        assertEquals("down", decision.direction)
++        assertEquals(500, decision.x)
++        assertEquals(200, decision.y)
++        assertFalse(decision.done)
++        assertEquals("Swiping down to open quick settings for screen recording", decision.reply)
++    }
++
++    @Test
++    fun parseResponse_handlesFencedProseAndSingleQuotesWithTargetAlias() {
++        val raw = """
++            Sure, here is the next step:
++            ```json
++            {'reply': 'Opening Search bar', 'action': 'tap_label', 'target': 'Search', 'done': false}
++            ```
++        """.trimIndent()
++        val decision = UnifiedAgentBrain.parseResponse(raw, screenWidthPx = 1080, screenHeightPx = 2400)
++
++        assertEquals("tap_label", decision.action)
++        assertEquals("Search", decision.label)
++        assertEquals("Opening Search bar", decision.reply)
++        assertFalse(decision.done)
++    }
++
++    @Test
++    fun normalizeCoord_convertsUnitRangeAndPreservesPixels() {
++        assertEquals(918, UnifiedAgentBrain.normalizeCoord(0.85, 1080))
++        assertEquals(500, UnifiedAgentBrain.normalizeCoord(500.0, 1080))
++        assertEquals(200, UnifiedAgentBrain.normalizeCoord(200.0, 2400))
++        assertEquals(0, UnifiedAgentBrain.normalizeCoord(0.0, 1080))
++        assertEquals(0, UnifiedAgentBrain.normalizeCoord(-12.0, 1080))
++    }
++
++    @Test
++    fun sanitizeDisplayAndSpeechText_neverLeaksRawJsonSyntax() {
++        val raw = """{"reply": "Swiping down to open quick settings", "action": "swipe", "dir": "down", "done": false}"""
++        val clean = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(raw)
++        assertEquals("Swiping down to open quick settings", clean)
++        assertFalse(clean.contains("{"))
++        assertFalse(clean.contains("}"))
++        assertFalse(clean.contains("\"action\""))
++        assertFalse(clean.contains("\"done\""))
++
++        val replylessJson = """{"action":"tap","x":500,"y":200}"""
++        assertEquals("", UnifiedAgentBrain.sanitizeDisplayAndSpeechText(replylessJson))
++
++        val island = DynamicIslandOverlay.resolveSnapshot(DynamicIslandOverlay.IslandState.WORKING, raw)
++        assertFalse(island.caption.contains("{"))
++        assertFalse(island.caption.contains("\"reply\""))
++    }
++
++    @Test
++    fun overlayDefaults_keepStickerPilotOnAndDisableDuplicateTopOrb() {
++        assertFalse(JarvisOverlayManager.isEnabled)
++        assertTrue(StickerPilotOverlay.isVisibleEnabled)
++    }
++
++    @Test
++    fun perStepTimeout_isConfiguredForFastFailover() {
++        assertTrue(UnifiedAgentBrain.PER_STEP_TIMEOUT_MS in 5_000L..25_000L)
++    }
++}

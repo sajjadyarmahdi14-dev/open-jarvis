@@ -2928,7 +2928,7 @@ class JarvisVoiceService : Service() {
         clean = clean.replace(Regex("https?://\\S+"), "")
         clean = clean.replace(Regex("www\\.\\S+"), "")
         // v6.5.0: Defensively strip any raw [ACTION:...] or internal bracket tags before TTS
-        clean = UnifiedAgentBrain.stripRawActionTags(clean)
+        clean = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(clean)
         // Strip markdown formatting (*, #, `, ~, _)
         clean = clean.replace(Regex("[*_#~]"), "")
         return clean.trim()
@@ -3107,7 +3107,7 @@ class JarvisVoiceService : Service() {
     }
 
     fun speakBritish(text: String, onFinished: (() -> Unit)? = null) {
-        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
+        val sanitized = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(text)
         val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
         if (clean.isNotBlank()) {
             lastSpokenText = clean
@@ -3122,7 +3122,7 @@ class JarvisVoiceService : Service() {
     }
 
     fun speakWithLanguage(text: String, languageHint: String?, onFinished: (() -> Unit)? = null) {
-        val sanitized = UnifiedAgentBrain.stripRawActionTags(text)
+        val sanitized = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(text)
         val clean = UtteranceStitcher.sanitizeLiteralText(sanitized)
         if (clean.isNotBlank()) {
             lastSpokenText = clean
@@ -3721,7 +3721,7 @@ class JarvisVoiceService : Service() {
                             enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
                         }
                     ) { progressReply, step, isDone ->
-                        val cleanReply = UnifiedAgentBrain.stripRawActionTags(progressReply)
+                        val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
                         if (cleanReply.isNotBlank()) {
                             broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
                             enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
