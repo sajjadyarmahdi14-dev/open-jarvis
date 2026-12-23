@@ -40,8 +40,8 @@ import java.util.concurrent.TimeUnit
 object VisionEngine {
 
     private const val TAG = "VisionEngine"
-    private const val MAX_VISION_DIMENSION = 720
-    private const val JPEG_QUALITY = 65
+    const val MAX_VISION_DIMENSION = 480
+    const val JPEG_QUALITY = 48
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)

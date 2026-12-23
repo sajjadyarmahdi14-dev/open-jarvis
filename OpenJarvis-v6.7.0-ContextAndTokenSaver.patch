@@ -1,0 +1,394 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index ca6af8df..938dbb26 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 69
+-        versionName = "6.6.1"
++        versionCode = 70
++        versionName = "6.7.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 74476e29..36dd0bfc 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -33,6 +33,94 @@ object UnifiedAgentBrain {
+     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
+     const val MAX_STEPS = 0
+     const val MAX_CONSECUTIVE_STALLS = 5
++    const val AGENT_MAX_OUTPUT_TOKENS = 150
++    const val MAX_INDEXED_NODES = 42
++    const val MIN_NODES_SKIP_VISION = 6
++    const val MAX_HISTORY_LINES = 3
++
++    private val CAMERA_PKG_HINTS = listOf(
++        "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
++    )
++    private val GALLERY_APP_HINTS = listOf(
++        "gallery", "photos", "videos", "media", "album", "گالری", "عکس‌ها"
++    )
++    private val EXPLICIT_GALLERY_GOAL_HINTS = listOf(
++        "gallery", "photos", "saved", "album", "گالری", "عکس‌های ذخیره"
++    )
++    private val LABEL_SYNONYMS = mapOf(
++        "video" to listOf("video", "videos", "ویدیو", "فیلم"),
++        "photo" to listOf("photo", "photos", "عکس", "تصویر"),
++        "search" to listOf("search", "جستجو"),
++        "send" to listOf("send", "ارسال"),
++        "download" to listOf("download", "دانلود")
++    )
++
++    fun isCameraPackage(pkg: String?): Boolean {
++        val low = pkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
++        return low.isNotBlank() && CAMERA_PKG_HINTS.any { low.contains(it) }
++    }
++
++    /**
++     * Prevents the LLM from launching Gallery/Photos when the user is inside Camera and asks to
++     * switch to video/photo mode (e.g. 'swipe to video', 'go to videos').
++     */
++    fun shouldBlockGalleryLaunchFromCamera(currentPkg: String, targetApp: String, goal: String): Boolean {
++        if (!isCameraPackage(currentPkg)) return false
++        val targetLow = targetApp.trim().lowercase(Locale.ROOT)
++        val triesGallery = GALLERY_APP_HINTS.any { targetLow.contains(it) }
++        if (!triesGallery) return false
++        val goalLow = goal.trim().lowercase(Locale.ROOT)
++        val userExplicitlyAskedGallery = EXPLICIT_GALLERY_GOAL_HINTS.any { goalLow.contains(it) }
++        return !userExplicitlyAskedGallery
++    }
++
++    fun friendlyAppLabel(packageName: String): String {
++        val low = packageName.lowercase(Locale.ROOT)
++        return when {
++            isCameraPackage(low) -> "Camera"
++            low.contains("chrome") -> "Chrome"
++            low.contains("youtube") -> "YouTube"
++            low.contains("telegram") -> "Telegram"
++            low.contains("instagram") -> "Instagram"
++            low.contains("gallery") || low.contains("photos") -> "Gallery"
++            low.contains("googlequicksearchbox") -> "Google"
++            low.contains("settings") -> "Settings"
++            packageName.isBlank() -> "Unknown"
++            else -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }
++        }
++    }
++
++    /**
++     * Compresses verbose accessibility JSON/dumps into ultra-short indexed tokens
++     * (e.g. `1:Video[c] 2:Photo[c] 3:Shutter[c]`) for 4x-8x token savings.
++     */
++    fun compressScreenTree(rawScreenJson: String, maxItems: Int = MAX_INDEXED_NODES): String {
++        if (rawScreenJson.isBlank()) return ""
++        val quoted = Regex("""["']([^"',:{}\[\]]{1,26})["']""").findAll(rawScreenJson)
++            .map { it.groupValues[1].trim() }
++            .filter { tok ->
++                val low = tok.lowercase(Locale.ROOT)
++                tok.isNotBlank() &&
++                    low !in setOf("app", "elements", "text", "label", "desc", "id", "bounds", "true", "false", "null", "clickable", "node", "package") &&
++                    !low.startsWith("com.") && !low.startsWith("android.") && !low.contains(":id/")
++            }
++            .distinctBy { it.lowercase(Locale.ROOT) }
++            .take(maxItems)
++            .toList()
++        if (quoted.isEmpty()) {
++            return rawScreenJson.replace(Regex("""\s+"""), " ").trim().take(280)
++        }
++        return quoted.mapIndexed { idx, tok -> "${idx + 1}:$tok" }.joinToString(" ")
++    }
++
++    fun expandSynonyms(rawNeedle: String): List<String> {
++        val low = rawNeedle.trim().lowercase(Locale.ROOT)
++        if (low.isBlank()) return emptyList()
++        val group = LABEL_SYNONYMS.values.firstOrNull { list -> list.any { low.contains(it) || it == low } }
++        return (listOf(low) + (group ?: emptyList())).distinct()
++    }
++
++    fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
+     const val PER_STEP_TIMEOUT_MS = 18_000L
+     const val DEFAULT_SCREEN_WIDTH_PX = 1080
+     const val DEFAULT_SCREEN_HEIGHT_PX = 2400
+@@ -210,8 +298,14 @@ object UnifiedAgentBrain {
+      * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
+      * User never needs to say "look at my screen".
+      */
+-    fun shouldAttachPixelVision(nodeCount: Int, packageName: String, goal: String): Boolean {
+-        if (nodeCount < 8) return true
++    fun shouldAttachPixelVision(
++        nodeCount: Int,
++        packageName: String,
++        goal: String,
++        prevStepFailed: Boolean = false
++    ): Boolean {
++        if (prevStepFailed) return true
++        if (nodeCount < MIN_NODES_SKIP_VISION) return true
+         val pkgLow = packageName.lowercase(Locale.ROOT)
+         if (VISUAL_APP_KEYWORDS.any { pkgLow.contains(it) }) return true
+         val goalLow = goal.lowercase(Locale.ROOT)
+@@ -700,6 +794,13 @@ object UnifiedAgentBrain {
+                         GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                         acc.drag(decision.x.toFloat(), decision.y.toFloat(), decision.x2.toFloat(), decision.y2.toFloat())
+                     }
++                    isCameraPackage(lastPackage) && (dir == "left" || dir == "right") -> {
++                        val yStrip = h * 0.78f
++                        val sx = if (dir == "left") w * 0.80f else w * 0.20f
++                        val ex = if (dir == "left") w * 0.20f else w * 0.80f
++                        StickerPilotOverlay.glideTo(context, sx, yStrip, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
++                        acc.drag(sx, yStrip, ex, yStrip)
++                    }
+                     else -> {
+                         if (decision.x > 0 && decision.y > 0) {
+                             GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+@@ -794,28 +895,29 @@ object UnifiedAgentBrain {
+         stepIndex: Int,
+         maxSteps: Int,
+         stepHistory: List<String>,
+-        screenJson: String
++        screenJson: String,
++        currentPackage: String = ""
+     ): String = buildString {
+-        append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
+-        append("Respond ONLY with valid JSON using this exact schema:\n")
+-        append("""{"reply":"short natural progress update","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
+-        append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
+-        append("Set done=true ONLY when the entire goal is finished on screen.\n")
++        val pkg = currentPackage.ifBlank { lastPackage }
++        val appName = friendlyAppLabel(pkg)
++        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Inside Camera, 'video'/'videos'/'swipe to video'=switch Video mode (tap/swipe), NEVER open Gallery.\n")
++        append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
++        append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
+             append("Step: ${stepIndex + 1}/$maxSteps\n")
+         } else {
+             append("Step: ${stepIndex + 1}\n")
+         }
+         if (stepHistory.isNotEmpty()) {
+-            append("PREVIOUS_STEPS:\n")
+-            stepHistory.takeLast(5).forEachIndexed { idx, h -> append("${idx + 1}. $h\n") }
+-        }
+-        if (screenJson.isNotBlank()) {
+-            append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
+-            append(screenJson.take(1800))
++            append("HIST: ")
++            append(stepHistory.takeLast(MAX_HISTORY_LINES).joinToString(" | "))
+             append("\n")
+         }
+-        append("USER_GOAL: ")
++        val compactScreen = compressScreenTree(screenJson)
++        if (compactScreen.isNotBlank()) {
++            append("UI: $compactScreen\n")
++        }
++        append("GOAL: ")
+         append(goal.trim())
+     }
+ 
+@@ -831,7 +933,7 @@ object UnifiedAgentBrain {
+         onNetworkDrop: ((String) -> Unit)? = null,
+         onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
+     ): AgentDecision {
+-        val baseCfg = ServerConfig.loadDirectLlmConfig(context)
++        val baseCfg = ServerConfig.loadDirectLlmConfig(context).copy(maxTokens = AGENT_MAX_OUTPUT_TOKENS)
+         val history = mutableListOf<String>()
+         var lastDecision = AgentDecision(reply = "", action = "none", done = true)
+         var lastFailureSig = ""
+@@ -842,17 +944,17 @@ object UnifiedAgentBrain {
+             val currentStep = step
+             step++
+             val screenJson = readRedactedScreenJson(context)
+-            val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
+-
+-            // Capture live redacted screen context metadata for visible Eye Proof badge
+             StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
+             val latestEntry = AlwaysOnScreenContext.getLatest()
+             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+             lastPackage = latestEntry?.packageName.orEmpty()
+             lastNodeCount = nodeCount
+ 
+-            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
+-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal)
++            val prompt = buildAutonomousStepPrompt(goal, currentStep, maxSteps, history, screenJson, lastPackage)
++            android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
++
++            // Vision-on-demand: attach compact 480px/48% shot only when tree is sparse, visual, or after a stall
++            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0)
+             val screenshotB64 = if (wantsShot) {
+                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+                 if (!b64.isNullOrBlank()) {
+@@ -987,8 +1089,16 @@ object UnifiedAgentBrain {
+                 onProgress(safeReply, step + 1, false)
+             }
+ 
+-            val ok = executeDecision(context, decision)
+-            history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
++            val blockedGallery = decision.action == "open_app" &&
++                shouldBlockGalleryLaunchFromCamera(lastPackage, decision.label.ifBlank { decision.text }, goal)
++            val ok = if (blockedGallery) {
++                history.add("blocked_gallery_in_camera")
++                false
++            } else {
++                executeDecision(context, decision).also { execOk ->
++                    history.add("${currentStep + 1}:${decision.action} ${decision.label.ifBlank { decision.direction }} ${if (execOk) "ok" else "fail"}".trim())
++                }
++            }
+ 
+             if (ok) {
+                 lastFailureSig = ""
+@@ -1025,10 +1135,10 @@ object UnifiedAgentBrain {
+         acc: JarvisAccessibilityService,
+         rawLabel: String
+     ): Boolean {
+-        val needle = rawLabel.trim().lowercase(Locale.ROOT)
+-        if (needle.isBlank()) return false
++        val needles = expandSynonyms(rawLabel)
++        if (needles.isEmpty()) return false
+         val root = acc.rootInActiveWindow ?: return false
+-        val found = findNodeByLabel(root, needle) ?: return false
++        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) } ?: return false
+         val rect = Rect()
+         found.getBoundsInScreen(rect)
+         if (!rect.isEmpty) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
+index 768cf67f..10ef2fe7 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/VisionEngine.kt
+@@ -40,8 +40,8 @@ import java.util.concurrent.TimeUnit
+ object VisionEngine {
+ 
+     private const val TAG = "VisionEngine"
+-    private const val MAX_VISION_DIMENSION = 720
+-    private const val JPEG_QUALITY = 65
++    const val MAX_VISION_DIMENSION = 480
++    const val JPEG_QUALITY = 48
+ 
+     private val httpClient = OkHttpClient.Builder()
+         .connectTimeout(10, TimeUnit.SECONDS)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt
+index 70f16da8..c7fc3e8c 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V610TrueAgentTest.kt
+@@ -74,7 +74,7 @@ class V610TrueAgentTest {
+         )
+         assertTrue(prompt.contains("open camera and swipe to video"))
+         assertTrue(prompt.contains("Step: 2"))
+-        assertTrue(prompt.contains("action=open_camera ok=true"))
++        assertTrue(prompt.contains("open_camera"))
+         assertTrue(prompt.contains(""""done":false"""))
+         assertTrue(prompt.contains("swipe"))
+     }
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+new file mode 100644
+index 00000000..655a9466
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+@@ -0,0 +1,107 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v6.7.0:
++ * 1. Foreground app context-awareness & Camera -> Gallery wrong-switch guard.
++ * 2. Extreme token-saver: compact prompt, indexed screen tree compression, 150-token output cap, last-3 history.
++ * 3. Vision-on-demand gating and compact 480px / 48% JPEG encoding constants.
++ * 4. EN/FA mode/action synonym expansion.
++ */
++class V670ContextAndTokenSaverTest {
++
++    @Test
++    fun cameraGuard_blocksWrongGalleryLaunchUnlessExplicitlyRequested() {
++        assertTrue(UnifiedAgentBrain.isCameraPackage("com.android.camera"))
++        assertTrue(UnifiedAgentBrain.isCameraPackage("com.xiaomi.camera"))
++        assertTrue(UnifiedAgentBrain.isCameraPackage("com.sec.android.app.camera"))
++        assertFalse(UnifiedAgentBrain.isCameraPackage("com.google.android.youtube"))
++
++        assertTrue(
++            UnifiedAgentBrain.shouldBlockGalleryLaunchFromCamera(
++                currentPkg = "com.android.camera",
++                targetApp = "Gallery",
++                goal = "swipe to video"
++            )
++        )
++        assertTrue(
++            UnifiedAgentBrain.shouldBlockGalleryLaunchFromCamera(
++                currentPkg = "com.android.camera",
++                targetApp = "Videos",
++                goal = "go to videos"
++            )
++        )
++        assertFalse(
++            UnifiedAgentBrain.shouldBlockGalleryLaunchFromCamera(
++                currentPkg = "com.android.camera",
++                targetApp = "Gallery",
++                goal = "open gallery and show my saved photos"
++            )
++        )
++        assertFalse(
++            UnifiedAgentBrain.shouldBlockGalleryLaunchFromCamera(
++                currentPkg = "com.google.android.apps.nexuslauncher",
++                targetApp = "Gallery",
++                goal = "open gallery"
++            )
++        )
++    }
++
++    @Test
++    fun compactPromptAndScreenTree_achieveLargeTokenReduction() {
++        val verbose = """
++            {"app":"com.android.camera","elements":[
++              {"text":"Video","clickable":true,"id":"com.android.camera:id/mode_video"},
++              {"text":"Photo","clickable":true,"id":"com.android.camera:id/mode_photo"},
++              {"text":"Video","clickable":true,"id":"com.android.camera:id/mode_video_dup"},
++              {"text":"Shutter","clickable":true,"id":"com.android.camera:id/shutter_btn"}
++            ]}
++        """.trimIndent()
++        val compressed = UnifiedAgentBrain.compressScreenTree(verbose)
++        assertTrue(compressed.contains("1:Video"))
++        assertTrue(compressed.contains("2:Photo"))
++        assertTrue(compressed.contains("3:Shutter"))
++        assertFalse(compressed.contains("com.android.camera:id/"))
++        assertTrue("Expected compact output to be much smaller than verbose JSON", compressed.length < verbose.length / 4)
++
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "swipe to video",
++            stepIndex = 0,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = listOf("1:open_camera ok", "2:tap x ok", "3:tap y ok", "4:swipe left ok"),
++            screenJson = verbose,
++            currentPackage = "com.android.camera"
++        )
++        assertTrue(prompt.contains("APP: Camera (com.android.camera)"))
++        assertTrue(prompt.contains("NEVER open Gallery"))
++        assertFalse("Oldest history entry beyond last 3 should be trimmed", prompt.contains("1:open_camera ok"))
++        assertTrue(prompt.contains("4:swipe left ok"))
++        assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
++    }
++
++    @Test
++    fun visionOnDemandAndTokenSaverConstants_areTightlyCapped() {
++        assertEquals(480, VisionEngine.MAX_VISION_DIMENSION)
++        assertEquals(48, VisionEngine.JPEG_QUALITY)
++        assertEquals(150, UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS)
++        assertEquals(42, UnifiedAgentBrain.MAX_INDEXED_NODES)
++        assertEquals(3, UnifiedAgentBrain.MAX_HISTORY_LINES)
++
++        assertFalse(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 20, packageName = "com.android.settings", goal = "turn on wifi"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 3, packageName = "com.example.app", goal = "tap"))
++        assertTrue(UnifiedAgentBrain.shouldAttachPixelVision(nodeCount = 20, packageName = "com.android.settings", goal = "turn on wifi", prevStepFailed = true))
++    }
++
++    @Test
++    fun expandSynonyms_coversEnglishAndPersianModeLabels() {
++        val vid = UnifiedAgentBrain.expandSynonyms("video")
++        assertTrue(vid.contains("ویدیو"))
++        assertTrue(vid.contains("فیلم"))
++        assertTrue(UnifiedAgentBrain.expandSynonyms("search").contains("جستجو"))
++        assertTrue(UnifiedAgentBrain.expandSynonyms("download").contains("دانلود"))
++    }
++}

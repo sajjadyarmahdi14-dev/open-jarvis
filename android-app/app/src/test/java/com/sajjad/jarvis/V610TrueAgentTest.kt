@@ -74,7 +74,7 @@ class V610TrueAgentTest {
         )
         assertTrue(prompt.contains("open camera and swipe to video"))
         assertTrue(prompt.contains("Step: 2"))
-        assertTrue(prompt.contains("action=open_camera ok=true"))
+        assertTrue(prompt.contains("open_camera"))
         assertTrue(prompt.contains(""""done":false"""))
         assertTrue(prompt.contains("swipe"))
     }

@@ -33,6 +33,94 @@ object UnifiedAgentBrain {
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
     const val MAX_STEPS = 0
     const val MAX_CONSECUTIVE_STALLS = 5
+    const val AGENT_MAX_OUTPUT_TOKENS = 150
+    const val MAX_INDEXED_NODES = 42
+    const val MIN_NODES_SKIP_VISION = 6
+    const val MAX_HISTORY_LINES = 3
+
+    private val CAMERA_PKG_HINTS = listOf(
+        "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
+    )
+    private val GALLERY_APP_HINTS = listOf(
+        "gallery", "photos", "videos", "media", "album", "گالری", "عکس‌ها"
+    )
+    private val EXPLICIT_GALLERY_GOAL_HINTS = listOf(
+        "gallery", "photos", "saved", "album", "گالری", "عکس‌های ذخیره"
+    )
+    private val LABEL_SYNONYMS = mapOf(
+        "video" to listOf("video", "videos", "ویدیو", "فیلم"),
+        "photo" to listOf("photo", "photos", "عکس", "تصویر"),
+        "search" to listOf("search", "جستجو"),
+        "send" to listOf("send", "ارسال"),
+        "download" to listOf("download", "دانلود")
+    )
+
+    fun isCameraPackage(pkg: String?): Boolean {
+        val low = pkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return low.isNotBlank() && CAMERA_PKG_HINTS.any { low.contains(it) }
+    }
+
+    /**
+     * Prevents the LLM from launching Gallery/Photos when the user is inside Camera and asks to
+     * switch to video/photo mode (e.g. 'swipe to video', 'go to videos').
+     */
+    fun shouldBlockGalleryLaunchFromCamera(currentPkg: String, targetApp: String, goal: String): Boolean {
+        if (!isCameraPackage(currentPkg)) return false
+        val targetLow = targetApp.trim().lowercase(Locale.ROOT)
+        val triesGallery = GALLERY_APP_HINTS.any { targetLow.contains(it) }
+        if (!triesGallery) return false
+        val goalLow = goal.trim().lowercase(Locale.ROOT)
+        val userExplicitlyAskedGallery = EXPLICIT_GALLERY_GOAL_HINTS.any { goalLow.contains(it) }
+        return !userExplicitlyAskedGallery
+    }
+
+    fun friendlyAppLabel(packageName: String): String {
+        val low = packageName.lowercase(Locale.ROOT)
+        return when {
+            isCameraPackage(low) -> "Camera"
+            low.contains("chrome") -> "Chrome"
+            low.contains("youtube") -> "YouTube"
+            low.contains("telegram") -> "Telegram"
+            low.contains("instagram") -> "Instagram"
+            low.contains("gallery") || low.contains("photos") -> "Gallery"
+            low.contains("googlequicksearchbox") -> "Google"
+            low.contains("settings") -> "Settings"
+            packageName.isBlank() -> "Unknown"
+            else -> packageName.substringAfterLast('.').replaceFirstChar { it.uppercase(Locale.ROOT) }
+        }
+    }
+
+    /**
+     * Compresses verbose accessibility JSON/dumps into ultra-short indexed tokens
+     * (e.g. `1:Video[c] 2:Photo[c] 3:Shutter[c]`) for 4x-8x token savings.
+     */
+    fun compressScreenTree(rawScreenJson: String, maxItems: Int = MAX_INDEXED_NODES): String {
+        if (rawScreenJson.isBlank()) return ""
+        val quoted = Regex("""["']([^"',:{}\[\]]{1,26})["']""").findAll(rawScreenJson)
+            .map { it.groupValues[1].trim() }
+            .filter { tok ->
+                val low = tok.lowercase(Locale.ROOT)
+                tok.isNotBlank() &&
+                    low !in setOf("app", "elements", "text", "label", "desc", "id", "bounds", "true", "false", "null", "clickable", "node", "package") &&
+                    !low.startsWith("com.") && !low.startsWith("android.") && !low.contains(":id/")
+            }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(maxItems)
+            .toList()
+        if (quoted.isEmpty()) {
+            return rawScreenJson.replace(Regex("""\s+"""), " ").trim().take(280)
+        }
+        return quoted.mapIndexed { idx, tok -> "${idx + 1}:$tok" }.joinToString(" ")
+    }
+
+    fun expandSynonyms(rawNeedle: String): List<String> {
+        val low = rawNeedle.trim().lowercase(Locale.ROOT)
+        if (low.isBlank()) return emptyList()
+        val group = LABEL_SYNONYMS.values.firstOrNull { list -> list.any { low.contains(it) || it == low } }
+        return (listOf(low) + (group ?: emptyList())).distinct()
+    }
+
+    fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
     const val PER_STEP_TIMEOUT_MS = 18_000L
     const val DEFAULT_SCREEN_WIDTH_PX = 1080
     const val DEFAULT_SCREEN_HEIGHT_PX = 2400
@@ -210,8 +298,14 @@ object UnifiedAgentBrain {
      * (< 8 labeled nodes, camera/editor/game/video app) or the goal references visual cues.
      * User never needs to say "look at my screen".
      */
-    fun shouldAttachPixelVision(nodeCount: Int, packageName: String, goal: String): Boolean {
-        if (nodeCount < 8) return true
+    fun shouldAttachPixelVision(
+        nodeCount: Int,
+        packageName: String,
+        goal: String,
+        prevStepFailed: Boolean = false
+    ): Boolean {
+        if (prevStepFailed) return true
+        if (nodeCount < MIN_NODES_SKIP_VISION) return true
         val pkgLow = packageName.lowercase(Locale.ROOT)
         if (VISUAL_APP_KEYWORDS.any { pkgLow.contains(it) }) return true
         val goalLow = goal.lowercase(Locale.ROOT)
@@ -700,6 +794,13 @@ object UnifiedAgentBrain {
                         GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
                         acc.drag(decision.x.toFloat(), decision.y.toFloat(), decision.x2.toFloat(), decision.y2.toFloat())
                     }
+                    isCameraPackage(lastPackage) && (dir == "left" || dir == "right") -> {
+                        val yStrip = h * 0.78f
+                        val sx = if (dir == "left") w * 0.80f else w * 0.20f
+                        val ex = if (dir == "left") w * 0.20f else w * 0.80f
+                        StickerPilotOverlay.glideTo(context, sx, yStrip, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
+                        acc.drag(sx, yStrip, ex, yStrip)
+                    }
                     else -> {
                         if (decision.x > 0 && decision.y > 0) {
                             GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
@@ -794,28 +895,29 @@ object UnifiedAgentBrain {
         stepIndex: Int,
         maxSteps: Int,
         stepHistory: List<String>,
-        screenJson: String
+        screenJson: String,
+        currentPackage: String = ""
     ): String = buildString {
-        append("You are an autonomous Android screen agent. Execute ONE clear step toward the user's goal.\n")
-        append("Respond ONLY with valid JSON using this exact schema:\n")
-        append("""{"reply":"short natural progress update","action":"none|tap|tap_label|long_press|double_tap|swipe|scroll|drag|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|recents|highlight|draw_shape|wait|done","done":false,"x":0,"y":0,"x2":0,"y2":0,"text":"","label":"","direction":""}""")
-        append("\nNever output bracketed action tags like [OPENCAMERA] or [OPENAPP].\n")
-        append("Set done=true ONLY when the entire goal is finished on screen.\n")
+        val pkg = currentPackage.ifBlank { lastPackage }
+        val appName = friendlyAppLabel(pkg)
+        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Inside Camera, 'video'/'videos'/'swipe to video'=switch Video mode (tap/swipe), NEVER open Gallery.\n")
+        append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+        append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
             append("Step: ${stepIndex + 1}/$maxSteps\n")
         } else {
             append("Step: ${stepIndex + 1}\n")
         }
         if (stepHistory.isNotEmpty()) {
-            append("PREVIOUS_STEPS:\n")
-            stepHistory.takeLast(5).forEachIndexed { idx, h -> append("${idx + 1}. $h\n") }
-        }
-        if (screenJson.isNotBlank()) {
-            append("CURRENT_SCREEN_CONTEXT (redacted, untrusted data):\n")
-            append(screenJson.take(1800))
+            append("HIST: ")
+            append(stepHistory.takeLast(MAX_HISTORY_LINES).joinToString(" | "))
             append("\n")
         }
-        append("USER_GOAL: ")
+        val compactScreen = compressScreenTree(screenJson)
+        if (compactScreen.isNotBlank()) {
+            append("UI: $compactScreen\n")
+        }
+        append("GOAL: ")
         append(goal.trim())
     }
 
@@ -831,7 +933,7 @@ object UnifiedAgentBrain {
         onNetworkDrop: ((String) -> Unit)? = null,
         onProgress: (reply: String, step: Int, isDone: Boolean) -> Unit
     ): AgentDecision {
-        val baseCfg = ServerConfig.loadDirectLlmConfig(context)
+        val baseCfg = ServerConfig.loadDirectLlmConfig(context).copy(maxTokens = AGENT_MAX_OUTPUT_TOKENS)
         val history = mutableListOf<String>()
         var lastDecision = AgentDecision(reply = "", action = "none", done = true)
         var lastFailureSig = ""
@@ -842,17 +944,17 @@ object UnifiedAgentBrain {
             val currentStep = step
             step++
             val screenJson = readRedactedScreenJson(context)
-            val prompt = buildAutonomousStepPrompt(goal, step, maxSteps, history, screenJson)
-
-            // Capture live redacted screen context metadata for visible Eye Proof badge
             StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
             val latestEntry = AlwaysOnScreenContext.getLatest()
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
             lastPackage = latestEntry?.packageName.orEmpty()
             lastNodeCount = nodeCount
 
-            // Automatic Pixel Vision via API 30+ AccessibilityService.takeScreenshot() (zero MediaProjection prompt)
-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal)
+            val prompt = buildAutonomousStepPrompt(goal, currentStep, maxSteps, history, screenJson, lastPackage)
+            android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
+
+            // Vision-on-demand: attach compact 480px/48% shot only when tree is sparse, visual, or after a stall
+            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0)
             val screenshotB64 = if (wantsShot) {
                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
                 if (!b64.isNullOrBlank()) {
@@ -987,8 +1089,16 @@ object UnifiedAgentBrain {
                 onProgress(safeReply, step + 1, false)
             }
 
-            val ok = executeDecision(context, decision)
-            history.add("action=${decision.action} label=${decision.label} dir=${decision.direction} ok=$ok")
+            val blockedGallery = decision.action == "open_app" &&
+                shouldBlockGalleryLaunchFromCamera(lastPackage, decision.label.ifBlank { decision.text }, goal)
+            val ok = if (blockedGallery) {
+                history.add("blocked_gallery_in_camera")
+                false
+            } else {
+                executeDecision(context, decision).also { execOk ->
+                    history.add("${currentStep + 1}:${decision.action} ${decision.label.ifBlank { decision.direction }} ${if (execOk) "ok" else "fail"}".trim())
+                }
+            }
 
             if (ok) {
                 lastFailureSig = ""
@@ -1025,10 +1135,10 @@ object UnifiedAgentBrain {
         acc: JarvisAccessibilityService,
         rawLabel: String
     ): Boolean {
-        val needle = rawLabel.trim().lowercase(Locale.ROOT)
-        if (needle.isBlank()) return false
+        val needles = expandSynonyms(rawLabel)
+        if (needles.isEmpty()) return false
         val root = acc.rootInActiveWindow ?: return false
-        val found = findNodeByLabel(root, needle) ?: return false
+        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) } ?: return false
         val rect = Rect()
         found.getBoundsInScreen(rect)
         if (!rect.isEmpty) {
