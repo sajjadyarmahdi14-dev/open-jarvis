@@ -32,6 +32,7 @@ object UnifiedAgentBrain {
 
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
     const val MAX_STEPS = 0
+    val abortRequested = java.util.concurrent.atomic.AtomicBoolean(false)
     const val MAX_CONSECUTIVE_STALLS = 5
     const val AGENT_MAX_OUTPUT_TOKENS = 384
     const val MAX_INDEXED_NODES = 42
@@ -217,37 +218,8 @@ object UnifiedAgentBrain {
      * Glides StickerPilotOverlay onto the real visible icon/button bounds matching [label] on screen
      * (falling back to a subtle upper-right corner glide only when the label is not on screen).
      */
-    fun glideStickerToVisibleLabelOrFallback(context: Context, label: String, statusText: String): Boolean {
-        val acc = JarvisAccessibilityService.instance
-        val root = acc?.rootInActiveWindow
-        val needles = expandSynonyms(label)
-        if (root != null && needles.isNotEmpty()) {
-            val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) }
-            if (found != null) {
-                val rect = Rect()
-                found.getBoundsInScreen(rect)
-                if (!rect.isEmpty) {
-                    StickerPilotOverlay.glideTo(
-                        context,
-                        rect.centerX().toFloat(),
-                        rect.centerY().toFloat(),
-                        StickerPilotOverlay.BuddyState.TAPPING,
-                        statusText
-                    )
-                    return true
-                }
-            }
-        }
-        val dm = context.resources.displayMetrics
-        StickerPilotOverlay.glideTo(
-            context,
-            dm.widthPixels * 0.80f,
-            dm.heightPixels * 0.25f,
-            StickerPilotOverlay.BuddyState.TAPPING,
-            statusText
-        )
-        return false
-    }
+    /** v7.0.0: StickerPilotOverlay permanently removed; kept as no-op for API compatibility. */
+    fun glideStickerToVisibleLabelOrFallback(context: Context, label: String, statusText: String): Boolean = false
 
 
     /**
@@ -261,6 +233,7 @@ object UnifiedAgentBrain {
         data class TypeText(val text: String, val submit: Boolean) : FastAction()
         object PressEnter : FastAction()
         object Like : FastAction()
+        object OpenComments : FastAction()
     }
 
     private val FAST_COMPLEX_BLOCK_WORDS = setOf(
@@ -326,6 +299,8 @@ object UnifiedAgentBrain {
             low in setOf("press enter", "hit enter", "enter", "search", "submit", "اینتر", "اینتر بزن", "بزن") -> FastAction.PressEnter
             // Like
             low in setOf("like", "like video", "like the video", "like this video", "like this post", "like the post", "double tap", "لایک", "لایک کن", "ویدیو رو لایک کن", "پست رو لایک کن") -> FastAction.Like
+            // Open Comments
+            low in setOf("open comments", "comments", "comment", "show comments", "view comments", "کامنت", "کامنتها", "کامنت‌ها", "نظرات", "باز کردن کامنت") -> FastAction.OpenComments
             else -> null
         }
     }
@@ -341,12 +316,10 @@ object UnifiedAgentBrain {
 
         return when (action) {
             is FastAction.Scroll -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling ${action.direction}")
                 val ok = acc.swipe(action.direction)
                 ok to "Scrolled ${action.direction}"
             }
             is FastAction.Swipe -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping ${action.direction}")
                 val ok = if (isCameraPackage(lastPackage) && (action.direction == "left" || action.direction == "right")) {
                     val yStrip = h * 0.78f
                     val sx = if (action.direction == "left") w * 0.80f else w * 0.20f
@@ -358,17 +331,14 @@ object UnifiedAgentBrain {
                 ok to "Swiped ${action.direction}"
             }
             FastAction.Back -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going back")
                 val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
                 ok to "Went back"
             }
             FastAction.Home -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going home")
                 val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
                 ok to "Home"
             }
             FastAction.PressEnter -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
                 val ok = acc.performPressEnter()
                 ok to "Pressed Enter"
             }
@@ -382,7 +352,6 @@ object UnifiedAgentBrain {
                         val r = Rect()
                         searchNode.getBoundsInScreen(r)
                         if (!r.isEmpty) {
-                            StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Focusing Search")
                         }
                         if (searchNode.isClickable) searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
@@ -391,14 +360,22 @@ object UnifiedAgentBrain {
                         focusedNode = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(freshRoot)
                     }
                 }
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${action.text.take(14)}")
                 val ok = if (focusedNode != null) {
                     focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     acc.typeTextWithClipboardFallback(node = focusedNode, text = action.text, submit = action.submit)
                 } else {
                     acc.typeText(action.text, autoSend = action.submit)
                 }
-                ok to if (action.submit) "Typed & submitted" else "Typed ${action.text.take(18)}"
+                if (action.submit) {
+                    try { Thread.sleep(180L) } catch (_: InterruptedException) {}
+                    tryTapSendButton(context, acc)
+                }
+                ok to if (action.submit) "Typed & sent" else "Typed ${action.text.take(18)}"
+            }
+            FastAction.OpenComments -> {
+                val tapped = listOf("comments", "comment", "view all", "کامنت", "نظرات")
+                    .any { needle -> findAndTapLabelNode(context, acc, needle) }
+                tapped to if (tapped) "Opened comments" else "Couldn't find comments"
             }
             FastAction.Like -> {
                 val root = acc.rootInActiveWindow
@@ -411,7 +388,6 @@ object UnifiedAgentBrain {
                     val r = Rect()
                     likeNode.getBoundsInScreen(r)
                     if (!r.isEmpty) {
-                        StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Liking...")
                         GhostCursorOverlay.showTap(context, r.centerX().toFloat(), r.centerY().toFloat(), useAccessibilityOverlay = true)
                     }
                     val ok = if (likeNode.isClickable) likeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -422,7 +398,6 @@ object UnifiedAgentBrain {
                     // Reels/TikTok/Shorts universal quick double-tap center
                     val cx = w * 0.5f
                     val cy = h * 0.45f
-                    StickerPilotOverlay.glideTo(context, cx, cy, StickerPilotOverlay.BuddyState.TAPPING, "Double-tap Like")
                     GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
                     acc.doubleTapAt(cx, cy) to "Liked!"
                 }
@@ -550,6 +525,7 @@ object UnifiedAgentBrain {
     ): Pair<Boolean, String> {
         var lastLabel = ""
         for ((idx, step) in steps.withIndex()) {
+            if (abortRequested.get()) return false to "Stopped" 
             val (ok, label) = when (step) {
                 is CompoundStep.OpenApp -> {
                     glideStickerToVisibleLabelOrFallback(context, step.appName, "Opening ${step.appName}")
@@ -569,7 +545,6 @@ object UnifiedAgentBrain {
                         if (tapped) {
                             true to "Opened ${step.label}"
                         } else if (step.isSwipeFallback) {
-                            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping to ${step.label}")
                             acc.swipe("left") to "Swiped to ${step.label}"
                         } else {
                             false to "Couldn't find ${step.label}"
@@ -1187,7 +1162,6 @@ object UnifiedAgentBrain {
             "scroll" -> {
                 if (acc == null) false else {
                     val dir = decision.direction.ifBlank { "down" }
-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling $dir")
                     acc.performScrollWithFallback(dir)
                 }
             }
@@ -1200,7 +1174,6 @@ object UnifiedAgentBrain {
             "recents" -> acc?.performRecents() ?: false
             "tap" -> {
                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
-                StickerPilotOverlay.glideTo(context, decision.x.toFloat(), decision.y.toFloat(), StickerPilotOverlay.BuddyState.TAPPING, if (decision.label.isNotBlank()) "Tapping ${decision.label}" else "Tapping...")
                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
             }
@@ -1221,13 +1194,6 @@ object UnifiedAgentBrain {
                         val r = Rect()
                         searchNode.getBoundsInScreen(r)
                         if (!r.isEmpty) {
-                            StickerPilotOverlay.glideTo(
-                                context,
-                                r.centerX().toFloat(),
-                                r.centerY().toFloat(),
-                                StickerPilotOverlay.BuddyState.TAPPING,
-                                "Focusing Search"
-                            )
                         }
                         if (searchNode.isClickable) {
                             searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -1243,13 +1209,17 @@ object UnifiedAgentBrain {
                 val shouldSubmit = decision.label.equals("submit", ignoreCase = true) ||
                     decision.label.equals("enter", ignoreCase = true) ||
                     decision.label.equals("search", ignoreCase = true)
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
-                if (focusedNode != null) {
+                val typedOk = if (focusedNode != null) {
                     focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
                 } else {
                     acc.typeText(decision.text, autoSend = shouldSubmit)
                 }
+                if (typedOk && shouldSubmit) {
+                    try { Thread.sleep(180L) } catch (_: InterruptedException) {}
+                    tryTapSendButton(context, acc)
+                }
+                typedOk
             }
             "swipe" -> {
                 if (acc == null) return false
@@ -1277,10 +1247,8 @@ object UnifiedAgentBrain {
                     decision.reply.lowercase(Locale.ROOT).contains("screen record") ||
                     (decision.y in 1..240)
                 )
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
                 when {
                     wantsQuickSettings -> {
-                        StickerPilotOverlay.glideTo(context, w * 0.5f, h * 0.04f, StickerPilotOverlay.BuddyState.SCROLLING, "Opening Quick Settings")
                         acc.drag(w * 0.5f, h * 0.02f, w * 0.5f, h * 0.72f)
                     }
                     decision.x > 0 && decision.y > 0 && decision.x2 > 0 && decision.y2 > 0 -> {
@@ -1291,7 +1259,6 @@ object UnifiedAgentBrain {
                         val yStrip = h * 0.78f
                         val sx = if (dir == "left") w * 0.80f else w * 0.20f
                         val ex = if (dir == "left") w * 0.20f else w * 0.80f
-                        StickerPilotOverlay.glideTo(context, sx, yStrip, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
                         acc.drag(sx, yStrip, ex, yStrip)
                     }
                     else -> {
@@ -1303,7 +1270,6 @@ object UnifiedAgentBrain {
                 }
             }
             "press_enter" -> {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
                 acc?.performPressEnter() ?: false
             }
             "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
@@ -1440,10 +1406,13 @@ object UnifiedAgentBrain {
         }
 
         while (maxSteps <= 0 || step < maxSteps) {
+            if (abortRequested.get()) {
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                return AgentDecision(reply = "Stopped.", action = "none", done = true)
+            }
             val currentStep = step
             step++
             val screenJson = readRedactedScreenJson(context)
-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
             val latestEntry = AlwaysOnScreenContext.getLatest()
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
             lastPackage = latestEntry?.packageName.orEmpty()
@@ -1482,7 +1451,6 @@ object UnifiedAgentBrain {
             }
 
             val humanStatus = if (currentStep == 0) "Checking screen..." else "Working..."
-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, humanStatus)
             DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, humanStatus)
 
             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
@@ -1556,7 +1524,6 @@ object UnifiedAgentBrain {
                     if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
                         val cdMs = if (r.retryAfterMs > 0L) r.retryAfterMs else DirectLlmClient.DEFAULT_MODEL_COOLDOWN_MS
                         DirectLlmClient.recordKeyModelCooldown(candidateCfg.apiKey, tryModel, cdMs)
-                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Trying next model")
                         continue
                     }
                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
@@ -1578,7 +1545,6 @@ object UnifiedAgentBrain {
                     onNetworkDrop(shortErr)
                     return AgentDecision(reply = "", action = "none", done = true)
                 }
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, shortErr)
                 DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, shortErr)
                 onProgress(shortErr, currentStep + 1, false)
                 return AgentDecision(reply = shortErr, action = "none", done = false)
@@ -1603,11 +1569,9 @@ object UnifiedAgentBrain {
 
             if (decision.action == "none") {
                 if (safeReply.isNotBlank()) {
-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
                     onProgress(safeReply, step + 1, true)
                 } else {
                     val failMsg = formatShortErrorReason(finalRes.httpCode, finalRes.text)
-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, failMsg)
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
                     onProgress(failMsg, currentStep + 1, false)
                 }
@@ -1637,10 +1601,8 @@ object UnifiedAgentBrain {
                 consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
                 lastFailureSig = failSig
                 val errMsg = "Couldn't ${decision.action.replace('_', ' ')}."
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Retrying...")
                 if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {
                     val stallMsg = "Got stuck after $consecutiveFailures tries — stopping."
-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Stuck — stopped")
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stallMsg)
                     return decision.copy(reply = stallMsg, done = false)
                 }
@@ -1648,15 +1610,25 @@ object UnifiedAgentBrain {
             }
 
             if (decision.done) {
-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
                 val doneMsg = safeReply.ifBlank { "Done!" }
                 onProgress(doneMsg, step + 1, true)
                 return decision.copy(reply = doneMsg, done = true)
             }
             delay(STEP_SETTLE_DELAY_MS)
         }
-        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
         return lastDecision.copy(done = true)
+    }
+
+    /**
+     * Best-effort clickable-parent tap for messaging Send buttons ("Send", "Send message", "ارسال")
+     * after injecting text so Telegram/WhatsApp replies actually get delivered.
+     */
+    private fun tryTapSendButton(context: Context, acc: JarvisAccessibilityService): Boolean {
+        val candidates = listOf("send message", "send", "ارسال")
+        for (needle in candidates) {
+            if (findAndTapLabelNode(context, acc, needle)) return true
+        }
+        return false
     }
 
     private fun findAndTapLabelNode(
@@ -1673,13 +1645,6 @@ object UnifiedAgentBrain {
         if (!rect.isEmpty) {
             val cx = rect.centerX().toFloat()
             val cy = rect.centerY().toFloat()
-            StickerPilotOverlay.glideTo(
-                context,
-                cx,
-                cy,
-                StickerPilotOverlay.BuddyState.TAPPING,
-                "Tapping ${rawLabel.trim().take(16)}"
-            )
             GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
         }
         // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
@@ -1694,7 +1659,6 @@ object UnifiedAgentBrain {
             depth++
         }
         return if (!rect.isEmpty) {
-            StickerPilotOverlay.setTemporarilyPassThrough(true, autoRestoreMs = 520L)
             acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
         } else {
             false

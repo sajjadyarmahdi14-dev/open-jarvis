@@ -62,10 +62,57 @@ class BargeInController(
 
         const val MIN_CONSECUTIVE_SPEECH_FRAMES = 3
 
+        const val POST_TTS_ECHO_COOLDOWN_MS = 650L
+        const val SELF_ECHO_WINDOW_MS = 4_000L
+
         private val STOP_INTERRUPT_PATTERNS = listOf(
-            Regex("""\b(?:stop|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind)\b"""),
-            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن)""")
+            Regex("""\b(?:stop|stop it|it'?s over|it'?s done|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
+            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|تمام شد|ولش کن)""")
         )
+
+        private val SELF_ECHO_SUBSTRINGS = listOf(
+            "checking screen", "is open sir", "is open, sir", "yes, sir", "done, sir",
+            "tapping message", "tapping on the chat", "بله قربان", "باز شد قربان", "انجام شد قربان"
+        )
+
+        /**
+         * Returns true ONLY for explicit stop/abort commands (never bare "jarvis" wake word).
+         * Always bypasses the TTS self-echo gate.
+         */
+        fun isHardStopCommand(rawText: String): Boolean {
+            val norm = ScreenControlEngine.normalizeText(rawText)
+            if (norm.isBlank()) return false
+            return STOP_INTERRUPT_PATTERNS.any { it.containsMatchIn(norm) }
+        }
+
+        /**
+         * Pure-JVM self-echo shield preventing Jarvis from re-hearing its own TTS output
+         * or status phrases ("Opening Chrome, sir", "Chrome is open, sir", "Checking screen").
+         */
+        fun isLikelySelfEcho(
+            transcript: String,
+            lastSpoken: String,
+            msSinceSpoken: Long
+        ): Boolean {
+            if (isHardStopCommand(transcript)) return false
+            if (msSinceSpoken > SELF_ECHO_WINDOW_MS) return false
+            val low = transcript.trim().lowercase(java.util.Locale.ROOT)
+            if (low.isBlank()) return false
+            if ((low.contains("opening ") && low.contains("sir")) ||
+                (low.contains("opened ") && low.contains("sir")) ||
+                SELF_ECHO_SUBSTRINGS.any { low.contains(it) }
+            ) {
+                return true
+            }
+            val spokenClean = lastSpoken.trim().lowercase(java.util.Locale.ROOT)
+            if (spokenClean.isBlank()) return false
+            val stopTokens = setOf("a", "an", "the", "is", "to", "on", "in", "it")
+            val tTokens = low.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
+            val sTokens = spokenClean.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
+            if (tTokens.isEmpty() || sTokens.isEmpty()) return false
+            val overlap = tTokens.intersect(sTokens).size.toDouble() / tTokens.size.toDouble()
+            return overlap >= 0.55
+        }
 
         fun thresholdForOutput(headphonesConnected: Boolean): BargeInThreshold {
             return if (headphonesConnected) HEADPHONE_THRESHOLD else SPEAKERPHONE_THRESHOLD

@@ -40,7 +40,7 @@ object StickerPilotOverlay {
         ERROR
     }
 
-    @Volatile var isVisibleEnabled: Boolean = true
+    @Volatile var isVisibleEnabled: Boolean = false
     @Volatile var onBuddyTap: (() -> Unit)? = null
     @Volatile private var currentState: BuddyState = BuddyState.IDLE
     @Volatile private var currentBubble: String = "Ready"
@@ -94,14 +94,9 @@ object StickerPilotOverlay {
     fun getCurrentBubble(): String = currentBubble
 
     fun setState(context: Context, state: BuddyState, detail: String = "") {
+        // v7.0.0: StickerPilotOverlay permanently removed from screen.
         currentState = state
         currentBubble = formatBubbleText(state, detail)
-        if (!isVisibleEnabled) return
-        val appCtx = context.applicationContext
-        mainHandler.post {
-            val view = ensureAttached(appCtx) ?: return@post
-            view.updateMood(state, currentBubble)
-        }
     }
 
     /**
@@ -163,8 +158,10 @@ object StickerPilotOverlay {
         state: BuddyState = BuddyState.TAPPING,
         detail: String = ""
     ) {
+        // v7.0.0: StickerPilotOverlay permanently removed from screen.
         currentState = state
         currentBubble = formatBubbleText(state, detail)
+        return
         if (!isVisibleEnabled) return
         val appCtx = context.applicationContext
         if (state == BuddyState.TAPPING) {
@@ -207,13 +204,9 @@ object StickerPilotOverlay {
     }
 
     fun show(context: Context, state: BuddyState = BuddyState.IDLE, detail: String = "") {
+        // v7.0.0: StickerPilotOverlay permanently removed from screen.
         currentState = state
         currentBubble = formatBubbleText(state, detail)
-        if (!isVisibleEnabled) return
-        val appCtx = context.applicationContext
-        mainHandler.post {
-            ensureAttached(appCtx)?.updateMood(state, currentBubble)
-        }
     }
 
     fun hide() {
@@ -229,6 +222,7 @@ object StickerPilotOverlay {
     }
 
     private fun ensureAttached(appCtx: Context): StickerView? {
+        return null
         rootView?.let { return it }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(appCtx)) {
             return null

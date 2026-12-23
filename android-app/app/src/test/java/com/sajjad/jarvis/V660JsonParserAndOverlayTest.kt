@@ -86,7 +86,7 @@ class V660JsonParserAndOverlayTest {
     @Test
     fun overlayDefaults_keepStickerPilotOnAndDisableDuplicateTopOrb() {
         assertFalse(JarvisOverlayManager.isEnabled)
-        assertTrue(StickerPilotOverlay.isVisibleEnabled)
+        assertFalse(StickerPilotOverlay.isVisibleEnabled)
     }
 
     @Test

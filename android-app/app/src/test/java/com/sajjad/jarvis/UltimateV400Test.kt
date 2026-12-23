@@ -101,11 +101,11 @@ class UltimateV400Test {
 
     @Test
     fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
+        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
+        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
     }
 
     @Test

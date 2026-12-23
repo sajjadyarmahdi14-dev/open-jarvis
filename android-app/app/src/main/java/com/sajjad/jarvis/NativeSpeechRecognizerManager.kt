@@ -82,11 +82,11 @@ class NativeSpeechRecognizerManager(
         const val INITIAL_BACKOFF_MS = 300L
         const val MAX_BACKOFF_MS = 4_000L
         const val MAX_FOLLOW_UP_LISTENS = 1
-        // v6.9.0 Responsive yet safe end-of-speech silence thresholds (cuts ~1.5s dead wait per command)
-        const val DEFAULT_COMPLETE_SILENCE_MS = 2000L
-        const val PERSIAN_COMPLETE_SILENCE_MS = 2000L
-        const val POSSIBLY_COMPLETE_SILENCE_MS = 1800L
-        const val MIN_SPEECH_LENGTH_MS = 1200L
+        // v7.0.0 Snappy end-of-speech silence thresholds (~3s end-to-end response target)
+        const val DEFAULT_COMPLETE_SILENCE_MS = 1400L
+        const val PERSIAN_COMPLETE_SILENCE_MS = 1400L
+        const val POSSIBLY_COMPLETE_SILENCE_MS = 1200L
+        const val MIN_SPEECH_LENGTH_MS = 900L
 
         /**
          * Preserves earlier spoken clauses when Android resets partial recognition buffers mid-sentence.

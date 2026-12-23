@@ -3571,7 +3571,6 @@ class JarvisVoiceService : Service() {
         ArcReactorOverlay.hide()
         DynamicIslandOverlay.hide()
         SpotlightAnswerOverlay.dismiss()
-            StickerPilotOverlay.hide()
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
             cm?.removePrimaryClipChangedListener(copilotClipListener)
@@ -3608,8 +3607,21 @@ class JarvisVoiceService : Service() {
             onUtterance = { gate ->
                 when (gate) {
                     is NativeSpeechRecognizerManager.WakeGateResult.WakeAlone -> {
-                        val ack = if (gate.isPersian) "بله قربان؟" else "Yes, sir?"
-                        enqueueSpeech(ack, languageHint = if (gate.isPersian) "fa" else "en")
+                        // v7.0.0: Bare "Jarvis" / "هی جارویس" immediately aborts any active task/TTS and re-listens
+                        val busy = (activeTurnJob?.isActive == true) || isProcessing || isTtsSpeaking || isLocalFallbackTtsSpeaking
+                        if (busy) {
+                            executeHardStop(isFa = gate.isPersian, silent = true)
+                        }
+                        val listenLabel = if (gate.isPersian) "گوش می‌دهم..." else "Listening..."
+                        runOnMainThread {
+                            DynamicIslandOverlay.show(
+                                applicationContext,
+                                DynamicIslandOverlay.IslandState.LISTENING,
+                                listenLabel,
+                                gate.isPersian
+                            )
+                            nativeSpeechRecognizer?.triggerTapToTalk()
+                        }
                     }
                     is NativeSpeechRecognizerManager.WakeGateResult.Command -> {
                         handleStandaloneCommand(gate.command)
@@ -3633,14 +3645,19 @@ class JarvisVoiceService : Service() {
             },
             onInterruptCue = { cue ->
                 if (BargeInController.isExplicitStopPhrase(cue)) {
-                    activeTurnJob?.cancel()
-                    activeTurnJob = null
-                    isProcessingUserTurn.set(false)
-                    isCommandInFlight.set(false)
-                    isProcessing = false
-                    proVoiceEngine?.notifyProcessing(false)
-                    executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
-                    runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
+                    val isFaCue = isPersianOrArabic(cue.ifBlank { currentlySpokenText })
+                    executeHardStop(isFa = isFaCue, silent = !BargeInController.isHardStopCommand(cue))
+                    if (!BargeInController.isHardStopCommand(cue)) {
+                        runOnMainThread {
+                            DynamicIslandOverlay.show(
+                                applicationContext,
+                                DynamicIslandOverlay.IslandState.LISTENING,
+                                if (isFaCue) "گوش می‌دهم..." else "Listening...",
+                                isFaCue
+                            )
+                            nativeSpeechRecognizer?.triggerTapToTalk()
+                        }
+                    }
                 }
             },
             onStateChange = { st ->
@@ -3667,10 +3684,53 @@ class JarvisVoiceService : Service() {
         nativeSpeechRecognizer?.triggerTapToTalk()
     }
 
+    @Volatile private var lastStandaloneSpokenText: String = ""
+    @Volatile private var lastStandaloneSpokenAtMs: Long = 0L
+
+    private fun recordStandaloneSpoken(text: String) {
+        lastStandaloneSpokenText = text
+        lastStandaloneSpokenAtMs = System.currentTimeMillis()
+    }
+
+    fun executeHardStop(isFa: Boolean = false, silent: Boolean = false) {
+        UnifiedAgentBrain.abortRequested.set(true)
+        activeTurnJob?.cancel()
+        activeTurnJob = null
+        DirectLlmClient.cancelActiveCall()
+        try { stopCurrentPlayback() } catch (_: Throwable) {}
+        isProcessingUserTurn.set(false)
+        isCommandInFlight.set(false)
+        isProcessing = false
+        proVoiceEngine?.notifyProcessing(false)
+        if (!silent) {
+            val label = if (isFa) "متوقف شد" else "Stopped"
+            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, label, isFa)
+            broadcastUiUpdate(assistantReply = label, isAppend = false, wakeStatus = "idle")
+        }
+    }
+
     fun handleStandaloneCommand(commandText: String) {
         val clean = commandText.trim()
         if (clean.isBlank()) return
         val isFa = isPersianOrArabic(clean)
+
+        // v7.0.0 Step 0: Hard Stop ALWAYS bypasses TTS echo gate (0 tokens, <50ms)
+        if (BargeInController.isHardStopCommand(clean)) {
+            executeHardStop(isFa)
+            return
+        }
+
+        // v7.0.0 Step 1: Self-echo shield drops TTS feedback & post-TTS cooldown echoes
+        val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
+        val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
+        if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
+            return
+        }
+        if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
+            return
+        }
+
+        UnifiedAgentBrain.abortRequested.set(false)
         val mode = NetworkMonitor.currentMode(applicationContext)
 
         AppLauncher.ensureIndexWarmedAsync(applicationContext)
@@ -3691,8 +3751,8 @@ class JarvisVoiceService : Service() {
             }
             if (launched) {
                 val doneLabel = "Opened $pureAppTarget"
-                val spoken = if (isFa) "$pureAppTarget باز شد قربان." else "Opening $pureAppTarget, sir."
-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, doneLabel)
+                val spoken = if (isFa) "$pureAppTarget باز شد." else "Opened $pureAppTarget."
+                recordStandaloneSpoken(spoken)
                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
                 broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
                 enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
@@ -3706,7 +3766,6 @@ class JarvisVoiceService : Service() {
             val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
             if (ok) {
                 val spoken = if (isFa) "انجام شد قربان." else label
-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, label)
                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
                 broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
                 enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
@@ -3740,14 +3799,12 @@ class JarvisVoiceService : Service() {
                     val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
                     if (cOk && remainingAiGoal.isNullOrBlank()) {
                         val spoken = if (isFa) "انجام شد قربان." else cLabel
-                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, cLabel)
                         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
                         broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
                         enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
                         return@launch
                     }
                     if (!cOk && remainingAiGoal.isNullOrBlank()) {
-                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, cLabel)
                         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, cLabel, isFa)
                         broadcastUiUpdate(assistantReply = cLabel, isAppend = false, wakeStatus = "idle")
                         return@launch
@@ -3793,7 +3850,6 @@ class JarvisVoiceService : Service() {
                     if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
                     isFa
                 )
-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
                 withTimeout(60_000L) {
                     UnifiedAgentBrain.runAutonomousGoalLoop(
                         context = applicationContext,
@@ -3829,7 +3885,6 @@ class JarvisVoiceService : Service() {
                 }
             } catch (e: TimeoutCancellationException) {
                 val msg = if (isFa) "زمان انجام دستور تمام شد قربان." else "That took too long, sir. Ready for your next command."
-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Timed out")
                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Timed out", isFa)
                 broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
                 enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
@@ -3839,7 +3894,6 @@ class JarvisVoiceService : Service() {
                 val msg = UnifiedAgentBrain.stripRawActionTags(
                     e.message?.take(60) ?: if (isFa) "خطایی رخ داد قربان." else "Something went wrong, sir."
                 )
-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Error")
                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Error", isFa)
                 broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
                 enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")

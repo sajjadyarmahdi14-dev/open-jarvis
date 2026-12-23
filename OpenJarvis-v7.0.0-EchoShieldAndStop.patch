@@ -1,0 +1,901 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index e335e1c3..4add4610 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 74
+-        versionName = "6.9.1"
++        versionCode = 75
++        versionName = "7.0.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+index 042917a0..c27a9a6f 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+@@ -62,11 +62,58 @@ class BargeInController(
+ 
+         const val MIN_CONSECUTIVE_SPEECH_FRAMES = 3
+ 
++        const val POST_TTS_ECHO_COOLDOWN_MS = 650L
++        const val SELF_ECHO_WINDOW_MS = 4_000L
++
+         private val STOP_INTERRUPT_PATTERNS = listOf(
+-            Regex("""\b(?:stop|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind)\b"""),
+-            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن)""")
++            Regex("""\b(?:stop|stop it|it'?s over|it'?s done|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
++            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|تمام شد|ولش کن)""")
++        )
++
++        private val SELF_ECHO_SUBSTRINGS = listOf(
++            "checking screen", "is open sir", "is open, sir", "yes, sir", "done, sir",
++            "tapping message", "tapping on the chat", "بله قربان", "باز شد قربان", "انجام شد قربان"
+         )
+ 
++        /**
++         * Returns true ONLY for explicit stop/abort commands (never bare "jarvis" wake word).
++         * Always bypasses the TTS self-echo gate.
++         */
++        fun isHardStopCommand(rawText: String): Boolean {
++            val norm = ScreenControlEngine.normalizeText(rawText)
++            if (norm.isBlank()) return false
++            return STOP_INTERRUPT_PATTERNS.any { it.containsMatchIn(norm) }
++        }
++
++        /**
++         * Pure-JVM self-echo shield preventing Jarvis from re-hearing its own TTS output
++         * or status phrases ("Opening Chrome, sir", "Chrome is open, sir", "Checking screen").
++         */
++        fun isLikelySelfEcho(
++            transcript: String,
++            lastSpoken: String,
++            msSinceSpoken: Long
++        ): Boolean {
++            if (isHardStopCommand(transcript)) return false
++            if (msSinceSpoken > SELF_ECHO_WINDOW_MS) return false
++            val low = transcript.trim().lowercase(java.util.Locale.ROOT)
++            if (low.isBlank()) return false
++            if ((low.contains("opening ") && low.contains("sir")) ||
++                (low.contains("opened ") && low.contains("sir")) ||
++                SELF_ECHO_SUBSTRINGS.any { low.contains(it) }
++            ) {
++                return true
++            }
++            val spokenClean = lastSpoken.trim().lowercase(java.util.Locale.ROOT)
++            if (spokenClean.isBlank()) return false
++            val stopTokens = setOf("a", "an", "the", "is", "to", "on", "in", "it")
++            val tTokens = low.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
++            val sTokens = spokenClean.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
++            if (tTokens.isEmpty() || sTokens.isEmpty()) return false
++            val overlap = tTokens.intersect(sTokens).size.toDouble() / tTokens.size.toDouble()
++            return overlap >= 0.55
++        }
++
+         fun thresholdForOutput(headphonesConnected: Boolean): BargeInThreshold {
+             return if (headphonesConnected) HEADPHONE_THRESHOLD else SPEAKERPHONE_THRESHOLD
+         }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index f5c35a7b..8e85eaac 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -74,7 +74,6 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+     val camOn = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+ 
+     var alwaysOnEye by remember { mutableStateOf(AlwaysOnScreenContext.isAlwaysOnEyeEnabled) }
+-    var stickerVisible by remember { mutableStateOf(StickerPilotOverlay.isVisibleEnabled) }
+     var islandEnabled by remember { mutableStateOf(DynamicIslandOverlay.getCurrentState() != DynamicIslandOverlay.IslandState.IDLE) }
+     var reactorEnabled by remember { mutableStateOf(false) }
+     var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
+@@ -150,15 +149,6 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+ 
+                 // 1. Live Overlays & SFX Controls
+                 HubSectionCard("Live Overlays & SFX") {
+-                    HubSwitchRow("Sticker Pilot: Visible", stickerVisible) { enabled ->
+-                        stickerVisible = enabled
+-                        StickerPilotOverlay.isVisibleEnabled = enabled
+-                        if (enabled) {
+-                            StickerPilotOverlay.show(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
+-                        } else {
+-                            StickerPilotOverlay.hide()
+-                        }
+-                    }
+                     HubSwitchRow("Dynamic Island Pill", islandEnabled) { enabled ->
+                         islandEnabled = enabled
+                         if (enabled) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 41d18f55..bcfbd934 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3571,7 +3571,6 @@ class JarvisVoiceService : Service() {
+         ArcReactorOverlay.hide()
+         DynamicIslandOverlay.hide()
+         SpotlightAnswerOverlay.dismiss()
+-            StickerPilotOverlay.hide()
+         try {
+             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+             cm?.removePrimaryClipChangedListener(copilotClipListener)
+@@ -3608,8 +3607,21 @@ class JarvisVoiceService : Service() {
+             onUtterance = { gate ->
+                 when (gate) {
+                     is NativeSpeechRecognizerManager.WakeGateResult.WakeAlone -> {
+-                        val ack = if (gate.isPersian) "بله قربان؟" else "Yes, sir?"
+-                        enqueueSpeech(ack, languageHint = if (gate.isPersian) "fa" else "en")
++                        // v7.0.0: Bare "Jarvis" / "هی جارویس" immediately aborts any active task/TTS and re-listens
++                        val busy = (activeTurnJob?.isActive == true) || isProcessing || isTtsSpeaking || isLocalFallbackTtsSpeaking
++                        if (busy) {
++                            executeHardStop(isFa = gate.isPersian, silent = true)
++                        }
++                        val listenLabel = if (gate.isPersian) "گوش می‌دهم..." else "Listening..."
++                        runOnMainThread {
++                            DynamicIslandOverlay.show(
++                                applicationContext,
++                                DynamicIslandOverlay.IslandState.LISTENING,
++                                listenLabel,
++                                gate.isPersian
++                            )
++                            nativeSpeechRecognizer?.triggerTapToTalk()
++                        }
+                     }
+                     is NativeSpeechRecognizerManager.WakeGateResult.Command -> {
+                         handleStandaloneCommand(gate.command)
+@@ -3633,14 +3645,19 @@ class JarvisVoiceService : Service() {
+             },
+             onInterruptCue = { cue ->
+                 if (BargeInController.isExplicitStopPhrase(cue)) {
+-                    activeTurnJob?.cancel()
+-                    activeTurnJob = null
+-                    isProcessingUserTurn.set(false)
+-                    isCommandInFlight.set(false)
+-                    isProcessing = false
+-                    proVoiceEngine?.notifyProcessing(false)
+-                    executeAtomicBargeIn(isFa = isPersianOrArabic(cue.ifBlank { currentlySpokenText }))
+-                    runOnMainThread { nativeSpeechRecognizer?.triggerTapToTalk() }
++                    val isFaCue = isPersianOrArabic(cue.ifBlank { currentlySpokenText })
++                    executeHardStop(isFa = isFaCue, silent = !BargeInController.isHardStopCommand(cue))
++                    if (!BargeInController.isHardStopCommand(cue)) {
++                        runOnMainThread {
++                            DynamicIslandOverlay.show(
++                                applicationContext,
++                                DynamicIslandOverlay.IslandState.LISTENING,
++                                if (isFaCue) "گوش می‌دهم..." else "Listening...",
++                                isFaCue
++                            )
++                            nativeSpeechRecognizer?.triggerTapToTalk()
++                        }
++                    }
+                 }
+             },
+             onStateChange = { st ->
+@@ -3667,10 +3684,53 @@ class JarvisVoiceService : Service() {
+         nativeSpeechRecognizer?.triggerTapToTalk()
+     }
+ 
++    @Volatile private var lastStandaloneSpokenText: String = ""
++    @Volatile private var lastStandaloneSpokenAtMs: Long = 0L
++
++    private fun recordStandaloneSpoken(text: String) {
++        lastStandaloneSpokenText = text
++        lastStandaloneSpokenAtMs = System.currentTimeMillis()
++    }
++
++    fun executeHardStop(isFa: Boolean = false, silent: Boolean = false) {
++        UnifiedAgentBrain.abortRequested.set(true)
++        activeTurnJob?.cancel()
++        activeTurnJob = null
++        DirectLlmClient.cancelActiveCall()
++        try { stopCurrentPlayback() } catch (_: Throwable) {}
++        isProcessingUserTurn.set(false)
++        isCommandInFlight.set(false)
++        isProcessing = false
++        proVoiceEngine?.notifyProcessing(false)
++        if (!silent) {
++            val label = if (isFa) "متوقف شد" else "Stopped"
++            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, label, isFa)
++            broadcastUiUpdate(assistantReply = label, isAppend = false, wakeStatus = "idle")
++        }
++    }
++
+     fun handleStandaloneCommand(commandText: String) {
+         val clean = commandText.trim()
+         if (clean.isBlank()) return
+         val isFa = isPersianOrArabic(clean)
++
++        // v7.0.0 Step 0: Hard Stop ALWAYS bypasses TTS echo gate (0 tokens, <50ms)
++        if (BargeInController.isHardStopCommand(clean)) {
++            executeHardStop(isFa)
++            return
++        }
++
++        // v7.0.0 Step 1: Self-echo shield drops TTS feedback & post-TTS cooldown echoes
++        val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
++        val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
++        if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
++            return
++        }
++        if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
++            return
++        }
++
++        UnifiedAgentBrain.abortRequested.set(false)
+         val mode = NetworkMonitor.currentMode(applicationContext)
+ 
+         AppLauncher.ensureIndexWarmedAsync(applicationContext)
+@@ -3691,8 +3751,8 @@ class JarvisVoiceService : Service() {
+             }
+             if (launched) {
+                 val doneLabel = "Opened $pureAppTarget"
+-                val spoken = if (isFa) "$pureAppTarget باز شد قربان." else "Opening $pureAppTarget, sir."
+-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, doneLabel)
++                val spoken = if (isFa) "$pureAppTarget باز شد." else "Opened $pureAppTarget."
++                recordStandaloneSpoken(spoken)
+                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
+                 broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                 enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+@@ -3706,7 +3766,6 @@ class JarvisVoiceService : Service() {
+             val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
+             if (ok) {
+                 val spoken = if (isFa) "انجام شد قربان." else label
+-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, label)
+                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
+                 broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                 enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+@@ -3740,14 +3799,12 @@ class JarvisVoiceService : Service() {
+                     val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
+                     if (cOk && remainingAiGoal.isNullOrBlank()) {
+                         val spoken = if (isFa) "انجام شد قربان." else cLabel
+-                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, cLabel)
+                         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
+                         broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                         enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                         return@launch
+                     }
+                     if (!cOk && remainingAiGoal.isNullOrBlank()) {
+-                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, cLabel)
+                         DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, cLabel, isFa)
+                         broadcastUiUpdate(assistantReply = cLabel, isAppend = false, wakeStatus = "idle")
+                         return@launch
+@@ -3793,7 +3850,6 @@ class JarvisVoiceService : Service() {
+                     if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
+                     isFa
+                 )
+-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
+                 withTimeout(60_000L) {
+                     UnifiedAgentBrain.runAutonomousGoalLoop(
+                         context = applicationContext,
+@@ -3829,7 +3885,6 @@ class JarvisVoiceService : Service() {
+                 }
+             } catch (e: TimeoutCancellationException) {
+                 val msg = if (isFa) "زمان انجام دستور تمام شد قربان." else "That took too long, sir. Ready for your next command."
+-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Timed out")
+                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Timed out", isFa)
+                 broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
+                 enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+@@ -3839,7 +3894,6 @@ class JarvisVoiceService : Service() {
+                 val msg = UnifiedAgentBrain.stripRawActionTags(
+                     e.message?.take(60) ?: if (isFa) "خطایی رخ داد قربان." else "Something went wrong, sir."
+                 )
+-                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, "Error")
+                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, "Error", isFa)
+                 broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = "standby")
+                 enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+index 09f220f0..10f2fc59 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+@@ -82,11 +82,11 @@ class NativeSpeechRecognizerManager(
+         const val INITIAL_BACKOFF_MS = 300L
+         const val MAX_BACKOFF_MS = 4_000L
+         const val MAX_FOLLOW_UP_LISTENS = 1
+-        // v6.9.0 Responsive yet safe end-of-speech silence thresholds (cuts ~1.5s dead wait per command)
+-        const val DEFAULT_COMPLETE_SILENCE_MS = 2000L
+-        const val PERSIAN_COMPLETE_SILENCE_MS = 2000L
+-        const val POSSIBLY_COMPLETE_SILENCE_MS = 1800L
+-        const val MIN_SPEECH_LENGTH_MS = 1200L
++        // v7.0.0 Snappy end-of-speech silence thresholds (~3s end-to-end response target)
++        const val DEFAULT_COMPLETE_SILENCE_MS = 1400L
++        const val PERSIAN_COMPLETE_SILENCE_MS = 1400L
++        const val POSSIBLY_COMPLETE_SILENCE_MS = 1200L
++        const val MIN_SPEECH_LENGTH_MS = 900L
+ 
+         /**
+          * Preserves earlier spoken clauses when Android resets partial recognition buffers mid-sentence.
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+index 91d0e987..e9cd87ab 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/StickerPilotOverlay.kt
+@@ -40,7 +40,7 @@ object StickerPilotOverlay {
+         ERROR
+     }
+ 
+-    @Volatile var isVisibleEnabled: Boolean = true
++    @Volatile var isVisibleEnabled: Boolean = false
+     @Volatile var onBuddyTap: (() -> Unit)? = null
+     @Volatile private var currentState: BuddyState = BuddyState.IDLE
+     @Volatile private var currentBubble: String = "Ready"
+@@ -94,14 +94,9 @@ object StickerPilotOverlay {
+     fun getCurrentBubble(): String = currentBubble
+ 
+     fun setState(context: Context, state: BuddyState, detail: String = "") {
++        // v7.0.0: StickerPilotOverlay permanently removed from screen.
+         currentState = state
+         currentBubble = formatBubbleText(state, detail)
+-        if (!isVisibleEnabled) return
+-        val appCtx = context.applicationContext
+-        mainHandler.post {
+-            val view = ensureAttached(appCtx) ?: return@post
+-            view.updateMood(state, currentBubble)
+-        }
+     }
+ 
+     /**
+@@ -163,8 +158,10 @@ object StickerPilotOverlay {
+         state: BuddyState = BuddyState.TAPPING,
+         detail: String = ""
+     ) {
++        // v7.0.0: StickerPilotOverlay permanently removed from screen.
+         currentState = state
+         currentBubble = formatBubbleText(state, detail)
++        return
+         if (!isVisibleEnabled) return
+         val appCtx = context.applicationContext
+         if (state == BuddyState.TAPPING) {
+@@ -207,13 +204,9 @@ object StickerPilotOverlay {
+     }
+ 
+     fun show(context: Context, state: BuddyState = BuddyState.IDLE, detail: String = "") {
++        // v7.0.0: StickerPilotOverlay permanently removed from screen.
+         currentState = state
+         currentBubble = formatBubbleText(state, detail)
+-        if (!isVisibleEnabled) return
+-        val appCtx = context.applicationContext
+-        mainHandler.post {
+-            ensureAttached(appCtx)?.updateMood(state, currentBubble)
+-        }
+     }
+ 
+     fun hide() {
+@@ -229,6 +222,7 @@ object StickerPilotOverlay {
+     }
+ 
+     private fun ensureAttached(appCtx: Context): StickerView? {
++        return null
+         rootView?.let { return it }
+         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(appCtx)) {
+             return null
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 2f144107..c510c523 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -32,6 +32,7 @@ object UnifiedAgentBrain {
+ 
+     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
+     const val MAX_STEPS = 0
++    val abortRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+     const val MAX_CONSECUTIVE_STALLS = 5
+     const val AGENT_MAX_OUTPUT_TOKENS = 384
+     const val MAX_INDEXED_NODES = 42
+@@ -217,37 +218,8 @@ object UnifiedAgentBrain {
+      * Glides StickerPilotOverlay onto the real visible icon/button bounds matching [label] on screen
+      * (falling back to a subtle upper-right corner glide only when the label is not on screen).
+      */
+-    fun glideStickerToVisibleLabelOrFallback(context: Context, label: String, statusText: String): Boolean {
+-        val acc = JarvisAccessibilityService.instance
+-        val root = acc?.rootInActiveWindow
+-        val needles = expandSynonyms(label)
+-        if (root != null && needles.isNotEmpty()) {
+-            val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) }
+-            if (found != null) {
+-                val rect = Rect()
+-                found.getBoundsInScreen(rect)
+-                if (!rect.isEmpty) {
+-                    StickerPilotOverlay.glideTo(
+-                        context,
+-                        rect.centerX().toFloat(),
+-                        rect.centerY().toFloat(),
+-                        StickerPilotOverlay.BuddyState.TAPPING,
+-                        statusText
+-                    )
+-                    return true
+-                }
+-            }
+-        }
+-        val dm = context.resources.displayMetrics
+-        StickerPilotOverlay.glideTo(
+-            context,
+-            dm.widthPixels * 0.80f,
+-            dm.heightPixels * 0.25f,
+-            StickerPilotOverlay.BuddyState.TAPPING,
+-            statusText
+-        )
+-        return false
+-    }
++    /** v7.0.0: StickerPilotOverlay permanently removed; kept as no-op for API compatibility. */
++    fun glideStickerToVisibleLabelOrFallback(context: Context, label: String, statusText: String): Boolean = false
+ 
+ 
+     /**
+@@ -261,6 +233,7 @@ object UnifiedAgentBrain {
+         data class TypeText(val text: String, val submit: Boolean) : FastAction()
+         object PressEnter : FastAction()
+         object Like : FastAction()
++        object OpenComments : FastAction()
+     }
+ 
+     private val FAST_COMPLEX_BLOCK_WORDS = setOf(
+@@ -326,6 +299,8 @@ object UnifiedAgentBrain {
+             low in setOf("press enter", "hit enter", "enter", "search", "submit", "اینتر", "اینتر بزن", "بزن") -> FastAction.PressEnter
+             // Like
+             low in setOf("like", "like video", "like the video", "like this video", "like this post", "like the post", "double tap", "لایک", "لایک کن", "ویدیو رو لایک کن", "پست رو لایک کن") -> FastAction.Like
++            // Open Comments
++            low in setOf("open comments", "comments", "comment", "show comments", "view comments", "کامنت", "کامنتها", "کامنت‌ها", "نظرات", "باز کردن کامنت") -> FastAction.OpenComments
+             else -> null
+         }
+     }
+@@ -341,12 +316,10 @@ object UnifiedAgentBrain {
+ 
+         return when (action) {
+             is FastAction.Scroll -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling ${action.direction}")
+                 val ok = acc.swipe(action.direction)
+                 ok to "Scrolled ${action.direction}"
+             }
+             is FastAction.Swipe -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping ${action.direction}")
+                 val ok = if (isCameraPackage(lastPackage) && (action.direction == "left" || action.direction == "right")) {
+                     val yStrip = h * 0.78f
+                     val sx = if (action.direction == "left") w * 0.80f else w * 0.20f
+@@ -358,17 +331,14 @@ object UnifiedAgentBrain {
+                 ok to "Swiped ${action.direction}"
+             }
+             FastAction.Back -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going back")
+                 val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                 ok to "Went back"
+             }
+             FastAction.Home -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going home")
+                 val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+                 ok to "Home"
+             }
+             FastAction.PressEnter -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
+                 val ok = acc.performPressEnter()
+                 ok to "Pressed Enter"
+             }
+@@ -382,7 +352,6 @@ object UnifiedAgentBrain {
+                         val r = Rect()
+                         searchNode.getBoundsInScreen(r)
+                         if (!r.isEmpty) {
+-                            StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Focusing Search")
+                         }
+                         if (searchNode.isClickable) searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                         else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+@@ -391,14 +360,22 @@ object UnifiedAgentBrain {
+                         focusedNode = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(freshRoot)
+                     }
+                 }
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${action.text.take(14)}")
+                 val ok = if (focusedNode != null) {
+                     focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                     acc.typeTextWithClipboardFallback(node = focusedNode, text = action.text, submit = action.submit)
+                 } else {
+                     acc.typeText(action.text, autoSend = action.submit)
+                 }
+-                ok to if (action.submit) "Typed & submitted" else "Typed ${action.text.take(18)}"
++                if (action.submit) {
++                    try { Thread.sleep(180L) } catch (_: InterruptedException) {}
++                    tryTapSendButton(context, acc)
++                }
++                ok to if (action.submit) "Typed & sent" else "Typed ${action.text.take(18)}"
++            }
++            FastAction.OpenComments -> {
++                val tapped = listOf("comments", "comment", "view all", "کامنت", "نظرات")
++                    .any { needle -> findAndTapLabelNode(context, acc, needle) }
++                tapped to if (tapped) "Opened comments" else "Couldn't find comments"
+             }
+             FastAction.Like -> {
+                 val root = acc.rootInActiveWindow
+@@ -411,7 +388,6 @@ object UnifiedAgentBrain {
+                     val r = Rect()
+                     likeNode.getBoundsInScreen(r)
+                     if (!r.isEmpty) {
+-                        StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Liking...")
+                         GhostCursorOverlay.showTap(context, r.centerX().toFloat(), r.centerY().toFloat(), useAccessibilityOverlay = true)
+                     }
+                     val ok = if (likeNode.isClickable) likeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+@@ -422,7 +398,6 @@ object UnifiedAgentBrain {
+                     // Reels/TikTok/Shorts universal quick double-tap center
+                     val cx = w * 0.5f
+                     val cy = h * 0.45f
+-                    StickerPilotOverlay.glideTo(context, cx, cy, StickerPilotOverlay.BuddyState.TAPPING, "Double-tap Like")
+                     GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+                     acc.doubleTapAt(cx, cy) to "Liked!"
+                 }
+@@ -550,6 +525,7 @@ object UnifiedAgentBrain {
+     ): Pair<Boolean, String> {
+         var lastLabel = ""
+         for ((idx, step) in steps.withIndex()) {
++            if (abortRequested.get()) return false to "Stopped" 
+             val (ok, label) = when (step) {
+                 is CompoundStep.OpenApp -> {
+                     glideStickerToVisibleLabelOrFallback(context, step.appName, "Opening ${step.appName}")
+@@ -569,7 +545,6 @@ object UnifiedAgentBrain {
+                         if (tapped) {
+                             true to "Opened ${step.label}"
+                         } else if (step.isSwipeFallback) {
+-                            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping to ${step.label}")
+                             acc.swipe("left") to "Swiped to ${step.label}"
+                         } else {
+                             false to "Couldn't find ${step.label}"
+@@ -1187,7 +1162,6 @@ object UnifiedAgentBrain {
+             "scroll" -> {
+                 if (acc == null) false else {
+                     val dir = decision.direction.ifBlank { "down" }
+-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling $dir")
+                     acc.performScrollWithFallback(dir)
+                 }
+             }
+@@ -1200,7 +1174,6 @@ object UnifiedAgentBrain {
+             "recents" -> acc?.performRecents() ?: false
+             "tap" -> {
+                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
+-                StickerPilotOverlay.glideTo(context, decision.x.toFloat(), decision.y.toFloat(), StickerPilotOverlay.BuddyState.TAPPING, if (decision.label.isNotBlank()) "Tapping ${decision.label}" else "Tapping...")
+                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+             }
+@@ -1221,13 +1194,6 @@ object UnifiedAgentBrain {
+                         val r = Rect()
+                         searchNode.getBoundsInScreen(r)
+                         if (!r.isEmpty) {
+-                            StickerPilotOverlay.glideTo(
+-                                context,
+-                                r.centerX().toFloat(),
+-                                r.centerY().toFloat(),
+-                                StickerPilotOverlay.BuddyState.TAPPING,
+-                                "Focusing Search"
+-                            )
+                         }
+                         if (searchNode.isClickable) {
+                             searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+@@ -1243,13 +1209,17 @@ object UnifiedAgentBrain {
+                 val shouldSubmit = decision.label.equals("submit", ignoreCase = true) ||
+                     decision.label.equals("enter", ignoreCase = true) ||
+                     decision.label.equals("search", ignoreCase = true)
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${decision.text.take(14)}")
+-                if (focusedNode != null) {
++                val typedOk = if (focusedNode != null) {
+                     focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                     acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
+                 } else {
+                     acc.typeText(decision.text, autoSend = shouldSubmit)
+                 }
++                if (typedOk && shouldSubmit) {
++                    try { Thread.sleep(180L) } catch (_: InterruptedException) {}
++                    tryTapSendButton(context, acc)
++                }
++                typedOk
+             }
+             "swipe" -> {
+                 if (acc == null) return false
+@@ -1277,10 +1247,8 @@ object UnifiedAgentBrain {
+                     decision.reply.lowercase(Locale.ROOT).contains("screen record") ||
+                     (decision.y in 1..240)
+                 )
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
+                 when {
+                     wantsQuickSettings -> {
+-                        StickerPilotOverlay.glideTo(context, w * 0.5f, h * 0.04f, StickerPilotOverlay.BuddyState.SCROLLING, "Opening Quick Settings")
+                         acc.drag(w * 0.5f, h * 0.02f, w * 0.5f, h * 0.72f)
+                     }
+                     decision.x > 0 && decision.y > 0 && decision.x2 > 0 && decision.y2 > 0 -> {
+@@ -1291,7 +1259,6 @@ object UnifiedAgentBrain {
+                         val yStrip = h * 0.78f
+                         val sx = if (dir == "left") w * 0.80f else w * 0.20f
+                         val ex = if (dir == "left") w * 0.20f else w * 0.80f
+-                        StickerPilotOverlay.glideTo(context, sx, yStrip, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping $dir")
+                         acc.drag(sx, yStrip, ex, yStrip)
+                     }
+                     else -> {
+@@ -1303,7 +1270,6 @@ object UnifiedAgentBrain {
+                 }
+             }
+             "press_enter" -> {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
+                 acc?.performPressEnter() ?: false
+             }
+             "back" -> acc?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK) ?: false
+@@ -1440,10 +1406,13 @@ object UnifiedAgentBrain {
+         }
+ 
+         while (maxSteps <= 0 || step < maxSteps) {
++            if (abortRequested.get()) {
++                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                return AgentDecision(reply = "Stopped.", action = "none", done = true)
++            }
+             val currentStep = step
+             step++
+             val screenJson = readRedactedScreenJson(context)
+-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.LOOKING, "Looking...")
+             val latestEntry = AlwaysOnScreenContext.getLatest()
+             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+             lastPackage = latestEntry?.packageName.orEmpty()
+@@ -1482,7 +1451,6 @@ object UnifiedAgentBrain {
+             }
+ 
+             val humanStatus = if (currentStep == 0) "Checking screen..." else "Working..."
+-            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, humanStatus)
+             DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, humanStatus)
+ 
+             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
+@@ -1556,7 +1524,6 @@ object UnifiedAgentBrain {
+                     if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
+                         val cdMs = if (r.retryAfterMs > 0L) r.retryAfterMs else DirectLlmClient.DEFAULT_MODEL_COOLDOWN_MS
+                         DirectLlmClient.recordKeyModelCooldown(candidateCfg.apiKey, tryModel, cdMs)
+-                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Trying next model")
+                         continue
+                     }
+                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
+@@ -1578,7 +1545,6 @@ object UnifiedAgentBrain {
+                     onNetworkDrop(shortErr)
+                     return AgentDecision(reply = "", action = "none", done = true)
+                 }
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, shortErr)
+                 DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, shortErr)
+                 onProgress(shortErr, currentStep + 1, false)
+                 return AgentDecision(reply = shortErr, action = "none", done = false)
+@@ -1603,11 +1569,9 @@ object UnifiedAgentBrain {
+ 
+             if (decision.action == "none") {
+                 if (safeReply.isNotBlank()) {
+-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
+                     onProgress(safeReply, step + 1, true)
+                 } else {
+                     val failMsg = formatShortErrorReason(finalRes.httpCode, finalRes.text)
+-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, failMsg)
+                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
+                     onProgress(failMsg, currentStep + 1, false)
+                 }
+@@ -1637,10 +1601,8 @@ object UnifiedAgentBrain {
+                 consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
+                 lastFailureSig = failSig
+                 val errMsg = "Couldn't ${decision.action.replace('_', ' ')}."
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Retrying...")
+                 if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {
+                     val stallMsg = "Got stuck after $consecutiveFailures tries — stopping."
+-                    StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.ERROR, "Stuck — stopped")
+                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stallMsg)
+                     return decision.copy(reply = stallMsg, done = false)
+                 }
+@@ -1648,17 +1610,27 @@ object UnifiedAgentBrain {
+             }
+ 
+             if (decision.done) {
+-                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.DONE, "Done!")
+                 val doneMsg = safeReply.ifBlank { "Done!" }
+                 onProgress(doneMsg, step + 1, true)
+                 return decision.copy(reply = doneMsg, done = true)
+             }
+             delay(STEP_SETTLE_DELAY_MS)
+         }
+-        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.IDLE, "Ready")
+         return lastDecision.copy(done = true)
+     }
+ 
++    /**
++     * Best-effort clickable-parent tap for messaging Send buttons ("Send", "Send message", "ارسال")
++     * after injecting text so Telegram/WhatsApp replies actually get delivered.
++     */
++    private fun tryTapSendButton(context: Context, acc: JarvisAccessibilityService): Boolean {
++        val candidates = listOf("send message", "send", "ارسال")
++        for (needle in candidates) {
++            if (findAndTapLabelNode(context, acc, needle)) return true
++        }
++        return false
++    }
++
+     private fun findAndTapLabelNode(
+         context: Context,
+         acc: JarvisAccessibilityService,
+@@ -1673,13 +1645,6 @@ object UnifiedAgentBrain {
+         if (!rect.isEmpty) {
+             val cx = rect.centerX().toFloat()
+             val cy = rect.centerY().toFloat()
+-            StickerPilotOverlay.glideTo(
+-                context,
+-                cx,
+-                cy,
+-                StickerPilotOverlay.BuddyState.TAPPING,
+-                "Tapping ${rawLabel.trim().take(16)}"
+-            )
+             GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+         }
+         // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
+@@ -1694,7 +1659,6 @@ object UnifiedAgentBrain {
+             depth++
+         }
+         return if (!rect.isEmpty) {
+-            StickerPilotOverlay.setTemporarilyPassThrough(true, autoRestoreMs = 520L)
+             acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+         } else {
+             false
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+index 57f8fd7e..a678e640 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+@@ -101,11 +101,11 @@ class UltimateV400Test {
+ 
+     @Test
+     fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
+-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
++        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+index 77420881..f3ef5d23 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+@@ -92,10 +92,10 @@ class V600RedesignTest {
+ 
+     @Test
+     fun nativeSpeechRecognizerUsesPatientSilenceThresholds() {
+-        assertEquals(2000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
+-        assertEquals(2000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+-        assertEquals(1800L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
+-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt
+index e37baceb..35de803a 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V640StickerPilotTest.kt
+@@ -11,7 +11,7 @@ class V640StickerPilotTest {
+ 
+     @Test
+     fun stickerPilotFormatsBubbleTextForAllStates() {
+-        assertTrue(StickerPilotOverlay.isVisibleEnabled)
++        assertFalse(StickerPilotOverlay.isVisibleEnabled)
+         assertEquals("Ready", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.IDLE))
+         assertEquals("Looking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.LOOKING))
+         assertEquals("Thinking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.THINKING))
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+index bf29a425..0a80909f 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+@@ -58,11 +58,11 @@ class V650RealRoutingAndMicTest {
+ 
+     @Test
+     fun speechRecognizer_hasPatientSilenceThresholdsForMultiClauseCommands() {
+-        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 1800L)
+-        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 1800L)
+-        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 1500L)
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 1200L)
++        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 1200L)
++        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 1000L)
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(1400L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt
+index b35e19cb..9d1bf3ed 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V660JsonParserAndOverlayTest.kt
+@@ -86,7 +86,7 @@ class V660JsonParserAndOverlayTest {
+     @Test
+     fun overlayDefaults_keepStickerPilotOnAndDisableDuplicateTopOrb() {
+         assertFalse(JarvisOverlayManager.isEnabled)
+-        assertTrue(StickerPilotOverlay.isVisibleEnabled)
++        assertFalse(StickerPilotOverlay.isVisibleEnabled)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt
+index f9ee3e82..b07a3ead 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt
+@@ -86,10 +86,10 @@ class V690RateLimitAndSpeedTest {
+ 
+     @Test
+     fun silenceThresholdsAndRpmPacing_matchResponsiveDefaults() {
+-        assertEquals(2000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
+-        assertEquals(2000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+-        assertEquals(1800L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
+-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+         assertEquals(1500L, UnifiedAgentBrain.MIN_LLM_CALL_GAP_MS)
+     }
+ }
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V700EchoShieldAndStopTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V700EchoShieldAndStopTest.kt
+new file mode 100644
+index 00000000..dc9af18b
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V700EchoShieldAndStopTest.kt
+@@ -0,0 +1,65 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class V700EchoShieldAndStopTest {
++
++    @Test
++    fun isLikelySelfEcho_blocksJarvisEchoesAndAllowsRealCommandsAndStop() {
++        assertTrue(BargeInController.isLikelySelfEcho("Opening Chrome, sir", "Opening Chrome, sir.", 400L))
++        assertTrue(BargeInController.isLikelySelfEcho("Chrome is open, sir", "Opened Chrome.", 800L))
++        assertTrue(BargeInController.isLikelySelfEcho("Checking screen...", "Working", 1000L))
++        assertTrue(BargeInController.isLikelySelfEcho("Opened Telegram", "Opened Telegram.", 1200L))
++
++        // Real new commands pass cleanly
++        assertFalse(BargeInController.isLikelySelfEcho("Open Telegram", "Opened Chrome.", 1000L))
++        assertFalse(BargeInController.isLikelySelfEcho("scroll down", "Opened Instagram.", 1000L))
++
++        // Expired window allows repeat command legitimately
++        assertFalse(BargeInController.isLikelySelfEcho("Opened Chrome", "Opened Chrome.", 5000L))
++
++        // Hard stop ALWAYS bypasses echo shield
++        assertFalse(BargeInController.isLikelySelfEcho("stop", "stop", 100L))
++        assertFalse(BargeInController.isLikelySelfEcho("it's over", "it's over", 100L))
++    }
++
++    @Test
++    fun isHardStopCommand_recognizesExpandedEnglishAndPersianPhrases() {
++        assertTrue(BargeInController.isHardStopCommand("Jarvis stop"))
++        assertTrue(BargeInController.isHardStopCommand("stop it"))
++        assertTrue(BargeInController.isHardStopCommand("it's over"))
++        assertTrue(BargeInController.isHardStopCommand("it's done"))
++        assertTrue(BargeInController.isHardStopCommand("cancel"))
++        assertTrue(BargeInController.isHardStopCommand("abort"))
++        assertTrue(BargeInController.isHardStopCommand("enough"))
++        assertTrue(BargeInController.isHardStopCommand("استاپ"))
++        assertTrue(BargeInController.isHardStopCommand("بسه"))
++        assertTrue(BargeInController.isHardStopCommand("تمومه"))
++        assertTrue(BargeInController.isHardStopCommand("توقف"))
++
++        // Bare wake word or normal command must NOT trigger hard abort
++        assertFalse(BargeInController.isHardStopCommand("jarvis"))
++        assertFalse(BargeInController.isHardStopCommand("open chrome"))
++    }
++
++    @Test
++    fun parseFastInAppAction_recognizesOpenComments() {
++        assertEquals(UnifiedAgentBrain.FastAction.OpenComments, UnifiedAgentBrain.parseFastInAppAction("open comments"))
++        assertEquals(UnifiedAgentBrain.FastAction.OpenComments, UnifiedAgentBrain.parseFastInAppAction("comments"))
++        assertEquals(UnifiedAgentBrain.FastAction.OpenComments, UnifiedAgentBrain.parseFastInAppAction("کامنت"))
++        assertEquals(UnifiedAgentBrain.FastAction.OpenComments, UnifiedAgentBrain.parseFastInAppAction("نظرات"))
++    }
++
++    @Test
++    fun defaults_hideStickerPilotAndSetSnappySilenceThresholds() {
++        assertFalse(StickerPilotOverlay.isVisibleEnabled)
++        assertEquals(650L, BargeInController.POST_TTS_ECHO_COOLDOWN_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++    }
++}

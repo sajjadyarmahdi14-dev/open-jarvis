@@ -11,7 +11,7 @@ class V640StickerPilotTest {
 
     @Test
     fun stickerPilotFormatsBubbleTextForAllStates() {
-        assertTrue(StickerPilotOverlay.isVisibleEnabled)
+        assertFalse(StickerPilotOverlay.isVisibleEnabled)
         assertEquals("Ready", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.IDLE))
         assertEquals("Looking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.LOOKING))
         assertEquals("Thinking...", StickerPilotOverlay.formatBubbleText(StickerPilotOverlay.BuddyState.THINKING))

@@ -86,10 +86,10 @@ class V690RateLimitAndSpeedTest {
 
     @Test
     fun silenceThresholdsAndRpmPacing_matchResponsiveDefaults() {
-        assertEquals(2000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
-        assertEquals(2000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
-        assertEquals(1800L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
-        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+        assertEquals(1400L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
+        assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+        assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
+        assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
         assertEquals(1500L, UnifiedAgentBrain.MIN_LLM_CALL_GAP_MS)
     }
 }
