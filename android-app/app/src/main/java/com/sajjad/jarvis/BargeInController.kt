@@ -66,8 +66,8 @@ class BargeInController(
         const val SELF_ECHO_WINDOW_MS = 4_000L
 
         private val STOP_INTERRUPT_PATTERNS = listOf(
-            Regex("""\b(?:stop|stop it|it(?:'|\s+)?s\s+over|it(?:'|\s+)?s\s+done|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
-            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|تمام شد|ولش کن)""")
+            Regex("""\b(?:stop|stop it|stop doing that|already done|you have already done that|you already did that|it(?:'|\s+)?s\s+over|it(?:'|\s+)?s\s+done|cancel|cancel that|enough|that(?:'|\s+)?s\s+enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
+            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|دیگه تمومه|تمام شد|ولش کن|انجام شد)""")
         )
 
         private val SELF_ECHO_SUBSTRINGS = listOf(

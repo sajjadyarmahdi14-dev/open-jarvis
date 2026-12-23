@@ -74,7 +74,7 @@ class V661NullActionFixTest {
     @Test
     fun agentLoop_hasNoArtificial12StepCapAndHasSmartStallGuard() {
         assertEquals(0, UnifiedAgentBrain.MAX_STEPS)
-        assertEquals(5, UnifiedAgentBrain.MAX_CONSECUTIVE_STALLS)
+        assertEquals(3, UnifiedAgentBrain.MAX_CONSECUTIVE_STALLS)
         val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
             goal = "finish multi-step task",
             stepIndex = 2,

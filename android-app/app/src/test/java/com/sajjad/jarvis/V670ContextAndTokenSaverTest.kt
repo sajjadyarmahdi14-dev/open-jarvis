@@ -77,7 +77,8 @@ class V670ContextAndTokenSaverTest {
             currentPackage = "com.android.camera"
         )
         assertTrue(prompt.contains("APP: Camera (com.android.camera)"))
-        assertTrue(prompt.contains("NEVER open Gallery"))
+        assertTrue(prompt.contains("STAY in CURRENT app"))
+        assertFalse(prompt.contains("Video mode"))
         assertFalse("Oldest history entry beyond last 3 should be trimmed", prompt.contains("1:open_camera ok"))
         assertTrue(prompt.contains("4:swipe left ok"))
         assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)

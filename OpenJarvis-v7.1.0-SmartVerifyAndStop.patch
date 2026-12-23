@@ -1,0 +1,305 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 4add4610..9400015f 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 75
+-        versionName = "7.0.0"
++        versionCode = 76
++        versionName = "7.1.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+index fc5fda97..7c926b64 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/BargeInController.kt
+@@ -66,8 +66,8 @@ class BargeInController(
+         const val SELF_ECHO_WINDOW_MS = 4_000L
+ 
+         private val STOP_INTERRUPT_PATTERNS = listOf(
+-            Regex("""\b(?:stop|stop it|it(?:'|\s+)?s\s+over|it(?:'|\s+)?s\s+done|cancel|enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
+-            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|تمام شد|ولش کن)""")
++            Regex("""\b(?:stop|stop it|stop doing that|already done|you have already done that|you already did that|it(?:'|\s+)?s\s+over|it(?:'|\s+)?s\s+done|cancel|cancel that|enough|that(?:'|\s+)?s\s+enough|quiet|be quiet|shut up|cut it out|stop talking|halt|abort|nevermind|never mind|forget it)\b"""),
++            Regex("""(?:استاپ|استپ|بسه|بس کن|کافیه|ساکت|ساکت شو|خاموش|قطع کن|وایسا|بایست|توقف|صبر کن|لغو کن|تمومه|دیگه تمومه|تمام شد|ولش کن|انجام شد)""")
+         )
+ 
+         private val SELF_ECHO_SUBSTRINGS = listOf(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 1c464cbb..291bf0af 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -33,7 +33,7 @@ object UnifiedAgentBrain {
+     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
+     const val MAX_STEPS = 0
+     val abortRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+-    const val MAX_CONSECUTIVE_STALLS = 5
++    const val MAX_CONSECUTIVE_STALLS = 3
+     const val AGENT_MAX_OUTPUT_TOKENS = 384
+     const val MAX_INDEXED_NODES = 42
+     const val MIN_NODES_SKIP_VISION = 6
+@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         val pkg = currentPackage.ifBlank { lastPackage }
+         val appName = friendlyAppLabel(pkg)
+-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Inside Camera, 'video'/'videos'/'swipe to video'=switch Video mode (tap/swipe), NEVER open Gallery.\n")
++        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when user explicitly asks for that mode/tab. Check screen FIRST: if requested text is already in the field, press enter/submit instead of re-typing; if goal is already done on screen, set done:true immediately.\n")
+         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
+@@ -1388,6 +1388,9 @@ object UnifiedAgentBrain {
+         var lastDecision = AgentDecision(reply = "", action = "none", done = true)
+         var lastFailureSig = ""
+         var consecutiveFailures = 0
++        var lastExecutedActionKey = ""
++        var lastScreenSignature = ""
++        var duplicateActionHits = 0
+         var step = 0
+         var activeGoal = goal
+         var lastLlmCallStartMs = 0L
+@@ -1495,6 +1498,10 @@ object UnifiedAgentBrain {
+                     if (lastLlmCallStartMs > 0L && gap > 0L) {
+                         delay(gap)
+                     }
++                    if (abortRequested.get()) {
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                        return AgentDecision(reply = "Stopped.", action = "none", done = true)
++                    }
+                     lastLlmCallStartMs = System.currentTimeMillis()
+                     val tryCfg = candidateCfg.copy(model = tryModel)
+                     val startMs = lastLlmCallStartMs
+@@ -1542,6 +1549,10 @@ object UnifiedAgentBrain {
+                 if (succeededOnKey) break
+             }
+ 
++            if (abortRequested.get()) {
++                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                return AgentDecision(reply = "Stopped.", action = "none", done = true)
++            }
+             val finalRes = result
+             if (finalRes == null || !finalRes.ok) {
+                 val rawErr = finalRes?.errorMessage ?: "All models cooling down"
+@@ -1583,9 +1594,63 @@ object UnifiedAgentBrain {
+                 return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
+             }
+ 
++            if (abortRequested.get()) {
++                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                return AgentDecision(reply = "Stopped.", action = "none", done = true)
++            }
++
++            // v7.1.0 Already-Typed Smart Verification: if requested text is already in field, press Enter/Send instead of re-typing
++            if (decision.action == "type" && decision.text.isNotBlank()) {
++                val accNow = JarvisAccessibilityService.instance
++                val currentFieldText = getFocusedOrSearchFieldText(accNow)
++                if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
++                    if (goalWantsSubmitOrEnter(activeGoal)) {
++                        val submitted = if (accNow != null) {
++                            accNow.performPressEnter() || tryTapSendButton(context, accNow)
++                        } else {
++                            false
++                        }
++                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "ok" else "fail"}")
++                        val msg = if (submitted) "Submitted." else "Already typed."
++                        onProgress(msg, step + 1, submitted)
++                        if (submitted) {
++                            return decision.copy(action = "press_enter", reply = msg, done = true)
++                        }
++                    } else {
++                        history.add("${currentStep + 1}:ALREADY_TYPED ok")
++                        onProgress("Already typed.", step + 1, true)
++                        return decision.copy(reply = "Already typed.", done = true)
++                    }
++                }
++            }
++
++            // v7.1.0 Duplicate-Action Guard: avoid spinning on identical action + unchanged screen
++            val screenSig = compressScreenTree(screenJson).hashCode().toString()
++            val actionKey = "${decision.action}|${decision.label.trim().lowercase(Locale.ROOT)}|${decision.text.trim().lowercase(Locale.ROOT)}"
++            if (actionKey == lastExecutedActionKey && actionKey.isNotBlank()) {
++                duplicateActionHits++
++                if (screenSig == lastScreenSignature || duplicateActionHits >= 2) {
++                    history.add("${currentStep + 1}:DUPLICATE_BLOCKED ${decision.action}")
++                    if (duplicateActionHits >= MAX_CONSECUTIVE_STALLS) {
++                        val dupMsg = "Already tried that — stopping."
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, dupMsg)
++                        return decision.copy(reply = dupMsg, done = false)
++                    }
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying another way...")
++                    delay(STEP_SETTLE_DELAY_MS)
++                    continue
++                }
++            } else {
++                duplicateActionHits = 0
++            }
++
+             if (safeReply.isNotBlank()) {
+                 onProgress(safeReply, step + 1, false)
+             }
++            if (abortRequested.get()) {
++                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                return AgentDecision(reply = "Stopped.", action = "none", done = true)
++            }
+ 
+             val blockedGallery = decision.action == "open_app" &&
+                 shouldBlockGalleryLaunchFromCamera(lastPackage, decision.label.ifBlank { decision.text }, goal)
+@@ -1594,9 +1659,15 @@ object UnifiedAgentBrain {
+                 false
+             } else {
+                 executeDecision(context, decision).also { execOk ->
++                    lastExecutedActionKey = actionKey
++                    lastScreenSignature = screenSig
+                     history.add("${currentStep + 1}:${decision.action} ${decision.label.ifBlank { decision.direction }} ${if (execOk) "ok" else "fail"}".trim())
+                 }
+             }
++            if (abortRequested.get()) {
++                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
++                return AgentDecision(reply = "Stopped.", action = "none", done = true)
++            }
+ 
+             if (ok) {
+                 lastFailureSig = ""
+@@ -1682,6 +1753,35 @@ object UnifiedAgentBrain {
+         return null
+     }
+ 
++    /**
++     * Pure-JVM check: returns true if the current editable/search field already contains
++     * the requested text (case-insensitive, whitespace-normalized), preventing redundant re-typing.
++     */
++    fun isTextAlreadyPresentInField(fieldText: String, targetText: String): Boolean {
++        val cleanField = fieldText.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
++        val cleanTarget = targetText.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
++        if (cleanField.isEmpty() || cleanTarget.isEmpty()) return false
++        return cleanField == cleanTarget || cleanField.contains(cleanTarget)
++    }
++
++    /**
++     * Returns true if the user's goal expects pressing Enter/Submit/Send after typing.
++     */
++    fun goalWantsSubmitOrEnter(goal: String): Boolean {
++        val g = goal.trim().lowercase(Locale.ROOT)
++        return listOf("search", "enter", "submit", "send", "go", "بفرست", "سرچ", "جستجو", "ارسال").any { g.contains(it) }
++    }
++
++    private fun getFocusedOrSearchFieldText(acc: JarvisAccessibilityService?): String {
++        val root = acc?.rootInActiveWindow ?: return ""
++        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++        if (focused != null && focused.isEditable) {
++            val txt = focused.text?.toString().orEmpty()
++            if (txt.isNotBlank()) return txt
++        }
++        return findEditableNode(root)?.text?.toString().orEmpty()
++    }
++
+     private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+         if (node == null) return null
+         if (node.isEditable && node.isVisibleToUser) return node
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V661NullActionFixTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V661NullActionFixTest.kt
+index 50eb1ba0..0e45d48e 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V661NullActionFixTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V661NullActionFixTest.kt
+@@ -74,7 +74,7 @@ class V661NullActionFixTest {
+     @Test
+     fun agentLoop_hasNoArtificial12StepCapAndHasSmartStallGuard() {
+         assertEquals(0, UnifiedAgentBrain.MAX_STEPS)
+-        assertEquals(5, UnifiedAgentBrain.MAX_CONSECUTIVE_STALLS)
++        assertEquals(3, UnifiedAgentBrain.MAX_CONSECUTIVE_STALLS)
+         val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
+             goal = "finish multi-step task",
+             stepIndex = 2,
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+index 5409a7e1..2b0de5a1 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+@@ -77,7 +77,8 @@ class V670ContextAndTokenSaverTest {
+             currentPackage = "com.android.camera"
+         )
+         assertTrue(prompt.contains("APP: Camera (com.android.camera)"))
+-        assertTrue(prompt.contains("NEVER open Gallery"))
++        assertTrue(prompt.contains("STAY in CURRENT app"))
++        assertFalse(prompt.contains("Video mode"))
+         assertFalse("Oldest history entry beyond last 3 should be trimmed", prompt.contains("1:open_camera ok"))
+         assertTrue(prompt.contains("4:swipe left ok"))
+         assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V710SmartVerifyAndStopTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V710SmartVerifyAndStopTest.kt
+new file mode 100644
+index 00000000..517e1472
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V710SmartVerifyAndStopTest.kt
+@@ -0,0 +1,72 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v7.1.0:
++ * 1. Already-typed verification detects text already in editable/search field so re-typing is skipped.
++ * 2. Neutral global prompt has zero Camera "Video mode" / "swipe to video" bias.
++ * 3. Longer EN/FA stop sentences trigger hard stop immediately.
++ * 4. MAX_CONSECUTIVE_STALLS is lowered to 3.
++ */
++class V710SmartVerifyAndStopTest {
++
++    @Test
++    fun isTextAlreadyPresentInField_matchesNormalizedSubstringAndExactText() {
++        assertTrue(UnifiedAgentBrain.isTextAlreadyPresentInField("the best song in 2026", "the best song in 2026"))
++        assertTrue(UnifiedAgentBrain.isTextAlreadyPresentInField("  The Best   Song in 2026 ", "the best song in 2026"))
++        assertTrue(UnifiedAgentBrain.isTextAlreadyPresentInField("Search: the best song in 2026", "best song in 2026"))
++        assertFalse(UnifiedAgentBrain.isTextAlreadyPresentInField("Search...", "the best song in 2026"))
++        assertFalse(UnifiedAgentBrain.isTextAlreadyPresentInField("", "hello"))
++        assertFalse(UnifiedAgentBrain.isTextAlreadyPresentInField("hello", ""))
++    }
++
++    @Test
++    fun goalWantsSubmitOrEnter_detectsSearchEnterAndSendGoals() {
++        assertTrue(UnifiedAgentBrain.goalWantsSubmitOrEnter("search the best song in 2026 and enter it"))
++        assertTrue(UnifiedAgentBrain.goalWantsSubmitOrEnter("type hello and send"))
++        assertTrue(UnifiedAgentBrain.goalWantsSubmitOrEnter("جستجو بهترین آهنگ"))
++        assertTrue(UnifiedAgentBrain.goalWantsSubmitOrEnter("سلام بفرست"))
++        assertFalse(UnifiedAgentBrain.goalWantsSubmitOrEnter("open camera"))
++    }
++
++    @Test
++    fun globalPrompt_isNeutralWithNoCameraVideoBias() {
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "open camera",
++            stepIndex = 0,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = emptyList(),
++            screenJson = "",
++            currentPackage = "com.android.camera"
++        )
++        assertFalse(prompt.contains("swipe to video"))
++        assertFalse(prompt.contains("Video mode"))
++        assertFalse(prompt.contains("NEVER open Gallery"))
++        assertTrue(prompt.contains("STAY in CURRENT app"))
++        assertTrue(prompt.contains("already in the field"))
++        assertTrue(prompt.contains("done:true"))
++        assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
++    }
++
++    @Test
++    fun isHardStopCommand_catchesLongNaturalEnglishAndPersianStopSentences() {
++        assertTrue(BargeInController.isHardStopCommand("Jarvis stop, you have already done that"))
++        assertTrue(BargeInController.isHardStopCommand("stop doing that it's already done"))
++        assertTrue(BargeInController.isHardStopCommand("please cancel that"))
++        assertTrue(BargeInController.isHardStopCommand("that's enough"))
++        assertTrue(BargeInController.isHardStopCommand("جارویس استاپ دیگه تمومه"))
++        assertTrue(BargeInController.isHardStopCommand("دیگه تمومه"))
++        assertTrue(BargeInController.isHardStopCommand("انجام شد"))
++        assertFalse(BargeInController.isHardStopCommand("open chrome"))
++        assertFalse(BargeInController.isHardStopCommand("jarvis"))
++    }
++
++    @Test
++    fun maxConsecutiveStalls_isThree() {
++        assertEquals(3, UnifiedAgentBrain.MAX_CONSECUTIVE_STALLS)
++    }
++}

@@ -33,7 +33,7 @@ object UnifiedAgentBrain {
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
     const val MAX_STEPS = 0
     val abortRequested = java.util.concurrent.atomic.AtomicBoolean(false)
-    const val MAX_CONSECUTIVE_STALLS = 5
+    const val MAX_CONSECUTIVE_STALLS = 3
     const val AGENT_MAX_OUTPUT_TOKENS = 384
     const val MAX_INDEXED_NODES = 42
     const val MIN_NODES_SKIP_VISION = 6
@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
     ): String = buildString {
         val pkg = currentPackage.ifBlank { lastPackage }
         val appName = friendlyAppLabel(pkg)
-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Inside Camera, 'video'/'videos'/'swipe to video'=switch Video mode (tap/swipe), NEVER open Gallery.\n")
+        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when user explicitly asks for that mode/tab. Check screen FIRST: if requested text is already in the field, press enter/submit instead of re-typing; if goal is already done on screen, set done:true immediately.\n")
         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
@@ -1388,6 +1388,9 @@ object UnifiedAgentBrain {
         var lastDecision = AgentDecision(reply = "", action = "none", done = true)
         var lastFailureSig = ""
         var consecutiveFailures = 0
+        var lastExecutedActionKey = ""
+        var lastScreenSignature = ""
+        var duplicateActionHits = 0
         var step = 0
         var activeGoal = goal
         var lastLlmCallStartMs = 0L
@@ -1495,6 +1498,10 @@ object UnifiedAgentBrain {
                     if (lastLlmCallStartMs > 0L && gap > 0L) {
                         delay(gap)
                     }
+                    if (abortRequested.get()) {
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                        return AgentDecision(reply = "Stopped.", action = "none", done = true)
+                    }
                     lastLlmCallStartMs = System.currentTimeMillis()
                     val tryCfg = candidateCfg.copy(model = tryModel)
                     val startMs = lastLlmCallStartMs
@@ -1542,6 +1549,10 @@ object UnifiedAgentBrain {
                 if (succeededOnKey) break
             }
 
+            if (abortRequested.get()) {
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                return AgentDecision(reply = "Stopped.", action = "none", done = true)
+            }
             val finalRes = result
             if (finalRes == null || !finalRes.ok) {
                 val rawErr = finalRes?.errorMessage ?: "All models cooling down"
@@ -1583,8 +1594,62 @@ object UnifiedAgentBrain {
                 return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
             }
 
+            if (abortRequested.get()) {
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                return AgentDecision(reply = "Stopped.", action = "none", done = true)
+            }
+
+            // v7.1.0 Already-Typed Smart Verification: if requested text is already in field, press Enter/Send instead of re-typing
+            if (decision.action == "type" && decision.text.isNotBlank()) {
+                val accNow = JarvisAccessibilityService.instance
+                val currentFieldText = getFocusedOrSearchFieldText(accNow)
+                if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
+                    if (goalWantsSubmitOrEnter(activeGoal)) {
+                        val submitted = if (accNow != null) {
+                            accNow.performPressEnter() || tryTapSendButton(context, accNow)
+                        } else {
+                            false
+                        }
+                        history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "ok" else "fail"}")
+                        val msg = if (submitted) "Submitted." else "Already typed."
+                        onProgress(msg, step + 1, submitted)
+                        if (submitted) {
+                            return decision.copy(action = "press_enter", reply = msg, done = true)
+                        }
+                    } else {
+                        history.add("${currentStep + 1}:ALREADY_TYPED ok")
+                        onProgress("Already typed.", step + 1, true)
+                        return decision.copy(reply = "Already typed.", done = true)
+                    }
+                }
+            }
+
+            // v7.1.0 Duplicate-Action Guard: avoid spinning on identical action + unchanged screen
+            val screenSig = compressScreenTree(screenJson).hashCode().toString()
+            val actionKey = "${decision.action}|${decision.label.trim().lowercase(Locale.ROOT)}|${decision.text.trim().lowercase(Locale.ROOT)}"
+            if (actionKey == lastExecutedActionKey && actionKey.isNotBlank()) {
+                duplicateActionHits++
+                if (screenSig == lastScreenSignature || duplicateActionHits >= 2) {
+                    history.add("${currentStep + 1}:DUPLICATE_BLOCKED ${decision.action}")
+                    if (duplicateActionHits >= MAX_CONSECUTIVE_STALLS) {
+                        val dupMsg = "Already tried that — stopping."
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, dupMsg)
+                        return decision.copy(reply = dupMsg, done = false)
+                    }
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying another way...")
+                    delay(STEP_SETTLE_DELAY_MS)
+                    continue
+                }
+            } else {
+                duplicateActionHits = 0
+            }
+
             if (safeReply.isNotBlank()) {
                 onProgress(safeReply, step + 1, false)
+            }
+            if (abortRequested.get()) {
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                return AgentDecision(reply = "Stopped.", action = "none", done = true)
             }
 
             val blockedGallery = decision.action == "open_app" &&
@@ -1594,8 +1659,14 @@ object UnifiedAgentBrain {
                 false
             } else {
                 executeDecision(context, decision).also { execOk ->
+                    lastExecutedActionKey = actionKey
+                    lastScreenSignature = screenSig
                     history.add("${currentStep + 1}:${decision.action} ${decision.label.ifBlank { decision.direction }} ${if (execOk) "ok" else "fail"}".trim())
                 }
+            }
+            if (abortRequested.get()) {
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "Stopped")
+                return AgentDecision(reply = "Stopped.", action = "none", done = true)
             }
 
             if (ok) {
@@ -1680,6 +1751,35 @@ object UnifiedAgentBrain {
             if (res != null) return res
         }
         return null
+    }
+
+    /**
+     * Pure-JVM check: returns true if the current editable/search field already contains
+     * the requested text (case-insensitive, whitespace-normalized), preventing redundant re-typing.
+     */
+    fun isTextAlreadyPresentInField(fieldText: String, targetText: String): Boolean {
+        val cleanField = fieldText.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
+        val cleanTarget = targetText.trim().lowercase(Locale.ROOT).replace(Regex("""\s+"""), " ")
+        if (cleanField.isEmpty() || cleanTarget.isEmpty()) return false
+        return cleanField == cleanTarget || cleanField.contains(cleanTarget)
+    }
+
+    /**
+     * Returns true if the user's goal expects pressing Enter/Submit/Send after typing.
+     */
+    fun goalWantsSubmitOrEnter(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        return listOf("search", "enter", "submit", "send", "go", "بفرست", "سرچ", "جستجو", "ارسال").any { g.contains(it) }
+    }
+
+    private fun getFocusedOrSearchFieldText(acc: JarvisAccessibilityService?): String {
+        val root = acc?.rootInActiveWindow ?: return ""
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable) {
+            val txt = focused.text?.toString().orEmpty()
+            if (txt.isNotBlank()) return txt
+        }
+        return findEditableNode(root)?.text?.toString().orEmpty()
     }
 
     private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
