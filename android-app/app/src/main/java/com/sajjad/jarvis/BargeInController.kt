@@ -107,8 +107,8 @@ class BargeInController(
             val spokenClean = lastSpoken.trim().lowercase(java.util.Locale.ROOT)
             if (spokenClean.isBlank()) return false
             val stopTokens = setOf("a", "an", "the", "is", "to", "on", "in", "it")
-            val tTokens = low.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
-            val sTokens = spokenClean.split(Regex("[^\p{L}\p{N}]+")).filter { it.length >= 2 && it !in stopTokens }.toSet()
+            val tTokens = low.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.length >= 2 && it !in stopTokens }.toSet()
+            val sTokens = spokenClean.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.length >= 2 && it !in stopTokens }.toSet()
             if (tTokens.isEmpty() || sTokens.isEmpty()) return false
             val overlap = tTokens.intersect(sTokens).size.toDouble() / tTokens.size.toDouble()
             return overlap >= 0.55
