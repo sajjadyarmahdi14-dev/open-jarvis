@@ -1,14 +1,17 @@
-# OpenJarvis v6.6.0 — Tolerant JSON Parser, Speech Firewall, Fast Vision & Single Pin
+# OpenJarvis v6.6.0 (JsonAndOverlayFix v2)
 
 Branch: `feat/v6.6.0-json-parser-and-overlay-cleanup`
-Commit: `d65f64d5`
+Commit: `1358afa9`
 Base commit: `df254f1c` (OpenJarvis v6.5.0 173/173 Green, versionCode 67)
 Version: `6.6.0` (`versionCode = 68`)
 
+## Fix in v2
+- Fixed unescaped quote literals in `UnifiedAgentBrain.kt` lines `79` and `100` (`.replace("\"", """)`).
+
 ## Apply on top of v6.5.0 (`df254f1c`)
 ```bash
-git apply --check OpenJarvis-v6.6.0-JsonAndOverlayFix.patch
-git apply OpenJarvis-v6.6.0-JsonAndOverlayFix.patch
+git apply --check OpenJarvis-v6.6.0-JsonAndOverlayFix-v2.patch
+git apply OpenJarvis-v6.6.0-JsonAndOverlayFix-v2.patch
 ```
 
 ## Included Files (8)

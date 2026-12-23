@@ -76,7 +76,7 @@ object UnifiedAgentBrain {
                 ?: JSON_REPLY_TRUNCATED_RE.find(clean)?.groupValues?.getOrNull(1)
             if (!extracted.isNullOrBlank()) {
                 val unescaped = extracted
-                    .replace("\\"", """)
+                    .replace("\\\"", "\"")
                     .replace("\\n", " ")
                     .replace("\\'", "'")
                     .trim()
@@ -97,7 +97,7 @@ object UnifiedAgentBrain {
             )
             val m = re.find(src)?.groupValues?.getOrNull(1)
             if (!m.isNullOrBlank()) {
-                return m.replace("\\"", """).replace("\\n", " ").trim()
+                return m.replace("\\\"", "\"").replace("\\n", " ").trim()
             }
         }
         return ""
