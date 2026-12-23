@@ -47,7 +47,7 @@ class V710SmartVerifyAndStopTest {
         assertFalse(prompt.contains("Video mode"))
         assertFalse(prompt.contains("NEVER open Gallery"))
         assertTrue(prompt.contains("STAY in CURRENT app"))
-        assertTrue(prompt.contains("already in the field"))
+        assertTrue(prompt.contains("already in field"))
         assertTrue(prompt.contains("done:true"))
         assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
     }
