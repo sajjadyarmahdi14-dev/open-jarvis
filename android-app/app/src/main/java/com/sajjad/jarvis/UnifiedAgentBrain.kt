@@ -33,7 +33,7 @@ object UnifiedAgentBrain {
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
     const val MAX_STEPS = 0
     const val MAX_CONSECUTIVE_STALLS = 5
-    const val AGENT_MAX_OUTPUT_TOKENS = 150
+    const val AGENT_MAX_OUTPUT_TOKENS = 384
     const val MAX_INDEXED_NODES = 42
     const val MIN_NODES_SKIP_VISION = 6
     const val MAX_HISTORY_LINES = 3
@@ -205,6 +205,7 @@ object UnifiedAgentBrain {
             httpCode == 404 || low.contains("not found") || low.contains("model_not_found") -> "Model not found (404)"
             httpCode == 408 || low.contains("timeout") || low.contains("timed out") -> "Timed out"
             low.contains("offline") || low.contains("unable to resolve") || low.contains("network") || low.contains("connect") -> "Offline"
+            low.contains("empty output") || low.contains("empty response") -> "Empty AI reply"
             else -> "No reply from AI"
         }
     }
@@ -243,6 +244,204 @@ object UnifiedAgentBrain {
             statusText
         )
         return false
+    }
+
+
+    /**
+     * Universal app-agnostic zero-token in-app actions (v6.8.0).
+     */
+    sealed class FastAction {
+        data class Scroll(val direction: String) : FastAction()
+        data class Swipe(val direction: String) : FastAction()
+        object Back : FastAction()
+        object Home : FastAction()
+        data class TypeText(val text: String, val submit: Boolean) : FastAction()
+        object PressEnter : FastAction()
+        object Like : FastAction()
+    }
+
+    private val FAST_COMPLEX_BLOCK_WORDS = setOf(
+        "when", "if", "after", "until", "while", "then", "find", "open", "launch", "download",
+        "وقتی", "اگر", "بعد", "تا", "پیدا", "باز", "دانلود"
+    )
+
+    /**
+     * Parses simple single-clause universal gestures & input commands (EN + FA) for instant
+     * zero-token execution. Returns null for complex/multi-step goals so UnifiedAgentBrain handles them.
+     */
+    fun parseFastInAppAction(rawCommand: String): FastAction? {
+        var clean = rawCommand.trim()
+            .replace(Regex("""[?!.,،؟]+$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (clean.isBlank()) return null
+
+        clean = clean.replace(Regex("""^(?:hey\s+|ok\s+|hi\s+)?(?:jarvis|جارویس)\s+""", RegexOption.IGNORE_CASE), "").trim()
+        clean = clean.replace(Regex("""^please\s+""", RegexOption.IGNORE_CASE), "").trim()
+        if (clean.isBlank()) return null
+
+        val low = clean.lowercase(Locale.ROOT)
+        val tokens = low.split(" ")
+
+        // Check pure type commands first (allows `and enter`/`and search`/`و بزن` suffix)
+        val enType = Regex("""^(?:type|write)\s+(.+?)(?:\s+and\s+(enter|search|send|submit))?$""", RegexOption.IGNORE_CASE).find(clean)
+        if (enType != null) {
+            val payload = enType.groupValues[1].trim()
+            val submit = enType.groupValues[2].isNotBlank()
+            if (payload.isNotBlank() && !payload.lowercase(Locale.ROOT).contains(" then ") && !payload.lowercase(Locale.ROOT).contains(" and ")) {
+                return FastAction.TypeText(payload, submit)
+            }
+        }
+        val faType = Regex("""^(?:بنویس|تایپ\s*کن)\s+(.+?)(?:\s+و\s+(بزن|اینتر|سرچ|جستجو|ارسال))?$""").find(clean)
+        if (faType != null) {
+            val payload = faType.groupValues[1].trim()
+            val submit = faType.groupValues[2].isNotBlank()
+            if (payload.isNotBlank()) {
+                return FastAction.TypeText(payload, submit)
+            }
+        }
+
+        // Reject complex multi-step commands for non-type fast actions
+        if (tokens.any { it in FAST_COMPLEX_BLOCK_WORDS }) return null
+        if (tokens.contains("and") || tokens.contains("و")) return null
+
+        return when {
+            // Scroll
+            low in setOf("scroll down", "go down", "اسکرول پایین", "اسکرول به پایین", "برو پایین", "بیا پایین") -> FastAction.Scroll("down")
+            low in setOf("scroll up", "go up", "اسکرول بالا", "اسکرول به بالا", "برو بالا", "بیا بالا") -> FastAction.Scroll("up")
+            low in setOf("scroll left", "اسکرول چپ", "اسکرول به چپ", "برو چپ") -> FastAction.Scroll("left")
+            low in setOf("scroll right", "اسکرول راست", "اسکرول به راست", "برو راست") -> FastAction.Scroll("right")
+            // Swipe
+            low in setOf("swipe down", "سوایپ پایین", "بکش پایین") -> FastAction.Swipe("down")
+            low in setOf("swipe up", "سوایپ بالا", "بکش بالا") -> FastAction.Swipe("up")
+            low in setOf("swipe left", "سوایپ چپ", "بکش چپ") -> FastAction.Swipe("left")
+            low in setOf("swipe right", "سوایپ راست", "بکش راست") -> FastAction.Swipe("right")
+            // Back / Home
+            low in setOf("go back", "back", "برگرد", "عقب", "برو عقب") -> FastAction.Back
+            low in setOf("go home", "home", "go to home", "صفحه اصلی", "برو خانه", "هوم") -> FastAction.Home
+            // Enter / Submit
+            low in setOf("press enter", "hit enter", "enter", "search", "submit", "اینتر", "اینتر بزن", "بزن") -> FastAction.PressEnter
+            // Like
+            low in setOf("like", "like video", "like the video", "like this video", "like this post", "like the post", "double tap", "لایک", "لایک کن", "ویدیو رو لایک کن", "پست رو لایک کن") -> FastAction.Like
+            else -> null
+        }
+    }
+
+    /**
+     * Executes a zero-token universal in-app action via AccessibilityService (no screenshot, no LLM).
+     */
+    fun executeFastInAppAction(context: Context, action: FastAction): Pair<Boolean, String> {
+        val acc = JarvisAccessibilityService.instance ?: return false to "Accessibility off"
+        val dm = context.resources.displayMetrics
+        val w = dm.widthPixels.toFloat().coerceAtLeast(1f)
+        val h = dm.heightPixels.toFloat().coerceAtLeast(1f)
+
+        return when (action) {
+            is FastAction.Scroll -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling ${action.direction}")
+                val ok = acc.swipe(action.direction)
+                ok to "Scrolled ${action.direction}"
+            }
+            is FastAction.Swipe -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping ${action.direction}")
+                val ok = if (isCameraPackage(lastPackage) && (action.direction == "left" || action.direction == "right")) {
+                    val yStrip = h * 0.78f
+                    val sx = if (action.direction == "left") w * 0.80f else w * 0.20f
+                    val ex = if (action.direction == "left") w * 0.20f else w * 0.80f
+                    acc.drag(sx, yStrip, ex, yStrip)
+                } else {
+                    acc.swipe(action.direction)
+                }
+                ok to "Swiped ${action.direction}"
+            }
+            FastAction.Back -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going back")
+                val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                ok to "Went back"
+            }
+            FastAction.Home -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going home")
+                val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
+                ok to "Home"
+            }
+            FastAction.PressEnter -> {
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
+                val ok = acc.performPressEnter()
+                ok to "Pressed Enter"
+            }
+            is FastAction.TypeText -> {
+                val root = acc.rootInActiveWindow
+                var focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: findEditableNode(root)
+                if (focusedNode == null && root != null) {
+                    val searchNode = findNodeByLabel(root, "search") ?: findNodeByLabel(root, "جستجو")
+                    if (searchNode != null) {
+                        val r = Rect()
+                        searchNode.getBoundsInScreen(r)
+                        if (!r.isEmpty) {
+                            StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Focusing Search")
+                        }
+                        if (searchNode.isClickable) searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                        try { Thread.sleep(220L) } catch (_: InterruptedException) {}
+                        val freshRoot = acc.rootInActiveWindow
+                        focusedNode = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(freshRoot)
+                    }
+                }
+                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${action.text.take(14)}")
+                val ok = if (focusedNode != null) {
+                    focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    acc.typeTextWithClipboardFallback(node = focusedNode, text = action.text, submit = action.submit)
+                } else {
+                    acc.typeText(action.text, autoSend = action.submit)
+                }
+                ok to if (action.submit) "Typed & submitted" else "Typed ${action.text.take(18)}"
+            }
+            FastAction.Like -> {
+                val root = acc.rootInActiveWindow
+                val likeNode = if (root != null) {
+                    listOf("like", "لایک", "heart", "favorite").firstNotNullOfOrNull { needle ->
+                        findNodeByLabelExcluding(root, needle, listOf("unlike", "liked", "dislike", "لغو"))
+                    }
+                } else null
+                if (likeNode != null) {
+                    val r = Rect()
+                    likeNode.getBoundsInScreen(r)
+                    if (!r.isEmpty) {
+                        StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Liking...")
+                        GhostCursorOverlay.showTap(context, r.centerX().toFloat(), r.centerY().toFloat(), useAccessibilityOverlay = true)
+                    }
+                    val ok = if (likeNode.isClickable) likeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                    else false
+                    ok to "Liked!"
+                } else {
+                    // Reels/TikTok/Shorts universal quick double-tap center
+                    val cx = w * 0.5f
+                    val cy = h * 0.45f
+                    StickerPilotOverlay.glideTo(context, cx, cy, StickerPilotOverlay.BuddyState.TAPPING, "Double-tap Like")
+                    GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+                    acc.doubleTapAt(cx, cy) to "Liked!"
+                }
+            }
+        }
+    }
+
+    private fun findNodeByLabelExcluding(
+        node: AccessibilityNodeInfo?,
+        needle: String,
+        excludes: List<String>
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val combined = "$t $d"
+        if (combined.contains(needle) && excludes.none { combined.contains(it) }) return node
+        for (i in 0 until node.childCount) {
+            val res = findNodeByLabelExcluding(node.getChild(i), needle, excludes)
+            if (res != null) return res
+        }
+        return null
     }
 
     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
@@ -946,7 +1145,7 @@ object UnifiedAgentBrain {
                     false
                 } else {
                     glideStickerToVisibleLabelOrFallback(context, pkg, "Opening ${pkg.take(14)}")
-                    AppLauncher.launchApp(context, pkg).isNotBlank()
+                    AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, pkg))
                 }
             }
             "open_camera" -> {
@@ -1060,7 +1259,7 @@ object UnifiedAgentBrain {
             val opened = if (leadApp.equals("Camera", ignoreCase = true)) {
                 DeviceController.openCamera(context); true
             } else {
-                AppLauncher.launchApp(context, leadApp).isNotBlank()
+                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, leadApp))
             }
             if (opened) {
                 history.add("0:open_app $leadApp ok")

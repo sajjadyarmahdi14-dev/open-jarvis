@@ -265,6 +265,35 @@ object AppLauncher {
     }
 
     /**
+     * Ensures the in-memory PackageManager launchable-apps index is warmed asynchronously
+     * so `open <app>` resolves from any screen in <50ms without blocking the caller.
+     */
+    fun ensureIndexWarmedAsync(context: Context) {
+        if (dynamicAppIndex.isNotEmpty()) return
+        val appCtx = context.applicationContext ?: context
+        Thread {
+            try {
+                if (dynamicAppIndex.isEmpty()) {
+                    scanAllInstalledApps(appCtx)
+                }
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
+    /**
+     * Pure-JVM check for whether launchApp()/tryLaunchPackage() JSON actually succeeded.
+     * Avoids treating {"success": false, ...} as a truthy launch via isNotBlank().
+     */
+    fun isLaunchSuccessJson(json: String?): Boolean {
+        if (json.isNullOrBlank()) return false
+        return try {
+            org.json.JSONObject(json).optBoolean("success", false)
+        } catch (_: Throwable) {
+            Regex("\"success\"\\s*:\\s*true").containsMatchIn(json)
+        }
+    }
+
+    /**
      * Asynchronously sync installed apps list to the remote or local VPS server.
      */
     fun syncAppsToServer(context: Context, serverUrl: String) {

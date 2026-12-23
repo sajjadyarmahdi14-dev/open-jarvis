@@ -1,0 +1,689 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 92dc5894..bb94c190 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 71
+-        versionName = "6.7.1"
++        versionCode = 72
++        versionName = "6.8.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/AppLauncher.kt b/android-app/app/src/main/java/com/sajjad/jarvis/AppLauncher.kt
+index bf753c91..6fb077dc 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/AppLauncher.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/AppLauncher.kt
+@@ -264,6 +264,35 @@ object AppLauncher {
+         return scanAllInstalledApps(context)
+     }
+ 
++    /**
++     * Ensures the in-memory PackageManager launchable-apps index is warmed asynchronously
++     * so `open <app>` resolves from any screen in <50ms without blocking the caller.
++     */
++    fun ensureIndexWarmedAsync(context: Context) {
++        if (dynamicAppIndex.isNotEmpty()) return
++        val appCtx = context.applicationContext ?: context
++        Thread {
++            try {
++                if (dynamicAppIndex.isEmpty()) {
++                    scanAllInstalledApps(appCtx)
++                }
++            } catch (_: Throwable) {}
++        }.start()
++    }
++
++    /**
++     * Pure-JVM check for whether launchApp()/tryLaunchPackage() JSON actually succeeded.
++     * Avoids treating {"success": false, ...} as a truthy launch via isNotBlank().
++     */
++    fun isLaunchSuccessJson(json: String?): Boolean {
++        if (json.isNullOrBlank()) return false
++        return try {
++            org.json.JSONObject(json).optBoolean("success", false)
++        } catch (_: Throwable) {
++            Regex("\"success\"\\s*:\\s*true").containsMatchIn(json)
++        }
++    }
++
+     /**
+      * Asynchronously sync installed apps list to the remote or local VPS server.
+      */
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index 65199949..b2bc0d4b 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -324,18 +324,22 @@ object DirectLlmClient {
+             ?.optJSONObject("content")
+             ?.optJSONArray("parts") ?: return ""
+         val sb = StringBuilder()
++        val fallbackSb = StringBuilder()
+         for (i in 0 until parts.length()) {
+             val part = parts.optJSONObject(i) ?: continue
+-            if (part.optBoolean("thought", false)) continue
+             val t = part.optString("text", "")
++            if (t.isNotBlank()) fallbackSb.append(t)
++            if (part.optBoolean("thought", false)) continue
+             if (t.isNotBlank()) sb.append(t)
+         }
+-        return stripThinkingTags(sb.toString())
++        val clean = stripThinkingTags(sb.toString())
++        if (clean.isNotBlank()) return clean
++        return stripThinkingTags(fallbackSb.toString())
+     }
+ 
+     /**
+      * Extracts clean assistant text from an OpenRouter / OpenAI-compatible chat/completions JSON response,
+-     * ignoring `reasoning_content` and stripping reasoning tags.
++     * ignoring `reasoning_content` unless `content` is completely blank, and stripping reasoning tags.
+      */
+     fun parseOpenAiResponse(jsonStr: String): String {
+         val root = JSONObject(jsonStr)
+@@ -343,7 +347,50 @@ object DirectLlmClient {
+         if (choices.length() == 0) return ""
+         val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
+         val content = msg.optString("content", "")
+-        return stripThinkingTags(content)
++        val clean = stripThinkingTags(content)
++        if (clean.isNotBlank()) return clean
++        // Fallback only if model put JSON/reply inside reasoning_content and left content empty
++        val reasoning = msg.optString("reasoning_content", "")
++        if (reasoning.isNotBlank()) {
++            val jsonMatch = Regex("\\{[\\s\\S]*\"action\"[\\s\\S]*\\}").find(reasoning)?.value
++            if (!jsonMatch.isNullOrBlank()) return jsonMatch.trim()
++        }
++        return ""
++    }
++
++    /**
++     * Returns true for Gemini models that support `thinkingConfig: { thinkingBudget: 0 }`.
++     */
++    fun shouldDisableGeminiThinking(model: String): Boolean {
++        val low = model.trim().lowercase(Locale.ROOT)
++        return low.contains("gemini-2.5") || low.contains("thinking")
++    }
++
++    /**
++     * Returns true for OpenRouter / OpenAI-compatible reasoning models where hidden reasoning tokens
++     * can consume max_tokens and leave `content` empty.
++     */
++    fun shouldDisableOpenAiReasoning(model: String): Boolean {
++        val low = model.trim().lowercase(Locale.ROOT)
++        return low.contains("reasoning") || low.contains("think") || low.contains("nemotron") || low.contains("r1")
++    }
++
++    /**
++     * Extracts finishReason / finish_reason and a short raw snippet for blank-reply diagnostics.
++     */
++    fun extractBlankResponseDiagnostics(body: String, provider: String): String {
++        return try {
++            val root = JSONObject(body)
++            val finish = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
++                root.optJSONArray("candidates")?.optJSONObject(0)?.optString("finishReason", "") ?: ""
++            } else {
++                root.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason", "") ?: ""
++            }
++            val snippet = body.replace("\n", " ").trim().take(180)
++            "finish=${finish.ifBlank { "none" }} body=$snippet"
++        } catch (_: Throwable) {
++            "body=${body.replace("\n", " ").trim().take(180)}"
++        }
+     }
+ 
+     /**
+@@ -536,12 +583,14 @@ object DirectLlmClient {
+                     parseOpenAiResponse(body)
+                 }
+                 if (text.isBlank()) {
++                    val diag = extractBlankResponseDiagnostics(body, provider)
++                    logWarn("sendChat empty reply ($provider/${config.model}, HTTP ${resp.code}): $diag")
+                     LlmResult(
+                         ok = false,
+                         provider = provider,
+                         model = config.model,
+                         httpCode = resp.code,
+-                        errorMessage = "Provider returned an empty response."
++                        errorMessage = "Provider returned an empty response ($diag)."
+                     )
+                 } else {
+                     LlmResult(
+@@ -715,7 +764,8 @@ object DirectLlmClient {
+         prompt: String,
+         screenshotBase64Jpeg: String?,
+         temperature: Double = 0.2,
+-        maxOutputTokens: Int = 300
++        maxOutputTokens: Int = 384,
++        disableThinking: Boolean = false
+     ): JSONObject {
+         val parts = JSONArray().put(JSONObject().put("text", prompt))
+         if (!screenshotBase64Jpeg.isNullOrBlank()) {
+@@ -728,14 +778,15 @@ object DirectLlmClient {
+                 )
+             )
+         }
++        val genCfg = JSONObject()
++            .put("temperature", temperature)
++            .put("maxOutputTokens", maxOutputTokens)
++        if (disableThinking) {
++            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
++        }
+         return JSONObject()
+             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+-            .put(
+-                "generationConfig",
+-                JSONObject()
+-                    .put("temperature", temperature)
+-                    .put("maxOutputTokens", maxOutputTokens)
+-            )
++            .put("generationConfig", genCfg)
+     }
+ 
+     /**
+@@ -747,7 +798,8 @@ object DirectLlmClient {
+         prompt: String,
+         screenshotBase64Jpeg: String?,
+         temperature: Double = 0.2,
+-        maxTokens: Int = 300
++        maxTokens: Int = 384,
++        disableReasoning: Boolean = shouldDisableOpenAiReasoning(model)
+     ): JSONObject {
+         val contentArr = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
+         if (!screenshotBase64Jpeg.isNullOrBlank()) {
+@@ -757,11 +809,15 @@ object DirectLlmClient {
+                     .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64Jpeg"))
+             )
+         }
+-        return JSONObject()
++        val payload = JSONObject()
+             .put("model", model)
+             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
+             .put("temperature", temperature)
+             .put("max_tokens", maxTokens)
++        if (disableReasoning) {
++            payload.put("reasoning", JSONObject().put("max_tokens", 0).put("exclude", true))
++        }
++        return payload
+     }
+ 
+     /**
+@@ -900,7 +956,12 @@ object DirectLlmClient {
+     ): LlmResult {
+         val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+-            val payload = buildGoogleVisionPayload(prompt, screenshotBase64Jpeg)
++            val payload = buildGoogleVisionPayload(
++                prompt = prompt,
++                screenshotBase64Jpeg = screenshotBase64Jpeg,
++                maxOutputTokens = config.maxTokens.coerceAtLeast(320),
++                disableThinking = shouldDisableGeminiThinking(model)
++            )
+             Request.Builder()
+                 .url("$GOOGLE_BASE_URL/models/$model:generateContent")
+                 .header("x-goog-api-key", cleanKey)
+@@ -919,7 +980,13 @@ object DirectLlmClient {
+                 if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+             }
+             val model = config.model.trim().ifBlank { DEFAULT_OPENROUTER_MODEL }
+-            val payload = buildOpenAiVisionPayload(model, prompt, screenshotBase64Jpeg)
++            val payload = buildOpenAiVisionPayload(
++                model = model,
++                prompt = prompt,
++                screenshotBase64Jpeg = screenshotBase64Jpeg,
++                maxTokens = config.maxTokens.coerceAtLeast(320),
++                disableReasoning = provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(model)
++            )
+             val b = Request.Builder()
+                 .url(url)
+                 .header("Content-Type", "application/json")
+@@ -944,8 +1011,9 @@ object DirectLlmClient {
+                 }
+                 val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
+                 if (text.isBlank()) {
+-                    logWarn("completeVisionJson returned empty body ($provider/${config.model}, HTTP ${resp.code})")
+-                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output.")
++                    val diag = extractBlankResponseDiagnostics(body, provider)
++                    logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
++                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
+                 } else {
+                     LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
+                 }
+@@ -992,6 +1060,11 @@ object DirectLlmClient {
+                 JSONObject()
+                     .put("temperature", config.temperature)
+                     .put("maxOutputTokens", config.maxTokens)
++                    .apply {
++                        if (shouldDisableGeminiThinking(model)) {
++                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
++                        }
++                    }
+             )
+ 
+         return Request.Builder()
+@@ -1023,6 +1096,11 @@ object DirectLlmClient {
+             .put("messages", messages)
+             .put("temperature", config.temperature)
+             .put("max_tokens", config.maxTokens)
++            .apply {
++                if (shouldDisableOpenAiReasoning(config.model)) {
++                    put("reasoning", JSONObject().put("max_tokens", 0).put("exclude", true))
++                }
++            }
+ 
+         val builder = Request.Builder()
+             .url(url)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index b7325dbe..71b50761 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3673,7 +3673,9 @@ class JarvisVoiceService : Service() {
+         val isFa = isPersianOrArabic(clean)
+         val mode = NetworkMonitor.currentMode(applicationContext)
+ 
+-        // v6.7.1 Zero-token instant app launch fast-path for pure single-clause commands (even in ONLINE_AI mode!)
++        AppLauncher.ensureIndexWarmedAsync(applicationContext)
++
++        // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
+         val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(clean)
+         if (pureAppTarget != null) {
+             UnifiedAgentBrain.glideStickerToVisibleLabelOrFallback(
+@@ -3685,7 +3687,7 @@ class JarvisVoiceService : Service() {
+                 DeviceController.openCamera(applicationContext)
+                 true
+             } else {
+-                AppLauncher.launchApp(applicationContext, pureAppTarget).isNotBlank()
++                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, pureAppTarget))
+             }
+             if (launched) {
+                 val doneLabel = "Opened $pureAppTarget"
+@@ -3698,6 +3700,20 @@ class JarvisVoiceService : Service() {
+             }
+         }
+ 
++        // v6.8.0 Universal zero-token instant in-app action fast-path (scroll, swipe, back, home, type, enter, like)
++        val fastAction = UnifiedAgentBrain.parseFastInAppAction(clean)
++        if (fastAction != null) {
++            val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
++            if (ok) {
++                val spoken = if (isFa) "انجام شد قربان." else label
++                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, label)
++                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
++                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
++                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                return
++            }
++        }
++
+         // OFFLINE MODE ONLY: route to LocalCommandRouter as offline fallback
+         if (mode == NetworkMonitor.RoutingMode.OFFLINE_LOCAL) {
+             val local = LocalCommandRouter.route(applicationContext, clean)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 3999d9a6..1b7e243b 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -33,7 +33,7 @@ object UnifiedAgentBrain {
+     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
+     const val MAX_STEPS = 0
+     const val MAX_CONSECUTIVE_STALLS = 5
+-    const val AGENT_MAX_OUTPUT_TOKENS = 150
++    const val AGENT_MAX_OUTPUT_TOKENS = 384
+     const val MAX_INDEXED_NODES = 42
+     const val MIN_NODES_SKIP_VISION = 6
+     const val MAX_HISTORY_LINES = 3
+@@ -205,6 +205,7 @@ object UnifiedAgentBrain {
+             httpCode == 404 || low.contains("not found") || low.contains("model_not_found") -> "Model not found (404)"
+             httpCode == 408 || low.contains("timeout") || low.contains("timed out") -> "Timed out"
+             low.contains("offline") || low.contains("unable to resolve") || low.contains("network") || low.contains("connect") -> "Offline"
++            low.contains("empty output") || low.contains("empty response") -> "Empty AI reply"
+             else -> "No reply from AI"
+         }
+     }
+@@ -245,6 +246,204 @@ object UnifiedAgentBrain {
+         return false
+     }
+ 
++
++    /**
++     * Universal app-agnostic zero-token in-app actions (v6.8.0).
++     */
++    sealed class FastAction {
++        data class Scroll(val direction: String) : FastAction()
++        data class Swipe(val direction: String) : FastAction()
++        object Back : FastAction()
++        object Home : FastAction()
++        data class TypeText(val text: String, val submit: Boolean) : FastAction()
++        object PressEnter : FastAction()
++        object Like : FastAction()
++    }
++
++    private val FAST_COMPLEX_BLOCK_WORDS = setOf(
++        "when", "if", "after", "until", "while", "then", "find", "open", "launch", "download",
++        "وقتی", "اگر", "بعد", "تا", "پیدا", "باز", "دانلود"
++    )
++
++    /**
++     * Parses simple single-clause universal gestures & input commands (EN + FA) for instant
++     * zero-token execution. Returns null for complex/multi-step goals so UnifiedAgentBrain handles them.
++     */
++    fun parseFastInAppAction(rawCommand: String): FastAction? {
++        var clean = rawCommand.trim()
++            .replace(Regex("""[?!.,،؟]+$"""), "")
++            .replace(Regex("""\s+"""), " ")
++            .trim()
++        if (clean.isBlank()) return null
++
++        clean = clean.replace(Regex("""^(?:hey\s+|ok\s+|hi\s+)?(?:jarvis|جارویس)\s+""", RegexOption.IGNORE_CASE), "").trim()
++        clean = clean.replace(Regex("""^please\s+""", RegexOption.IGNORE_CASE), "").trim()
++        if (clean.isBlank()) return null
++
++        val low = clean.lowercase(Locale.ROOT)
++        val tokens = low.split(" ")
++
++        // Check pure type commands first (allows `and enter`/`and search`/`و بزن` suffix)
++        val enType = Regex("""^(?:type|write)\s+(.+?)(?:\s+and\s+(enter|search|send|submit))?$""", RegexOption.IGNORE_CASE).find(clean)
++        if (enType != null) {
++            val payload = enType.groupValues[1].trim()
++            val submit = enType.groupValues[2].isNotBlank()
++            if (payload.isNotBlank() && !payload.lowercase(Locale.ROOT).contains(" then ") && !payload.lowercase(Locale.ROOT).contains(" and ")) {
++                return FastAction.TypeText(payload, submit)
++            }
++        }
++        val faType = Regex("""^(?:بنویس|تایپ\s*کن)\s+(.+?)(?:\s+و\s+(بزن|اینتر|سرچ|جستجو|ارسال))?$""").find(clean)
++        if (faType != null) {
++            val payload = faType.groupValues[1].trim()
++            val submit = faType.groupValues[2].isNotBlank()
++            if (payload.isNotBlank()) {
++                return FastAction.TypeText(payload, submit)
++            }
++        }
++
++        // Reject complex multi-step commands for non-type fast actions
++        if (tokens.any { it in FAST_COMPLEX_BLOCK_WORDS }) return null
++        if (tokens.contains("and") || tokens.contains("و")) return null
++
++        return when {
++            // Scroll
++            low in setOf("scroll down", "go down", "اسکرول پایین", "اسکرول به پایین", "برو پایین", "بیا پایین") -> FastAction.Scroll("down")
++            low in setOf("scroll up", "go up", "اسکرول بالا", "اسکرول به بالا", "برو بالا", "بیا بالا") -> FastAction.Scroll("up")
++            low in setOf("scroll left", "اسکرول چپ", "اسکرول به چپ", "برو چپ") -> FastAction.Scroll("left")
++            low in setOf("scroll right", "اسکرول راست", "اسکرول به راست", "برو راست") -> FastAction.Scroll("right")
++            // Swipe
++            low in setOf("swipe down", "سوایپ پایین", "بکش پایین") -> FastAction.Swipe("down")
++            low in setOf("swipe up", "سوایپ بالا", "بکش بالا") -> FastAction.Swipe("up")
++            low in setOf("swipe left", "سوایپ چپ", "بکش چپ") -> FastAction.Swipe("left")
++            low in setOf("swipe right", "سوایپ راست", "بکش راست") -> FastAction.Swipe("right")
++            // Back / Home
++            low in setOf("go back", "back", "برگرد", "عقب", "برو عقب") -> FastAction.Back
++            low in setOf("go home", "home", "go to home", "صفحه اصلی", "برو خانه", "هوم") -> FastAction.Home
++            // Enter / Submit
++            low in setOf("press enter", "hit enter", "enter", "search", "submit", "اینتر", "اینتر بزن", "بزن") -> FastAction.PressEnter
++            // Like
++            low in setOf("like", "like video", "like the video", "like this video", "like this post", "like the post", "double tap", "لایک", "لایک کن", "ویدیو رو لایک کن", "پست رو لایک کن") -> FastAction.Like
++            else -> null
++        }
++    }
++
++    /**
++     * Executes a zero-token universal in-app action via AccessibilityService (no screenshot, no LLM).
++     */
++    fun executeFastInAppAction(context: Context, action: FastAction): Pair<Boolean, String> {
++        val acc = JarvisAccessibilityService.instance ?: return false to "Accessibility off"
++        val dm = context.resources.displayMetrics
++        val w = dm.widthPixels.toFloat().coerceAtLeast(1f)
++        val h = dm.heightPixels.toFloat().coerceAtLeast(1f)
++
++        return when (action) {
++            is FastAction.Scroll -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Scrolling ${action.direction}")
++                val ok = acc.swipe(action.direction)
++                ok to "Scrolled ${action.direction}"
++            }
++            is FastAction.Swipe -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping ${action.direction}")
++                val ok = if (isCameraPackage(lastPackage) && (action.direction == "left" || action.direction == "right")) {
++                    val yStrip = h * 0.78f
++                    val sx = if (action.direction == "left") w * 0.80f else w * 0.20f
++                    val ex = if (action.direction == "left") w * 0.20f else w * 0.80f
++                    acc.drag(sx, yStrip, ex, yStrip)
++                } else {
++                    acc.swipe(action.direction)
++                }
++                ok to "Swiped ${action.direction}"
++            }
++            FastAction.Back -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going back")
++                val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
++                ok to "Went back"
++            }
++            FastAction.Home -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Going home")
++                val ok = acc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
++                ok to "Home"
++            }
++            FastAction.PressEnter -> {
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TAPPING, "Pressing Enter")
++                val ok = acc.performPressEnter()
++                ok to "Pressed Enter"
++            }
++            is FastAction.TypeText -> {
++                val root = acc.rootInActiveWindow
++                var focusedNode = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++                    ?: findEditableNode(root)
++                if (focusedNode == null && root != null) {
++                    val searchNode = findNodeByLabel(root, "search") ?: findNodeByLabel(root, "جستجو")
++                    if (searchNode != null) {
++                        val r = Rect()
++                        searchNode.getBoundsInScreen(r)
++                        if (!r.isEmpty) {
++                            StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Focusing Search")
++                        }
++                        if (searchNode.isClickable) searchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++                        else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
++                        try { Thread.sleep(220L) } catch (_: InterruptedException) {}
++                        val freshRoot = acc.rootInActiveWindow
++                        focusedNode = freshRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditableNode(freshRoot)
++                    }
++                }
++                StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.TYPING, "Typing ${action.text.take(14)}")
++                val ok = if (focusedNode != null) {
++                    focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
++                    acc.typeTextWithClipboardFallback(node = focusedNode, text = action.text, submit = action.submit)
++                } else {
++                    acc.typeText(action.text, autoSend = action.submit)
++                }
++                ok to if (action.submit) "Typed & submitted" else "Typed ${action.text.take(18)}"
++            }
++            FastAction.Like -> {
++                val root = acc.rootInActiveWindow
++                val likeNode = if (root != null) {
++                    listOf("like", "لایک", "heart", "favorite").firstNotNullOfOrNull { needle ->
++                        findNodeByLabelExcluding(root, needle, listOf("unlike", "liked", "dislike", "لغو"))
++                    }
++                } else null
++                if (likeNode != null) {
++                    val r = Rect()
++                    likeNode.getBoundsInScreen(r)
++                    if (!r.isEmpty) {
++                        StickerPilotOverlay.glideTo(context, r.centerX().toFloat(), r.centerY().toFloat(), StickerPilotOverlay.BuddyState.TAPPING, "Liking...")
++                        GhostCursorOverlay.showTap(context, r.centerX().toFloat(), r.centerY().toFloat(), useAccessibilityOverlay = true)
++                    }
++                    val ok = if (likeNode.isClickable) likeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
++                    else if (!r.isEmpty) acc.tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
++                    else false
++                    ok to "Liked!"
++                } else {
++                    // Reels/TikTok/Shorts universal quick double-tap center
++                    val cx = w * 0.5f
++                    val cy = h * 0.45f
++                    StickerPilotOverlay.glideTo(context, cx, cy, StickerPilotOverlay.BuddyState.TAPPING, "Double-tap Like")
++                    GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
++                    acc.doubleTapAt(cx, cy) to "Liked!"
++                }
++            }
++        }
++    }
++
++    private fun findNodeByLabelExcluding(
++        node: AccessibilityNodeInfo?,
++        needle: String,
++        excludes: List<String>
++    ): AccessibilityNodeInfo? {
++        if (node == null) return null
++        val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
++        val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
++        val combined = "$t $d"
++        if (combined.contains(needle) && excludes.none { combined.contains(it) }) return node
++        for (i in 0 until node.childCount) {
++            val res = findNodeByLabelExcluding(node.getChild(i), needle, excludes)
++            if (res != null) return res
++        }
++        return null
++    }
++
+     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
+     const val PER_STEP_TIMEOUT_MS = 18_000L
+     const val DEFAULT_SCREEN_WIDTH_PX = 1080
+@@ -946,7 +1145,7 @@ object UnifiedAgentBrain {
+                     false
+                 } else {
+                     glideStickerToVisibleLabelOrFallback(context, pkg, "Opening ${pkg.take(14)}")
+-                    AppLauncher.launchApp(context, pkg).isNotBlank()
++                    AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, pkg))
+                 }
+             }
+             "open_camera" -> {
+@@ -1060,7 +1259,7 @@ object UnifiedAgentBrain {
+             val opened = if (leadApp.equals("Camera", ignoreCase = true)) {
+                 DeviceController.openCamera(context); true
+             } else {
+-                AppLauncher.launchApp(context, leadApp).isNotBlank()
++                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, leadApp))
+             }
+             if (opened) {
+                 history.add("0:open_app $leadApp ok")
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+index 655a9466..5409a7e1 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V670ContextAndTokenSaverTest.kt
+@@ -87,7 +87,7 @@ class V670ContextAndTokenSaverTest {
+     fun visionOnDemandAndTokenSaverConstants_areTightlyCapped() {
+         assertEquals(480, VisionEngine.MAX_VISION_DIMENSION)
+         assertEquals(48, VisionEngine.JPEG_QUALITY)
+-        assertEquals(150, UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS)
++        assertEquals(384, UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS)
+         assertEquals(42, UnifiedAgentBrain.MAX_INDEXED_NODES)
+         assertEquals(3, UnifiedAgentBrain.MAX_HISTORY_LINES)
+ 
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V680NoReplyAndFastActionsTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V680NoReplyAndFastActionsTest.kt
+new file mode 100644
+index 00000000..f5fce584
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V680NoReplyAndFastActionsTest.kt
+@@ -0,0 +1,104 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class V680NoReplyAndFastActionsTest {
++
++    @Test
++    fun parseFastInAppAction_handlesUniversalEnglishAndPersianActions() {
++        assertEquals(UnifiedAgentBrain.FastAction.Scroll("down"), UnifiedAgentBrain.parseFastInAppAction("scroll down"))
++        assertEquals(UnifiedAgentBrain.FastAction.Scroll("up"), UnifiedAgentBrain.parseFastInAppAction("Hey Jarvis scroll up!"))
++        assertEquals(UnifiedAgentBrain.FastAction.Scroll("down"), UnifiedAgentBrain.parseFastInAppAction("اسکرول پایین"))
++        assertEquals(UnifiedAgentBrain.FastAction.Swipe("left"), UnifiedAgentBrain.parseFastInAppAction("swipe left"))
++        assertEquals(UnifiedAgentBrain.FastAction.Back, UnifiedAgentBrain.parseFastInAppAction("go back"))
++        assertEquals(UnifiedAgentBrain.FastAction.Back, UnifiedAgentBrain.parseFastInAppAction("برگرد"))
++        assertEquals(UnifiedAgentBrain.FastAction.Home, UnifiedAgentBrain.parseFastInAppAction("home"))
++        assertEquals(UnifiedAgentBrain.FastAction.Home, UnifiedAgentBrain.parseFastInAppAction("صفحه اصلی"))
++        assertEquals(UnifiedAgentBrain.FastAction.PressEnter, UnifiedAgentBrain.parseFastInAppAction("press enter"))
++        assertEquals(UnifiedAgentBrain.FastAction.Like, UnifiedAgentBrain.parseFastInAppAction("like the video"))
++        assertEquals(UnifiedAgentBrain.FastAction.Like, UnifiedAgentBrain.parseFastInAppAction("لایک کن"))
++
++        val typeSubmit = UnifiedAgentBrain.parseFastInAppAction("type hello and enter")
++        assertEquals(UnifiedAgentBrain.FastAction.TypeText("hello", true), typeSubmit)
++
++        val typeOnly = UnifiedAgentBrain.parseFastInAppAction("type good morning")
++        assertEquals(UnifiedAgentBrain.FastAction.TypeText("good morning", false), typeOnly)
++
++        val typeFa = UnifiedAgentBrain.parseFastInAppAction("بنویس سلام و بزن")
++        assertEquals(UnifiedAgentBrain.FastAction.TypeText("سلام", true), typeFa)
++    }
++
++    @Test
++    fun parseFastInAppAction_rejectsComplexMultiStepCommands() {
++        assertNull(UnifiedAgentBrain.parseFastInAppAction("scroll down and find the settings button"))
++        assertNull(UnifiedAgentBrain.parseFastInAppAction("open youtube and search for music"))
++        assertNull(UnifiedAgentBrain.parseFastInAppAction("when the video ends like it"))
++        assertNull(UnifiedAgentBrain.parseFastInAppAction("type hello then go back"))
++        assertNull(UnifiedAgentBrain.parseFastInAppAction("اگر دیدی لایک کن"))
++    }
++
++    @Test
++    fun appLauncherIsLaunchSuccessJson_rejectsFailureJson() {
++        assertTrue(AppLauncher.isLaunchSuccessJson("""{"success": true, "package": "org.telegram.messenger", "label": "Telegram"}"""))
++        assertFalse(AppLauncher.isLaunchSuccessJson("""{"success": false, "error": "App not found for query: foo"}"""))
++        assertFalse(AppLauncher.isLaunchSuccessJson(""))
++        assertFalse(AppLauncher.isLaunchSuccessJson(null))
++    }
++
++    @Test
++    fun thinkingOffPayloadsAndTokenLimit_preventEmptyReplies() {
++        assertTrue(UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS >= 320)
++        assertTrue(DirectLlmClient.shouldDisableGeminiThinking("gemini-2.5-flash"))
++        assertFalse(DirectLlmClient.shouldDisableGeminiThinking("gemini-1.5-flash"))
++        assertTrue(DirectLlmClient.shouldDisableOpenAiReasoning("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"))
++
++        val gPayload = DirectLlmClient.buildGoogleVisionPayload(
++            prompt = "Check screen",
++            screenshotBase64Jpeg = null,
++            maxOutputTokens = 384,
++            disableThinking = true
++        )
++        val genCfg = gPayload.getJSONObject("generationConfig")
++        assertEquals(384, genCfg.getInt("maxOutputTokens"))
++        assertEquals(0, genCfg.getJSONObject("thinkingConfig").getInt("thinkingBudget"))
++
++        val oPayload = DirectLlmClient.buildOpenAiVisionPayload(
++            model = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
++            prompt = "Check screen",
++            screenshotBase64Jpeg = null,
++            maxTokens = 384
++        )
++        assertEquals(384, oPayload.getInt("max_tokens"))
++        assertEquals(0, oPayload.getJSONObject("reasoning").getInt("max_tokens"))
++        assertTrue(oPayload.getJSONObject("reasoning").getBoolean("exclude"))
++    }
++
++    @Test
++    fun responseExtractors_recoverJsonAndFormatEmptyDiagnostics() {
++        val reasoningOnlyOpenAi = """
++            {
++              "choices": [{
++                "finish_reason": "length",
++                "message": {
++                  "content": "",
++                  "reasoning_content": "I will tap ok. {\"reply\":\"Scrolling\",\"action\":\"scroll\",\"dir\":\"down\",\"done\":true}"
++                }
++              }]
++            }
++        """.trimIndent()
++        val extracted = DirectLlmClient.parseOpenAiResponse(reasoningOnlyOpenAi)
++        assertNotNull(extracted)
++        assertTrue(extracted.contains("\"action\":\"scroll\""))
++
++        val diag = DirectLlmClient.extractBlankResponseDiagnostics(reasoningOnlyOpenAi, DirectLlmClient.PROVIDER_OPENROUTER)
++        assertTrue(diag.contains("finish=length"))
++
++        assertEquals("Empty AI reply", UnifiedAgentBrain.formatShortErrorReason(200, "Planner returned empty output."))
++        assertEquals("Rate limit (429)", UnifiedAgentBrain.formatShortErrorReason(429, "Too many requests"))
++    }
++}

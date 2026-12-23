@@ -87,7 +87,7 @@ class V670ContextAndTokenSaverTest {
     fun visionOnDemandAndTokenSaverConstants_areTightlyCapped() {
         assertEquals(480, VisionEngine.MAX_VISION_DIMENSION)
         assertEquals(48, VisionEngine.JPEG_QUALITY)
-        assertEquals(150, UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS)
+        assertEquals(384, UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS)
         assertEquals(42, UnifiedAgentBrain.MAX_INDEXED_NODES)
         assertEquals(3, UnifiedAgentBrain.MAX_HISTORY_LINES)
 

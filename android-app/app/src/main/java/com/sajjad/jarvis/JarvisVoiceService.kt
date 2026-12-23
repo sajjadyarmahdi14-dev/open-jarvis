@@ -3673,7 +3673,9 @@ class JarvisVoiceService : Service() {
         val isFa = isPersianOrArabic(clean)
         val mode = NetworkMonitor.currentMode(applicationContext)
 
-        // v6.7.1 Zero-token instant app launch fast-path for pure single-clause commands (even in ONLINE_AI mode!)
+        AppLauncher.ensureIndexWarmedAsync(applicationContext)
+
+        // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
         val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(clean)
         if (pureAppTarget != null) {
             UnifiedAgentBrain.glideStickerToVisibleLabelOrFallback(
@@ -3685,13 +3687,27 @@ class JarvisVoiceService : Service() {
                 DeviceController.openCamera(applicationContext)
                 true
             } else {
-                AppLauncher.launchApp(applicationContext, pureAppTarget).isNotBlank()
+                AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, pureAppTarget))
             }
             if (launched) {
                 val doneLabel = "Opened $pureAppTarget"
                 val spoken = if (isFa) "$pureAppTarget باز شد قربان." else "Opening $pureAppTarget, sir."
                 StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, doneLabel)
                 DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
+                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                return
+            }
+        }
+
+        // v6.8.0 Universal zero-token instant in-app action fast-path (scroll, swipe, back, home, type, enter, like)
+        val fastAction = UnifiedAgentBrain.parseFastInAppAction(clean)
+        if (fastAction != null) {
+            val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
+            if (ok) {
+                val spoken = if (isFa) "انجام شد قربان." else label
+                StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, label)
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
                 broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
                 enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
                 return

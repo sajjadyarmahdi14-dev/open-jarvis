@@ -324,18 +324,22 @@ object DirectLlmClient {
             ?.optJSONObject("content")
             ?.optJSONArray("parts") ?: return ""
         val sb = StringBuilder()
+        val fallbackSb = StringBuilder()
         for (i in 0 until parts.length()) {
             val part = parts.optJSONObject(i) ?: continue
-            if (part.optBoolean("thought", false)) continue
             val t = part.optString("text", "")
+            if (t.isNotBlank()) fallbackSb.append(t)
+            if (part.optBoolean("thought", false)) continue
             if (t.isNotBlank()) sb.append(t)
         }
-        return stripThinkingTags(sb.toString())
+        val clean = stripThinkingTags(sb.toString())
+        if (clean.isNotBlank()) return clean
+        return stripThinkingTags(fallbackSb.toString())
     }
 
     /**
      * Extracts clean assistant text from an OpenRouter / OpenAI-compatible chat/completions JSON response,
-     * ignoring `reasoning_content` and stripping reasoning tags.
+     * ignoring `reasoning_content` unless `content` is completely blank, and stripping reasoning tags.
      */
     fun parseOpenAiResponse(jsonStr: String): String {
         val root = JSONObject(jsonStr)
@@ -343,7 +347,50 @@ object DirectLlmClient {
         if (choices.length() == 0) return ""
         val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
         val content = msg.optString("content", "")
-        return stripThinkingTags(content)
+        val clean = stripThinkingTags(content)
+        if (clean.isNotBlank()) return clean
+        // Fallback only if model put JSON/reply inside reasoning_content and left content empty
+        val reasoning = msg.optString("reasoning_content", "")
+        if (reasoning.isNotBlank()) {
+            val jsonMatch = Regex("\\{[\\s\\S]*\"action\"[\\s\\S]*\\}").find(reasoning)?.value
+            if (!jsonMatch.isNullOrBlank()) return jsonMatch.trim()
+        }
+        return ""
+    }
+
+    /**
+     * Returns true for Gemini models that support `thinkingConfig: { thinkingBudget: 0 }`.
+     */
+    fun shouldDisableGeminiThinking(model: String): Boolean {
+        val low = model.trim().lowercase(Locale.ROOT)
+        return low.contains("gemini-2.5") || low.contains("thinking")
+    }
+
+    /**
+     * Returns true for OpenRouter / OpenAI-compatible reasoning models where hidden reasoning tokens
+     * can consume max_tokens and leave `content` empty.
+     */
+    fun shouldDisableOpenAiReasoning(model: String): Boolean {
+        val low = model.trim().lowercase(Locale.ROOT)
+        return low.contains("reasoning") || low.contains("think") || low.contains("nemotron") || low.contains("r1")
+    }
+
+    /**
+     * Extracts finishReason / finish_reason and a short raw snippet for blank-reply diagnostics.
+     */
+    fun extractBlankResponseDiagnostics(body: String, provider: String): String {
+        return try {
+            val root = JSONObject(body)
+            val finish = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+                root.optJSONArray("candidates")?.optJSONObject(0)?.optString("finishReason", "") ?: ""
+            } else {
+                root.optJSONArray("choices")?.optJSONObject(0)?.optString("finish_reason", "") ?: ""
+            }
+            val snippet = body.replace("\n", " ").trim().take(180)
+            "finish=${finish.ifBlank { "none" }} body=$snippet"
+        } catch (_: Throwable) {
+            "body=${body.replace("\n", " ").trim().take(180)}"
+        }
     }
 
     /**
@@ -536,12 +583,14 @@ object DirectLlmClient {
                     parseOpenAiResponse(body)
                 }
                 if (text.isBlank()) {
+                    val diag = extractBlankResponseDiagnostics(body, provider)
+                    logWarn("sendChat empty reply ($provider/${config.model}, HTTP ${resp.code}): $diag")
                     LlmResult(
                         ok = false,
                         provider = provider,
                         model = config.model,
                         httpCode = resp.code,
-                        errorMessage = "Provider returned an empty response."
+                        errorMessage = "Provider returned an empty response ($diag)."
                     )
                 } else {
                     LlmResult(
@@ -715,7 +764,8 @@ object DirectLlmClient {
         prompt: String,
         screenshotBase64Jpeg: String?,
         temperature: Double = 0.2,
-        maxOutputTokens: Int = 300
+        maxOutputTokens: Int = 384,
+        disableThinking: Boolean = false
     ): JSONObject {
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         if (!screenshotBase64Jpeg.isNullOrBlank()) {
@@ -728,14 +778,15 @@ object DirectLlmClient {
                 )
             )
         }
+        val genCfg = JSONObject()
+            .put("temperature", temperature)
+            .put("maxOutputTokens", maxOutputTokens)
+        if (disableThinking) {
+            genCfg.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        }
         return JSONObject()
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", temperature)
-                    .put("maxOutputTokens", maxOutputTokens)
-            )
+            .put("generationConfig", genCfg)
     }
 
     /**
@@ -747,7 +798,8 @@ object DirectLlmClient {
         prompt: String,
         screenshotBase64Jpeg: String?,
         temperature: Double = 0.2,
-        maxTokens: Int = 300
+        maxTokens: Int = 384,
+        disableReasoning: Boolean = shouldDisableOpenAiReasoning(model)
     ): JSONObject {
         val contentArr = JSONArray().put(JSONObject().put("type", "text").put("text", prompt))
         if (!screenshotBase64Jpeg.isNullOrBlank()) {
@@ -757,11 +809,15 @@ object DirectLlmClient {
                     .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64Jpeg"))
             )
         }
-        return JSONObject()
+        val payload = JSONObject()
             .put("model", model)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArr)))
             .put("temperature", temperature)
             .put("max_tokens", maxTokens)
+        if (disableReasoning) {
+            payload.put("reasoning", JSONObject().put("max_tokens", 0).put("exclude", true))
+        }
+        return payload
     }
 
     /**
@@ -900,7 +956,12 @@ object DirectLlmClient {
     ): LlmResult {
         val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
-            val payload = buildGoogleVisionPayload(prompt, screenshotBase64Jpeg)
+            val payload = buildGoogleVisionPayload(
+                prompt = prompt,
+                screenshotBase64Jpeg = screenshotBase64Jpeg,
+                maxOutputTokens = config.maxTokens.coerceAtLeast(320),
+                disableThinking = shouldDisableGeminiThinking(model)
+            )
             Request.Builder()
                 .url("$GOOGLE_BASE_URL/models/$model:generateContent")
                 .header("x-goog-api-key", cleanKey)
@@ -919,7 +980,13 @@ object DirectLlmClient {
                 if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
             }
             val model = config.model.trim().ifBlank { DEFAULT_OPENROUTER_MODEL }
-            val payload = buildOpenAiVisionPayload(model, prompt, screenshotBase64Jpeg)
+            val payload = buildOpenAiVisionPayload(
+                model = model,
+                prompt = prompt,
+                screenshotBase64Jpeg = screenshotBase64Jpeg,
+                maxTokens = config.maxTokens.coerceAtLeast(320),
+                disableReasoning = provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(model)
+            )
             val b = Request.Builder()
                 .url(url)
                 .header("Content-Type", "application/json")
@@ -944,8 +1011,9 @@ object DirectLlmClient {
                 }
                 val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
                 if (text.isBlank()) {
-                    logWarn("completeVisionJson returned empty body ($provider/${config.model}, HTTP ${resp.code})")
-                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output.")
+                    val diag = extractBlankResponseDiagnostics(body, provider)
+                    logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
+                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
                 } else {
                     LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
                 }
@@ -992,6 +1060,11 @@ object DirectLlmClient {
                 JSONObject()
                     .put("temperature", config.temperature)
                     .put("maxOutputTokens", config.maxTokens)
+                    .apply {
+                        if (shouldDisableGeminiThinking(model)) {
+                            put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                        }
+                    }
             )
 
         return Request.Builder()
@@ -1023,6 +1096,11 @@ object DirectLlmClient {
             .put("messages", messages)
             .put("temperature", config.temperature)
             .put("max_tokens", config.maxTokens)
+            .apply {
+                if (shouldDisableOpenAiReasoning(config.model)) {
+                    put("reasoning", JSONObject().put("max_tokens", 0).put("exclude", true))
+                }
+            }
 
         val builder = Request.Builder()
             .url(url)
