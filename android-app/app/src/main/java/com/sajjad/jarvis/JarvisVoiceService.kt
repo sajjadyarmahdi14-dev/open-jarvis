@@ -3728,6 +3728,58 @@ class JarvisVoiceService : Service() {
             return
         }
 
+        // v6.9.0 Zero-token universal compound chaining ("open Telegram and swipe to Personal", "open Chrome and type hello and enter")
+        val (compoundSteps, remainingAiGoal) = UnifiedAgentBrain.parseZeroTokenCompoundSteps(clean)
+        if (compoundSteps.isNotEmpty()) {
+            activeTurnJob?.cancel()
+            val compoundJob = scope.launch(Dispatchers.IO) {
+                isProcessingUserTurn.set(true)
+                isCommandInFlight.set(true)
+                isProcessing = true
+                try {
+                    val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
+                    if (cOk && remainingAiGoal.isNullOrBlank()) {
+                        val spoken = if (isFa) "انجام شد قربان." else cLabel
+                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, cLabel)
+                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
+                        broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                        enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                        return@launch
+                    }
+                    if (!cOk && remainingAiGoal.isNullOrBlank()) {
+                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, cLabel)
+                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, cLabel, isFa)
+                        broadcastUiUpdate(assistantReply = cLabel, isAppend = false, wakeStatus = "idle")
+                        return@launch
+                    }
+                    val nextGoal = remainingAiGoal ?: clean
+                    withTimeout(60_000L) {
+                        UnifiedAgentBrain.runAutonomousGoalLoop(
+                            context = applicationContext,
+                            goal = nextGoal,
+                            maxSteps = UnifiedAgentBrain.MAX_STEPS
+                        ) { progressReply, _, isDone ->
+                            val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
+                            if (cleanReply.isNotBlank()) {
+                                val st = if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING
+                                DynamicIslandOverlay.show(applicationContext, st, cleanReply, isFa)
+                                if (isDone) {
+                                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
+                                    enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    isProcessingUserTurn.set(false)
+                    isCommandInFlight.set(false)
+                    isProcessing = false
+                }
+            }
+            activeTurnJob = compoundJob
+            return
+        }
+
         // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
         activeTurnJob?.cancel()
         val agentJob = scope.launch(Dispatchers.IO) {

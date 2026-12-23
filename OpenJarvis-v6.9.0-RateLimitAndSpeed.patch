@@ -1,0 +1,640 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index bb94c190..58dc2a99 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 72
+-        versionName = "6.8.0"
++        versionCode = 73
++        versionName = "6.9.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index b2bc0d4b..ed588477 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -91,9 +91,56 @@ object DirectLlmClient {
+         val provider: String = "",
+         val model: String = "",
+         val httpCode: Int = 0,
+-        val errorMessage: String? = null
++        val errorMessage: String? = null,
++        val retryAfterMs: Long = 0L
+     )
+ 
++    const val DEFAULT_MODEL_COOLDOWN_MS = 15_000L
++    private val keyModelCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
++
++    private fun keyModelCooldownKey(apiKey: String, model: String): String {
++        val keyHint = apiKey.trim().takeLast(8)
++        return "${keyHint}::${model.trim().lowercase(Locale.ROOT)}"
++    }
++
++    /**
++     * Parses HTTP Retry-After header (integer seconds) clamped to 1s..60s.
++     * Falls back to DEFAULT_MODEL_COOLDOWN_MS (15s) when absent or unparseable.
++     */
++    fun parseRetryAfterMs(headerValue: String?): Long {
++        val secs = headerValue?.trim()?.toLongOrNull()
++        return if (secs != null && secs > 0L) (secs * 1000L).coerceIn(1_000L, 60_000L) else DEFAULT_MODEL_COOLDOWN_MS
++    }
++
++    fun recordKeyModelCooldown(
++        apiKey: String,
++        model: String,
++        cooldownMs: Long = DEFAULT_MODEL_COOLDOWN_MS,
++        nowMs: Long = System.currentTimeMillis()
++    ) {
++        if (apiKey.isBlank() || model.isBlank()) return
++        keyModelCooldowns[keyModelCooldownKey(apiKey, model)] = nowMs + cooldownMs.coerceIn(1_000L, 120_000L)
++    }
++
++    fun isKeyModelCoolingDown(
++        apiKey: String,
++        model: String,
++        nowMs: Long = System.currentTimeMillis()
++    ): Boolean {
++        if (apiKey.isBlank() || model.isBlank()) return false
++        val key = keyModelCooldownKey(apiKey, model)
++        val until = keyModelCooldowns[key] ?: return false
++        if (nowMs >= until) {
++            keyModelCooldowns.remove(key)
++            return false
++        }
++        return true
++    }
++
++    fun clearKeyModelCooldowns() {
++        keyModelCooldowns.clear()
++    }
++
+     /**
+      * Cancels any in-flight BYOK LLM request immediately (used by instant Barge-In).
+      */
+@@ -346,11 +393,27 @@ object DirectLlmClient {
+         val choices = root.optJSONArray("choices") ?: return ""
+         if (choices.length() == 0) return ""
+         val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
+-        val content = msg.optString("content", "")
+-        val clean = stripThinkingTags(content)
++
++        // Support BOTH string content AND array-of-parts content ([{type:"text", text:"..."}])
++        val rawContent = when (val c = msg.opt("content")) {
++            is String -> c
++            is JSONArray -> {
++                val sb = StringBuilder()
++                for (i in 0 until c.length()) {
++                    val part = c.optJSONObject(i) ?: continue
++                    val t = part.optString("text", "")
++                    if (t.isNotBlank()) sb.append(t)
++                }
++                sb.toString()
++            }
++            else -> ""
++        }
++        val clean = stripThinkingTags(rawContent)
+         if (clean.isNotBlank()) return clean
+-        // Fallback only if model put JSON/reply inside reasoning_content and left content empty
++
++        // Fallback to reasoning_content or reasoning if content is completely blank
+         val reasoning = msg.optString("reasoning_content", "")
++            .ifBlank { msg.optString("reasoning", "") }
+         if (reasoning.isNotBlank()) {
+             val jsonMatch = Regex("\\{[\\s\\S]*\"action\"[\\s\\S]*\\}").find(reasoning)?.value
+             if (!jsonMatch.isNullOrBlank()) return jsonMatch.trim()
+@@ -952,15 +1015,21 @@ object DirectLlmClient {
+         screenshotBase64Jpeg: String?,
+         provider: String,
+         cleanKey: String,
+-        config: LlmConfig
++        config: LlmConfig,
++        includeThinkingFlags: Boolean = true
+     ): LlmResult {
++        val usedOptionalFlag = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
++            includeThinkingFlags && shouldDisableGeminiThinking(config.model)
++        } else {
++            includeThinkingFlags && (provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(config.model))
++        }
+         val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+             val payload = buildGoogleVisionPayload(
+                 prompt = prompt,
+                 screenshotBase64Jpeg = screenshotBase64Jpeg,
+                 maxOutputTokens = config.maxTokens.coerceAtLeast(320),
+-                disableThinking = shouldDisableGeminiThinking(model)
++                disableThinking = usedOptionalFlag
+             )
+             Request.Builder()
+                 .url("$GOOGLE_BASE_URL/models/$model:generateContent")
+@@ -985,7 +1054,7 @@ object DirectLlmClient {
+                 prompt = prompt,
+                 screenshotBase64Jpeg = screenshotBase64Jpeg,
+                 maxTokens = config.maxTokens.coerceAtLeast(320),
+-                disableReasoning = provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(model)
++                disableReasoning = usedOptionalFlag
+             )
+             val b = Request.Builder()
+                 .url(url)
+@@ -1001,21 +1070,27 @@ object DirectLlmClient {
+ 
+         val call = httpClient.newCall(request)
+         activeCallRef.set(call)
+-        return try {
++        val rawResult = try {
+             call.execute().use { resp ->
+                 val body = resp.body?.string().orEmpty()
+                 if (!resp.isSuccessful) {
++                    val retryAfterMs = if (resp.code == 429) {
++                        val ms = parseRetryAfterMs(resp.header("Retry-After"))
++                        recordKeyModelCooldown(cleanKey, config.model, ms)
++                        ms
++                    } else 0L
+                     val errMsg = formatHttpError(resp.code, body, provider)
+                     logWarn("completeVisionJson HTTP ${resp.code} ($provider/${config.model}): ${body.take(200)}")
+-                    return LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = errMsg)
+-                }
+-                val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
+-                if (text.isBlank()) {
+-                    val diag = extractBlankResponseDiagnostics(body, provider)
+-                    logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
+-                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
++                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = errMsg, retryAfterMs = retryAfterMs)
+                 } else {
+-                    LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
++                    val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
++                    if (text.isBlank()) {
++                        val diag = extractBlankResponseDiagnostics(body, provider)
++                        logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
++                        LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
++                    } else {
++                        LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
++                    }
+                 }
+             }
+         } catch (e: Exception) {
+@@ -1027,6 +1102,15 @@ object DirectLlmClient {
+         } finally {
+             activeCallRef.compareAndSet(call, null)
+         }
++
++        // Clean retry WITHOUT optional thinkingConfig/reasoning flags if provider rejected (400/422) or returned empty output
++        val shouldRetryWithoutFlags = !rawResult.ok && usedOptionalFlag &&
++            (rawResult.httpCode == 400 || rawResult.httpCode == 422 || rawResult.errorMessage?.contains("empty output") == true)
++        if (shouldRetryWithoutFlags) {
++            logWarn("Retrying $provider/${config.model} cleanly WITHOUT thinking/reasoning flags...")
++            return executeVisionRequest(prompt, screenshotBase64Jpeg, provider, cleanKey, config, includeThinkingFlags = false)
++        }
++        return rawResult
+     }
+ 
+     private fun buildGoogleRequest(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 71b50761..41d18f55 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3728,6 +3728,58 @@ class JarvisVoiceService : Service() {
+             return
+         }
+ 
++        // v6.9.0 Zero-token universal compound chaining ("open Telegram and swipe to Personal", "open Chrome and type hello and enter")
++        val (compoundSteps, remainingAiGoal) = UnifiedAgentBrain.parseZeroTokenCompoundSteps(clean)
++        if (compoundSteps.isNotEmpty()) {
++            activeTurnJob?.cancel()
++            val compoundJob = scope.launch(Dispatchers.IO) {
++                isProcessingUserTurn.set(true)
++                isCommandInFlight.set(true)
++                isProcessing = true
++                try {
++                    val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
++                    if (cOk && remainingAiGoal.isNullOrBlank()) {
++                        val spoken = if (isFa) "انجام شد قربان." else cLabel
++                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.DONE, cLabel)
++                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
++                        broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
++                        enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                        return@launch
++                    }
++                    if (!cOk && remainingAiGoal.isNullOrBlank()) {
++                        StickerPilotOverlay.setState(applicationContext, StickerPilotOverlay.BuddyState.ERROR, cLabel)
++                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.ERROR, cLabel, isFa)
++                        broadcastUiUpdate(assistantReply = cLabel, isAppend = false, wakeStatus = "idle")
++                        return@launch
++                    }
++                    val nextGoal = remainingAiGoal ?: clean
++                    withTimeout(60_000L) {
++                        UnifiedAgentBrain.runAutonomousGoalLoop(
++                            context = applicationContext,
++                            goal = nextGoal,
++                            maxSteps = UnifiedAgentBrain.MAX_STEPS
++                        ) { progressReply, _, isDone ->
++                            val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
++                            if (cleanReply.isNotBlank()) {
++                                val st = if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING
++                                DynamicIslandOverlay.show(applicationContext, st, cleanReply, isFa)
++                                if (isDone) {
++                                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
++                                    enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
++                                }
++                            }
++                        }
++                    }
++                } finally {
++                    isProcessingUserTurn.set(false)
++                    isCommandInFlight.set(false)
++                    isProcessing = false
++                }
++            }
++            activeTurnJob = compoundJob
++            return
++        }
++
+         // ONLINE MODE: COMPLETELY bypass LocalCommandRouter! Every utterance goes straight to the live AI + Pixel Vision loop.
+         activeTurnJob?.cancel()
+         val agentJob = scope.launch(Dispatchers.IO) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+index 252fe521..09f220f0 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/NativeSpeechRecognizerManager.kt
+@@ -82,11 +82,11 @@ class NativeSpeechRecognizerManager(
+         const val INITIAL_BACKOFF_MS = 300L
+         const val MAX_BACKOFF_MS = 4_000L
+         const val MAX_FOLLOW_UP_LISTENS = 1
+-        // v6.5.0 Patient end-of-speech silence tolerance for long multi-clause commands
+-        const val DEFAULT_COMPLETE_SILENCE_MS = 3500L
+-        const val PERSIAN_COMPLETE_SILENCE_MS = 3500L
+-        const val POSSIBLY_COMPLETE_SILENCE_MS = 3000L
+-        const val MIN_SPEECH_LENGTH_MS = 2000L
++        // v6.9.0 Responsive yet safe end-of-speech silence thresholds (cuts ~1.5s dead wait per command)
++        const val DEFAULT_COMPLETE_SILENCE_MS = 2000L
++        const val PERSIAN_COMPLETE_SILENCE_MS = 2000L
++        const val POSSIBLY_COMPLETE_SILENCE_MS = 1800L
++        const val MIN_SPEECH_LENGTH_MS = 1200L
+ 
+         /**
+          * Preserves earlier spoken clauses when Android resets partial recognition buffers mid-sentence.
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 1b7e243b..fb790490 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -37,6 +37,8 @@ object UnifiedAgentBrain {
+     const val MAX_INDEXED_NODES = 42
+     const val MIN_NODES_SKIP_VISION = 6
+     const val MAX_HISTORY_LINES = 3
++    const val MIN_LLM_CALL_GAP_MS = 1500L
++    const val COMPOUND_SETTLE_DELAY_MS = 550L
+ 
+     private val CAMERA_PKG_HINTS = listOf(
+         "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
+@@ -444,6 +446,146 @@ object UnifiedAgentBrain {
+         return null
+     }
+ 
++
++    /**
++     * Zero-token universal compound step sequence (v6.9.0).
++     */
++    sealed class CompoundStep {
++        data class OpenApp(val appName: String) : CompoundStep()
++        data class TapLabel(val label: String, val isSwipeFallback: Boolean = false) : CompoundStep()
++        data class Fast(val action: FastAction) : CompoundStep()
++    }
++
++    /**
++     * Splits compound EN/FA commands on `then` / `and` / `و` / `بعد` (preserving `type <text> and enter`
++     * as a single atomic step!) and extracts all leading zero-token steps.
++     * Returns `(steps, remainingAiGoal)` where `remainingAiGoal` is null if 100% handled locally.
++     */
++    fun parseZeroTokenCompoundSteps(rawCommand: String): Pair<List<CompoundStep>, String?> {
++        var clean = rawCommand.trim()
++            .replace(Regex("""[?!.,،؟]+$"""), "")
++            .replace(Regex("""\s+"""), " ")
++            .trim()
++        if (clean.isBlank()) return emptyList<CompoundStep>() to null
++        clean = clean.replace(Regex("""^(?:hey\s+|ok\s+|hi\s+)?(?:jarvis|جارویس)\s+""", RegexOption.IGNORE_CASE), "").trim()
++        clean = clean.replace(Regex("""^please\s+""", RegexOption.IGNORE_CASE), "").trim()
++        if (clean.isBlank()) return emptyList<CompoundStep>() to null
++
++        // Protect "and enter/search/send/submit" inside type clauses before splitting
++        val protected = clean
++            .replace(Regex("""\s+and\s+(enter|search|send|submit)\b""", RegexOption.IGNORE_CASE), " __TYPE_SUBMIT__ $1")
++            .replace(Regex("""\s+و\s+(بزن|اینتر|سرچ|جستجو|ارسال)\b"""), " __TYPE_SUBMIT_FA__ $1")
++
++        val rawClauses = protected.split(Regex("""\s+(?:and\s+then|then|and|بعد\s+از\s+آن|بعد|سپس|و)\s+""", RegexOption.IGNORE_CASE))
++            .map {
++                it.replace(" __TYPE_SUBMIT__ ", " and ")
++                    .replace(" __TYPE_SUBMIT_FA__ ", " و ")
++                    .trim()
++            }
++            .filter { it.isNotBlank() }
++
++        if (rawClauses.size < 2) return emptyList<CompoundStep>() to clean
++
++        val steps = mutableListOf<CompoundStep>()
++        var splitIdx = rawClauses.size
++        for ((idx, clause) in rawClauses.withIndex()) {
++            val step = parseSingleCompoundClause(clause)
++            if (step != null) {
++                steps.add(step)
++            } else {
++                splitIdx = idx
++                break
++            }
++        }
++        val remaining = if (splitIdx < rawClauses.size) {
++            rawClauses.subList(splitIdx, rawClauses.size).joinToString(" and ").trim().ifBlank { null }
++        } else {
++            null
++        }
++        return steps to remaining
++    }
++
++    private fun parseSingleCompoundClause(clause: String): CompoundStep? {
++        val c = clause.trim()
++        if (c.isBlank()) return null
++
++        // 1. Pure app launch ("open telegram", "تلگرام رو باز کن")
++        parsePureAppLaunchTarget(c)?.let { return CompoundStep.OpenApp(it) }
++
++        // 2. Fast in-app action ("scroll down", "type hello and enter", "like the video")
++        parseFastInAppAction(c)?.let { return CompoundStep.Fast(it) }
++
++        // 3. Tab/label tap or "swipe to <label>" ("swipe to Personal", "go to Videos", "tap Settings")
++        val swipeTo = Regex("""^(?:swipe|scroll|switch)\s+(?:to|over\s+to)\s+(?:the\s+)?(.+?)(?:\s+tab)?$""", RegexOption.IGNORE_CASE).find(c)
++        if (swipeTo != null) {
++            val label = swipeTo.groupValues[1].trim()
++            if (label.isNotBlank() && label.length <= 28) {
++                return CompoundStep.TapLabel(label, isSwipeFallback = true)
++            }
++        }
++        val tapLabel = Regex("""^(?:tap|click|press|select|go\s+to)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:tab|button|icon))?$""", RegexOption.IGNORE_CASE).find(c)
++        if (tapLabel != null) {
++            val label = tapLabel.groupValues[1].trim()
++            if (label.isNotBlank() && label.length <= 28) {
++                return CompoundStep.TapLabel(label, isSwipeFallback = false)
++            }
++        }
++        val faGoTo = Regex("""^(?:برو\s+به|روی|سوایپ\s+به)\s+(.+?)(?:\s+بزن)?$""").find(c)
++        if (faGoTo != null) {
++            val label = faGoTo.groupValues[1].trim()
++            if (label.isNotBlank() && label.length <= 28) {
++                return CompoundStep.TapLabel(label, isSwipeFallback = true)
++            }
++        }
++        return null
++    }
++
++    /**
++     * Executes a sequential list of zero-token compound steps cleanly (no LLM, no screenshot).
++     */
++    suspend fun executeZeroTokenCompoundSteps(
++        context: Context,
++        steps: List<CompoundStep>
++    ): Pair<Boolean, String> {
++        var lastLabel = ""
++        for ((idx, step) in steps.withIndex()) {
++            val (ok, label) = when (step) {
++                is CompoundStep.OpenApp -> {
++                    glideStickerToVisibleLabelOrFallback(context, step.appName, "Opening ${step.appName}")
++                    val opened = if (step.appName.equals("Camera", ignoreCase = true)) {
++                        DeviceController.openCamera(context); true
++                    } else {
++                        AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, step.appName))
++                    }
++                    opened to "Opened ${step.appName}"
++                }
++                is CompoundStep.TapLabel -> {
++                    val acc = JarvisAccessibilityService.instance
++                    if (acc == null) {
++                        false to "Accessibility off"
++                    } else {
++                        val tapped = findAndTapLabelNode(context, acc, step.label)
++                        if (tapped) {
++                            true to "Opened ${step.label}"
++                        } else if (step.isSwipeFallback) {
++                            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping to ${step.label}")
++                            acc.swipe("left") to "Swiped to ${step.label}"
++                        } else {
++                            false to "Couldn't find ${step.label}"
++                        }
++                    }
++                }
++                is CompoundStep.Fast -> executeFastInAppAction(context, step.action)
++            }
++            if (!ok) return false to label
++            lastLabel = label
++            if (idx < steps.lastIndex) {
++                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 260L)
++            }
++        }
++        return true to lastLabel.ifBlank { "Done!" }
++    }
++
+     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
+     const val PER_STEP_TIMEOUT_MS = 18_000L
+     const val DEFAULT_SCREEN_WIDTH_PX = 1080
+@@ -1250,6 +1392,7 @@ object UnifiedAgentBrain {
+         var consecutiveFailures = 0
+         var step = 0
+         var activeGoal = goal
++        var lastLlmCallStartMs = 0L
+ 
+         // 0-token pre-step: if goal is "open <app> and <rest>", launch <app> immediately first
+         val lead = splitLeadingAppLaunchGoal(goal)
+@@ -1330,8 +1473,18 @@ object UnifiedAgentBrain {
+ 
+                 var succeededOnKey = false
+                 for (tryModel in modelQueue) {
++                    if (DirectLlmClient.isKeyModelCoolingDown(candidateCfg.apiKey, tryModel)) {
++                        continue
++                    }
++                    // RPM-safe pacing between consecutive cloud LLM calls
++                    val nowBeforeCall = System.currentTimeMillis()
++                    val gap = MIN_LLM_CALL_GAP_MS - (nowBeforeCall - lastLlmCallStartMs)
++                    if (lastLlmCallStartMs > 0L && gap > 0L) {
++                        delay(gap)
++                    }
++                    lastLlmCallStartMs = System.currentTimeMillis()
+                     val tryCfg = candidateCfg.copy(model = tryModel)
+-                    val startMs = System.currentTimeMillis()
++                    val startMs = lastLlmCallStartMs
+                     val r = kotlinx.coroutines.withTimeoutOrNull(PER_STEP_TIMEOUT_MS) {
+                         DirectLlmClient.completeVisionJson(
+                             prompt = prompt,
+@@ -1360,7 +1513,10 @@ object UnifiedAgentBrain {
+                         allNetworkDrop = false
+                     }
+                     if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
+-                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Switching key")
++                        val cdMs = if (r.retryAfterMs > 0L) r.retryAfterMs else DirectLlmClient.DEFAULT_MODEL_COOLDOWN_MS
++                        DirectLlmClient.recordKeyModelCooldown(candidateCfg.apiKey, tryModel, cdMs)
++                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Trying next model")
++                        continue
+                     }
+                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
+                         continue
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+index cb8433df..57f8fd7e 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/UltimateV400Test.kt
+@@ -101,11 +101,11 @@ class UltimateV400Test {
+ 
+     @Test
+     fun nativeSpeechRecognizer_resolvesPatientSilenceThresholds() {
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
+-        assertEquals(2000L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-GB"))
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("FA"))
++        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+index fd1c3883..77420881 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V600RedesignTest.kt
+@@ -92,10 +92,10 @@ class V600RedesignTest {
+ 
+     @Test
+     fun nativeSpeechRecognizerUsesPatientSilenceThresholds() {
+-        assertEquals(3500L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
+-        assertEquals(3500L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
+-        assertEquals(3000L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
+-        assertEquals(2000L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(2000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(2000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(1800L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+index 9e72a2af..bf29a425 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V650RealRoutingAndMicTest.kt
+@@ -58,11 +58,11 @@ class V650RealRoutingAndMicTest {
+ 
+     @Test
+     fun speechRecognizer_hasPatientSilenceThresholdsForMultiClauseCommands() {
+-        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 3000L)
+-        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 3000L)
+-        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 3000L)
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
++        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 1800L)
++        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 1800L)
++        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 1500L)
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
++        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+     }
+ 
+     @Test
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt
+new file mode 100644
+index 00000000..f9ee3e82
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V690RateLimitAndSpeedTest.kt
+@@ -0,0 +1,95 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class V690RateLimitAndSpeedTest {
++
++    @Test
++    fun parseZeroTokenCompoundSteps_handlesFullLocalAndPartialAiHandoff() {
++        val (tgSteps, tgRem) = UnifiedAgentBrain.parseZeroTokenCompoundSteps("open Telegram and swipe to Personal")
++        assertNull(tgRem)
++        assertEquals(2, tgSteps.size)
++        assertEquals(UnifiedAgentBrain.CompoundStep.OpenApp("Telegram"), tgSteps[0])
++        assertEquals(UnifiedAgentBrain.CompoundStep.TapLabel("Personal", isSwipeFallback = true), tgSteps[1])
++
++        val (chSteps, chRem) = UnifiedAgentBrain.parseZeroTokenCompoundSteps("open Chrome and type hello and enter")
++        assertNull(chRem)
++        assertEquals(2, chSteps.size)
++        assertEquals(UnifiedAgentBrain.CompoundStep.OpenApp("Chrome"), chSteps[0])
++        assertEquals(UnifiedAgentBrain.CompoundStep.Fast(UnifiedAgentBrain.FastAction.TypeText("hello", true)), chSteps[1])
++
++        val (igSteps, igRem) = UnifiedAgentBrain.parseZeroTokenCompoundSteps("open Instagram and scroll down")
++        assertNull(igRem)
++        assertEquals(2, igSteps.size)
++        assertEquals(UnifiedAgentBrain.CompoundStep.OpenApp("Instagram"), igSteps[0])
++        assertEquals(UnifiedAgentBrain.CompoundStep.Fast(UnifiedAgentBrain.FastAction.Scroll("down")), igSteps[1])
++
++        val (ytSteps, ytRem) = UnifiedAgentBrain.parseZeroTokenCompoundSteps("open YouTube and find the newest trailer")
++        assertEquals(1, ytSteps.size)
++        assertEquals(UnifiedAgentBrain.CompoundStep.OpenApp("YouTube"), ytSteps[0])
++        assertEquals("find the newest trailer", ytRem)
++    }
++
++    @Test
++    fun rateLimitCooldownAndRetryAfter_isolatePerKeyAndModel() {
++        DirectLlmClient.clearKeyModelCooldowns()
++        assertEquals(15_000L, DirectLlmClient.parseRetryAfterMs(null))
++        assertEquals(15_000L, DirectLlmClient.parseRetryAfterMs("invalid"))
++        assertEquals(25_000L, DirectLlmClient.parseRetryAfterMs("25"))
++        assertEquals(60_000L, DirectLlmClient.parseRetryAfterMs("180"))
++        assertEquals(1_000L, DirectLlmClient.parseRetryAfterMs("1"))
++
++        val now = 1_000_000L
++        DirectLlmClient.recordKeyModelCooldown("sk-test-12345678", "model-a", 15_000L, now)
++        assertTrue(DirectLlmClient.isKeyModelCoolingDown("sk-test-12345678", "model-a", now + 5_000L))
++        // Sibling healthy model on same key must NOT be locked out
++        assertFalse(DirectLlmClient.isKeyModelCoolingDown("sk-test-12345678", "model-b", now + 5_000L))
++        // Cooldown expires cleanly
++        assertFalse(DirectLlmClient.isKeyModelCoolingDown("sk-test-12345678", "model-a", now + 16_000L))
++    }
++
++    @Test
++    fun parseOpenAiResponse_supportsArrayContentAndReasoningField() {
++        val arrJson = """
++            {
++              "choices": [{
++                "message": {
++                  "content": [
++                    {"type": "text", "text": "{\"reply\":\"Done\",\"action\":\"home\",\"done\":true}"}
++                  ]
++                }
++              }]
++            }
++        """.trimIndent()
++        val parsedArr = DirectLlmClient.parseOpenAiResponse(arrJson)
++        assertTrue(parsedArr.contains("\"action\":\"home\""))
++
++        val reasoningJson = """
++            {
++              "choices": [{
++                "message": {
++                  "content": "",
++                  "reasoning": "Thinking... {\"reply\":\"Back\",\"action\":\"back\",\"done\":true}"
++                }
++              }]
++            }
++        """.trimIndent()
++        val parsedReasoning = DirectLlmClient.parseOpenAiResponse(reasoningJson)
++        assertNotNull(parsedReasoning)
++        assertTrue(parsedReasoning.contains("\"action\":\"back\""))
++    }
++
++    @Test
++    fun silenceThresholdsAndRpmPacing_matchResponsiveDefaults() {
++        assertEquals(2000L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
++        assertEquals(2000L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
++        assertEquals(1800L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
++        assertEquals(1200L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
++        assertEquals(1500L, UnifiedAgentBrain.MIN_LLM_CALL_GAP_MS)
++    }
++}

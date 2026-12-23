@@ -58,11 +58,11 @@ class V650RealRoutingAndMicTest {
 
     @Test
     fun speechRecognizer_hasPatientSilenceThresholdsForMultiClauseCommands() {
-        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 3000L)
-        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 3000L)
-        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 3000L)
-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
-        assertEquals(3500L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
+        assertTrue(NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS >= 1800L)
+        assertTrue(NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS >= 1800L)
+        assertTrue(NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS >= 1500L)
+        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("en-US"))
+        assertEquals(2000L, NativeSpeechRecognizerManager.resolveSilenceLengthMs("fa-IR"))
     }
 
     @Test

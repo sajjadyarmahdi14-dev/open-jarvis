@@ -37,6 +37,8 @@ object UnifiedAgentBrain {
     const val MAX_INDEXED_NODES = 42
     const val MIN_NODES_SKIP_VISION = 6
     const val MAX_HISTORY_LINES = 3
+    const val MIN_LLM_CALL_GAP_MS = 1500L
+    const val COMPOUND_SETTLE_DELAY_MS = 550L
 
     private val CAMERA_PKG_HINTS = listOf(
         "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
@@ -442,6 +444,146 @@ object UnifiedAgentBrain {
             if (res != null) return res
         }
         return null
+    }
+
+
+    /**
+     * Zero-token universal compound step sequence (v6.9.0).
+     */
+    sealed class CompoundStep {
+        data class OpenApp(val appName: String) : CompoundStep()
+        data class TapLabel(val label: String, val isSwipeFallback: Boolean = false) : CompoundStep()
+        data class Fast(val action: FastAction) : CompoundStep()
+    }
+
+    /**
+     * Splits compound EN/FA commands on `then` / `and` / `و` / `بعد` (preserving `type <text> and enter`
+     * as a single atomic step!) and extracts all leading zero-token steps.
+     * Returns `(steps, remainingAiGoal)` where `remainingAiGoal` is null if 100% handled locally.
+     */
+    fun parseZeroTokenCompoundSteps(rawCommand: String): Pair<List<CompoundStep>, String?> {
+        var clean = rawCommand.trim()
+            .replace(Regex("""[?!.,،؟]+$"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (clean.isBlank()) return emptyList<CompoundStep>() to null
+        clean = clean.replace(Regex("""^(?:hey\s+|ok\s+|hi\s+)?(?:jarvis|جارویس)\s+""", RegexOption.IGNORE_CASE), "").trim()
+        clean = clean.replace(Regex("""^please\s+""", RegexOption.IGNORE_CASE), "").trim()
+        if (clean.isBlank()) return emptyList<CompoundStep>() to null
+
+        // Protect "and enter/search/send/submit" inside type clauses before splitting
+        val protected = clean
+            .replace(Regex("""\s+and\s+(enter|search|send|submit)\b""", RegexOption.IGNORE_CASE), " __TYPE_SUBMIT__ $1")
+            .replace(Regex("""\s+و\s+(بزن|اینتر|سرچ|جستجو|ارسال)\b"""), " __TYPE_SUBMIT_FA__ $1")
+
+        val rawClauses = protected.split(Regex("""\s+(?:and\s+then|then|and|بعد\s+از\s+آن|بعد|سپس|و)\s+""", RegexOption.IGNORE_CASE))
+            .map {
+                it.replace(" __TYPE_SUBMIT__ ", " and ")
+                    .replace(" __TYPE_SUBMIT_FA__ ", " و ")
+                    .trim()
+            }
+            .filter { it.isNotBlank() }
+
+        if (rawClauses.size < 2) return emptyList<CompoundStep>() to clean
+
+        val steps = mutableListOf<CompoundStep>()
+        var splitIdx = rawClauses.size
+        for ((idx, clause) in rawClauses.withIndex()) {
+            val step = parseSingleCompoundClause(clause)
+            if (step != null) {
+                steps.add(step)
+            } else {
+                splitIdx = idx
+                break
+            }
+        }
+        val remaining = if (splitIdx < rawClauses.size) {
+            rawClauses.subList(splitIdx, rawClauses.size).joinToString(" and ").trim().ifBlank { null }
+        } else {
+            null
+        }
+        return steps to remaining
+    }
+
+    private fun parseSingleCompoundClause(clause: String): CompoundStep? {
+        val c = clause.trim()
+        if (c.isBlank()) return null
+
+        // 1. Pure app launch ("open telegram", "تلگرام رو باز کن")
+        parsePureAppLaunchTarget(c)?.let { return CompoundStep.OpenApp(it) }
+
+        // 2. Fast in-app action ("scroll down", "type hello and enter", "like the video")
+        parseFastInAppAction(c)?.let { return CompoundStep.Fast(it) }
+
+        // 3. Tab/label tap or "swipe to <label>" ("swipe to Personal", "go to Videos", "tap Settings")
+        val swipeTo = Regex("""^(?:swipe|scroll|switch)\s+(?:to|over\s+to)\s+(?:the\s+)?(.+?)(?:\s+tab)?$""", RegexOption.IGNORE_CASE).find(c)
+        if (swipeTo != null) {
+            val label = swipeTo.groupValues[1].trim()
+            if (label.isNotBlank() && label.length <= 28) {
+                return CompoundStep.TapLabel(label, isSwipeFallback = true)
+            }
+        }
+        val tapLabel = Regex("""^(?:tap|click|press|select|go\s+to)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+(?:tab|button|icon))?$""", RegexOption.IGNORE_CASE).find(c)
+        if (tapLabel != null) {
+            val label = tapLabel.groupValues[1].trim()
+            if (label.isNotBlank() && label.length <= 28) {
+                return CompoundStep.TapLabel(label, isSwipeFallback = false)
+            }
+        }
+        val faGoTo = Regex("""^(?:برو\s+به|روی|سوایپ\s+به)\s+(.+?)(?:\s+بزن)?$""").find(c)
+        if (faGoTo != null) {
+            val label = faGoTo.groupValues[1].trim()
+            if (label.isNotBlank() && label.length <= 28) {
+                return CompoundStep.TapLabel(label, isSwipeFallback = true)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Executes a sequential list of zero-token compound steps cleanly (no LLM, no screenshot).
+     */
+    suspend fun executeZeroTokenCompoundSteps(
+        context: Context,
+        steps: List<CompoundStep>
+    ): Pair<Boolean, String> {
+        var lastLabel = ""
+        for ((idx, step) in steps.withIndex()) {
+            val (ok, label) = when (step) {
+                is CompoundStep.OpenApp -> {
+                    glideStickerToVisibleLabelOrFallback(context, step.appName, "Opening ${step.appName}")
+                    val opened = if (step.appName.equals("Camera", ignoreCase = true)) {
+                        DeviceController.openCamera(context); true
+                    } else {
+                        AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(context, step.appName))
+                    }
+                    opened to "Opened ${step.appName}"
+                }
+                is CompoundStep.TapLabel -> {
+                    val acc = JarvisAccessibilityService.instance
+                    if (acc == null) {
+                        false to "Accessibility off"
+                    } else {
+                        val tapped = findAndTapLabelNode(context, acc, step.label)
+                        if (tapped) {
+                            true to "Opened ${step.label}"
+                        } else if (step.isSwipeFallback) {
+                            StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.SCROLLING, "Swiping to ${step.label}")
+                            acc.swipe("left") to "Swiped to ${step.label}"
+                        } else {
+                            false to "Couldn't find ${step.label}"
+                        }
+                    }
+                }
+                is CompoundStep.Fast -> executeFastInAppAction(context, step.action)
+            }
+            if (!ok) return false to label
+            lastLabel = label
+            if (idx < steps.lastIndex) {
+                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 260L)
+            }
+        }
+        return true to lastLabel.ifBlank { "Done!" }
     }
 
     fun estimateTokens(text: String): Int = ((text.length + 3) / 4).coerceAtLeast(1)
@@ -1250,6 +1392,7 @@ object UnifiedAgentBrain {
         var consecutiveFailures = 0
         var step = 0
         var activeGoal = goal
+        var lastLlmCallStartMs = 0L
 
         // 0-token pre-step: if goal is "open <app> and <rest>", launch <app> immediately first
         val lead = splitLeadingAppLaunchGoal(goal)
@@ -1330,8 +1473,18 @@ object UnifiedAgentBrain {
 
                 var succeededOnKey = false
                 for (tryModel in modelQueue) {
+                    if (DirectLlmClient.isKeyModelCoolingDown(candidateCfg.apiKey, tryModel)) {
+                        continue
+                    }
+                    // RPM-safe pacing between consecutive cloud LLM calls
+                    val nowBeforeCall = System.currentTimeMillis()
+                    val gap = MIN_LLM_CALL_GAP_MS - (nowBeforeCall - lastLlmCallStartMs)
+                    if (lastLlmCallStartMs > 0L && gap > 0L) {
+                        delay(gap)
+                    }
+                    lastLlmCallStartMs = System.currentTimeMillis()
                     val tryCfg = candidateCfg.copy(model = tryModel)
-                    val startMs = System.currentTimeMillis()
+                    val startMs = lastLlmCallStartMs
                     val r = kotlinx.coroutines.withTimeoutOrNull(PER_STEP_TIMEOUT_MS) {
                         DirectLlmClient.completeVisionJson(
                             prompt = prompt,
@@ -1360,7 +1513,10 @@ object UnifiedAgentBrain {
                         allNetworkDrop = false
                     }
                     if (kind == DirectLlmClient.PoolErrorKind.RATE_LIMIT_429) {
-                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Switching key")
+                        val cdMs = if (r.retryAfterMs > 0L) r.retryAfterMs else DirectLlmClient.DEFAULT_MODEL_COOLDOWN_MS
+                        DirectLlmClient.recordKeyModelCooldown(candidateCfg.apiKey, tryModel, cdMs)
+                        StickerPilotOverlay.setState(context, StickerPilotOverlay.BuddyState.THINKING, "429 -> Trying next model")
+                        continue
                     }
                     if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
                         continue

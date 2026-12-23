@@ -1,29 +1,20 @@
-# OpenJarvis v6.8.0 — Fix "No reply from AI" & Universal Zero-Token Actions
+# OpenJarvis v6.9.0 — Rate-Limit Protection, Zero-Token Compound Chaining & Faster Voice
 
-- **Branch**: `feat/v6.8.0-fix-noreply-and-zero-token-actions`
-- **Base commit**: `6f73c759` (`v6.7.1`, 193/193 Green)
-- **Head commit**: `56baf3c4` (`versionCode = 72`, `versionName = "6.8.0"`)
+- **Branch**: `feat/v6.9.0-rate-limit-and-speed`
+- **Base commit**: `56baf3c4` (`v6.8.0`)
+- **Head commit**: `545d428d` (`versionCode = 73`, `versionName = "6.9.0"`)
 - **Do NOT push automatically** — apply locally or via `git apply`.
 
 ## Apply
 ```bash
-git checkout 6f73c759
-git checkout -b feat/v6.8.0-fix-noreply-and-zero-token-actions
-git apply OpenJarvis-v6.8.0-FixNoReplyAndFastActions.patch
+git checkout 56baf3c4
+git checkout -b feat/v6.9.0-rate-limit-and-speed
+git apply OpenJarvis-v6.9.0-RateLimitAndSpeed.patch
 ```
 
 ## Included Fixes
-1. **Kills "No reply from AI"**:
-   - Raised `UnifiedAgentBrain.AGENT_MAX_OUTPUT_TOKENS` from `150` to `384`.
-   - `DirectLlmClient.executeVisionRequest` now passes `config.maxTokens.coerceAtLeast(320)` instead of hardcoding `300`.
-   - Added `thinkingConfig: { thinkingBudget: 0 }` for Gemini 2.5 / thinking models and `reasoning: { max_tokens: 0, exclude: true }` for OpenRouter / reasoning models.
-   - Added blank-response diagnostics (`finishReason`/`finish_reason` + raw body snippet) and safe fallback extraction for `reasoning_content` JSON & `thought: true` parts when primary content is empty.
-2. **Universal zero-token in-app action fast-path (`0.1s`, `0` tokens, no screenshot)**:
-   - `UnifiedAgentBrain.parseFastInAppAction` + `executeFastInAppAction` (EN + FA): `scroll down/up/left/right`, `swipe down/up/left/right`, `go back`/`back`, `go home`/`home`, `type <text>` / `type <text> and enter`, `press enter`/`search`/`submit`, `like`/`like the video` (node click with Reels/TikTok/Shorts center double-tap fallback).
-   - Complex multi-step commands still route cleanly to `UnifiedAgentBrain`.
-3. **Any-screen instant app launch**:
-   - Added `AppLauncher.ensureIndexWarmedAsync(context)` (warms `PackageManager` launchable-apps index in background).
-   - Added `AppLauncher.isLaunchSuccessJson(json)` fixing the `.isNotBlank()` bug where `{"success": false, ...}` returned truthy.
-4. **Tests**:
-   - Updated `V670ContextAndTokenSaverTest.kt:90` (`150` -> `384`).
-   - Added `V680NoReplyAndFastActionsTest.kt`.
+1. **Stops 429 rate-limit storms**: `MIN_LLM_CALL_GAP_MS = 1500L` pacing between consecutive cloud LLM calls, HTTP `Retry-After` parsing (`parseRetryAfterMs`), and per-`(key, model)` cooldown (`15s` default) so sibling healthy models on the same key stay usable.
+2. **Kills `"No reply from AI"`**: automatic clean retry WITHOUT optional `thinkingConfig`/`reasoning` flags on `400`/`422` or blank output; `parseOpenAiResponse` now extracts from string `content`, array-of-parts `content`, `reasoning_content`, and `reasoning`.
+3. **Zero-token universal compound chaining**: `parseZeroTokenCompoundSteps` + `executeZeroTokenCompoundSteps` runs `"open Telegram and swipe to Personal"`, `"open Chrome and type hello and enter"`, `"open Instagram and scroll down"`, etc. locally in `<1s` and 0 tokens, handing only remaining AI clauses to `UnifiedAgentBrain`.
+4. **Snappier voice response**: tightened silence thresholds to `2000L` / `2000L` / `1800L` / `1200L` (updated `UltimateV400Test.kt`, `V600RedesignTest.kt`, and `V650RealRoutingAndMicTest.kt`).
+5. **New tests**: `V690RateLimitAndSpeedTest.kt`.

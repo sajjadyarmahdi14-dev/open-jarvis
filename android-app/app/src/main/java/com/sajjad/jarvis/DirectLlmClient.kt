@@ -91,8 +91,55 @@ object DirectLlmClient {
         val provider: String = "",
         val model: String = "",
         val httpCode: Int = 0,
-        val errorMessage: String? = null
+        val errorMessage: String? = null,
+        val retryAfterMs: Long = 0L
     )
+
+    const val DEFAULT_MODEL_COOLDOWN_MS = 15_000L
+    private val keyModelCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun keyModelCooldownKey(apiKey: String, model: String): String {
+        val keyHint = apiKey.trim().takeLast(8)
+        return "${keyHint}::${model.trim().lowercase(Locale.ROOT)}"
+    }
+
+    /**
+     * Parses HTTP Retry-After header (integer seconds) clamped to 1s..60s.
+     * Falls back to DEFAULT_MODEL_COOLDOWN_MS (15s) when absent or unparseable.
+     */
+    fun parseRetryAfterMs(headerValue: String?): Long {
+        val secs = headerValue?.trim()?.toLongOrNull()
+        return if (secs != null && secs > 0L) (secs * 1000L).coerceIn(1_000L, 60_000L) else DEFAULT_MODEL_COOLDOWN_MS
+    }
+
+    fun recordKeyModelCooldown(
+        apiKey: String,
+        model: String,
+        cooldownMs: Long = DEFAULT_MODEL_COOLDOWN_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (apiKey.isBlank() || model.isBlank()) return
+        keyModelCooldowns[keyModelCooldownKey(apiKey, model)] = nowMs + cooldownMs.coerceIn(1_000L, 120_000L)
+    }
+
+    fun isKeyModelCoolingDown(
+        apiKey: String,
+        model: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (apiKey.isBlank() || model.isBlank()) return false
+        val key = keyModelCooldownKey(apiKey, model)
+        val until = keyModelCooldowns[key] ?: return false
+        if (nowMs >= until) {
+            keyModelCooldowns.remove(key)
+            return false
+        }
+        return true
+    }
+
+    fun clearKeyModelCooldowns() {
+        keyModelCooldowns.clear()
+    }
 
     /**
      * Cancels any in-flight BYOK LLM request immediately (used by instant Barge-In).
@@ -346,11 +393,27 @@ object DirectLlmClient {
         val choices = root.optJSONArray("choices") ?: return ""
         if (choices.length() == 0) return ""
         val msg = choices.optJSONObject(0)?.optJSONObject("message") ?: return ""
-        val content = msg.optString("content", "")
-        val clean = stripThinkingTags(content)
+
+        // Support BOTH string content AND array-of-parts content ([{type:"text", text:"..."}])
+        val rawContent = when (val c = msg.opt("content")) {
+            is String -> c
+            is JSONArray -> {
+                val sb = StringBuilder()
+                for (i in 0 until c.length()) {
+                    val part = c.optJSONObject(i) ?: continue
+                    val t = part.optString("text", "")
+                    if (t.isNotBlank()) sb.append(t)
+                }
+                sb.toString()
+            }
+            else -> ""
+        }
+        val clean = stripThinkingTags(rawContent)
         if (clean.isNotBlank()) return clean
-        // Fallback only if model put JSON/reply inside reasoning_content and left content empty
+
+        // Fallback to reasoning_content or reasoning if content is completely blank
         val reasoning = msg.optString("reasoning_content", "")
+            .ifBlank { msg.optString("reasoning", "") }
         if (reasoning.isNotBlank()) {
             val jsonMatch = Regex("\\{[\\s\\S]*\"action\"[\\s\\S]*\\}").find(reasoning)?.value
             if (!jsonMatch.isNullOrBlank()) return jsonMatch.trim()
@@ -952,15 +1015,21 @@ object DirectLlmClient {
         screenshotBase64Jpeg: String?,
         provider: String,
         cleanKey: String,
-        config: LlmConfig
+        config: LlmConfig,
+        includeThinkingFlags: Boolean = true
     ): LlmResult {
+        val usedOptionalFlag = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
+            includeThinkingFlags && shouldDisableGeminiThinking(config.model)
+        } else {
+            includeThinkingFlags && (provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(config.model))
+        }
         val request: Request = if (provider == PROVIDER_GOOGLE_AI_STUDIO) {
             val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
             val payload = buildGoogleVisionPayload(
                 prompt = prompt,
                 screenshotBase64Jpeg = screenshotBase64Jpeg,
                 maxOutputTokens = config.maxTokens.coerceAtLeast(320),
-                disableThinking = shouldDisableGeminiThinking(model)
+                disableThinking = usedOptionalFlag
             )
             Request.Builder()
                 .url("$GOOGLE_BASE_URL/models/$model:generateContent")
@@ -985,7 +1054,7 @@ object DirectLlmClient {
                 prompt = prompt,
                 screenshotBase64Jpeg = screenshotBase64Jpeg,
                 maxTokens = config.maxTokens.coerceAtLeast(320),
-                disableReasoning = provider == PROVIDER_OPENROUTER || shouldDisableOpenAiReasoning(model)
+                disableReasoning = usedOptionalFlag
             )
             val b = Request.Builder()
                 .url(url)
@@ -1001,21 +1070,27 @@ object DirectLlmClient {
 
         val call = httpClient.newCall(request)
         activeCallRef.set(call)
-        return try {
+        val rawResult = try {
             call.execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    val retryAfterMs = if (resp.code == 429) {
+                        val ms = parseRetryAfterMs(resp.header("Retry-After"))
+                        recordKeyModelCooldown(cleanKey, config.model, ms)
+                        ms
+                    } else 0L
                     val errMsg = formatHttpError(resp.code, body, provider)
                     logWarn("completeVisionJson HTTP ${resp.code} ($provider/${config.model}): ${body.take(200)}")
-                    return LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = errMsg)
-                }
-                val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
-                if (text.isBlank()) {
-                    val diag = extractBlankResponseDiagnostics(body, provider)
-                    logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
-                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
+                    LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = errMsg, retryAfterMs = retryAfterMs)
                 } else {
-                    LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
+                    val text = if (provider == PROVIDER_GOOGLE_AI_STUDIO) parseGoogleResponse(body) else parseOpenAiResponse(body)
+                    if (text.isBlank()) {
+                        val diag = extractBlankResponseDiagnostics(body, provider)
+                        logWarn("completeVisionJson empty body ($provider/${config.model}, HTTP ${resp.code}): $diag")
+                        LlmResult(false, provider = provider, model = config.model, httpCode = resp.code, errorMessage = "Planner returned empty output ($diag).")
+                    } else {
+                        LlmResult(true, text = text, provider = provider, model = config.model, httpCode = resp.code)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -1027,6 +1102,15 @@ object DirectLlmClient {
         } finally {
             activeCallRef.compareAndSet(call, null)
         }
+
+        // Clean retry WITHOUT optional thinkingConfig/reasoning flags if provider rejected (400/422) or returned empty output
+        val shouldRetryWithoutFlags = !rawResult.ok && usedOptionalFlag &&
+            (rawResult.httpCode == 400 || rawResult.httpCode == 422 || rawResult.errorMessage?.contains("empty output") == true)
+        if (shouldRetryWithoutFlags) {
+            logWarn("Retrying $provider/${config.model} cleanly WITHOUT thinking/reasoning flags...")
+            return executeVisionRequest(prompt, screenshotBase64Jpeg, provider, cleanKey, config, includeThinkingFlags = false)
+        }
+        return rawResult
     }
 
     private fun buildGoogleRequest(
