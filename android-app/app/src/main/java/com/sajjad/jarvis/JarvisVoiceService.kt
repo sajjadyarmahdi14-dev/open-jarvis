@@ -3757,6 +3757,39 @@ class JarvisVoiceService : Service() {
         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
 
+        // v8.2.0 Zero-token standalone "send it" / "بفرست" fast-path: submit immediately without LLM round-trip
+        if (UnifiedAgentBrain.isStandaloneSendCommand(resolvedClean)) {
+            activeTurnJob?.cancel()
+            val sendJob = scope.launch(Dispatchers.IO) {
+                isProcessingUserTurn.set(true)
+                isCommandInFlight.set(true)
+                isProcessing = true
+                try {
+                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance)
+                    val msg = if (sent) {
+                        if (isFa) "ارسال شد." else "Sent."
+                    } else {
+                        if (isFa) "ارسال نشد." else "Typed, couldn't press Send"
+                    }
+                    DynamicIslandOverlay.show(
+                        applicationContext,
+                        if (sent) DynamicIslandOverlay.IslandState.IDLE else DynamicIslandOverlay.IslandState.ERROR,
+                        if (sent) "" else msg,
+                        isFa
+                    )
+                    broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = if (sent) "idle" else "speaking")
+                    if (!sent) enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
+                } finally {
+                    isProcessingUserTurn.set(false)
+                    isCommandInFlight.set(false)
+                    isProcessing = false
+                    proVoiceEngine?.notifyProcessing(false)
+                }
+            }
+            activeTurnJob = sendJob
+            return
+        }
+
         // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
         val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(resolvedClean)
         if (pureAppTarget != null) {
@@ -3893,12 +3926,6 @@ class JarvisVoiceService : Service() {
             isCommandInFlight.set(true)
             isProcessing = true
             try {
-                DynamicIslandOverlay.show(
-                    applicationContext,
-                    DynamicIslandOverlay.IslandState.WORKING,
-                    if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
-                    isFa
-                )
                 withTimeout(60_000L) {
                     UnifiedAgentBrain.runAutonomousGoalLoop(
                         context = applicationContext,

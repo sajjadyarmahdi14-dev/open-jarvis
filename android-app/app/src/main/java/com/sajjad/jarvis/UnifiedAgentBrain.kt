@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
     ): String = buildString {
         val pkg = currentPackage.ifBlank { lastPackage }
         val appName = friendlyAppLabel(pkg)
-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. For routine UI actions (open/scroll/swipe/tap/type/back/home), return reply:\"\" (no narration). Only reply for sent msg/email/post, saved memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
+        append("Android UI agent. ONE JSON action. STAY in CURRENT app. Only switch mode/tab when asked. UI items have @x,y; pass x,y for icons/stories/ordinals. Check screen FIRST: if text already in field, submit; if goal done, done:true. Routine UI actions return reply:\"\" (no narration). Only reply for sent msg/email/post, memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
@@ -1363,7 +1363,12 @@ object UnifiedAgentBrain {
             append(stepHistory.takeLast(MAX_HISTORY_LINES).joinToString(" | "))
             append("\n")
         }
-        val compactScreen = compressScreenTree(screenJson)
+        val liveCoords = if (screenJson.isNotBlank() && !screenJson.contains("@")) {
+            JarvisAccessibilityService.instance?.captureCompactScreenElements(MAX_INDEXED_NODES).orEmpty()
+        } else {
+            ""
+        }
+        val compactScreen = liveCoords.ifBlank { compressScreenTree(screenJson) }
         if (compactScreen.isNotBlank()) {
             append("UI: $compactScreen\n")
         }
@@ -1786,6 +1791,135 @@ object UnifiedAgentBrain {
         return null
     }
 
+    data class ScreenItem(
+        val label: String,
+        val cx: Int,
+        val cy: Int,
+        val isClickable: Boolean = true
+    )
+
+    /**
+     * Pure-JVM row-aligned Send button coordinate calculation (v8.2.0).
+     * Always aligns Y with inputRect.centerY() so Send is hit whether keyboard is open OR closed.
+     */
+    fun computeSendButtonPoint(
+        inputLeft: Int,
+        inputTop: Int,
+        inputRight: Int,
+        inputBottom: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        isRtl: Boolean = false
+    ): Pair<Float, Float> {
+        val sw = screenWidth.coerceAtLeast(100)
+        val sh = screenHeight.coerceAtLeast(100)
+        val cy = ((inputTop + inputBottom) / 2f).coerceIn(1f, (sh - 1).toFloat())
+        val margin = (sw * 0.08f).coerceIn(36f, 110f)
+        val cx = if (isRtl) {
+            (inputLeft - margin * 0.5f).coerceIn(margin * 0.4f, sw * 0.25f)
+        } else {
+            val beside = inputRight + margin * 0.65f
+            if (beside < sw - 12f) beside else (sw - margin)
+        }.coerceIn(1f, (sw - 1).toFloat())
+        return cx to cy
+    }
+
+    /**
+     * Pure-JVM ordinal selector across visible row/list items (EN & FA).
+     * Handles "first", "second", "third", "last", "1st", "2nd", "3rd", "from left/right", "اولی", "دومی", "سومی".
+     */
+    fun resolveOrdinalElement(query: String, items: List<ScreenItem>): ScreenItem? {
+        if (items.isEmpty()) return null
+        val q = query.trim().lowercase(Locale.ROOT)
+        val fromRight = q.contains("from right") || q.contains("از راست")
+        val sorted = if (fromRight) items.sortedByDescending { it.cx } else items.sortedWith(compareBy({ it.cy / 80 }, { it.cx }))
+        val idx = when {
+            q.contains("last") || q.contains("آخری") || q.contains("آخر") -> sorted.lastIndex
+            q.contains("first") || q.contains("1st") || q.contains("اولی") || q.contains("اول") -> 0
+            q.contains("second") || q.contains("2nd") || q.contains("دومی") || q.contains("دوم") -> 1
+            q.contains("third") || q.contains("3rd") || q.contains("سومی") || q.contains("سوم") -> 2
+            q.contains("fourth") || q.contains("4th") || q.contains("چهارمی") -> 3
+            else -> return null
+        }
+        return sorted.getOrNull(idx)
+    }
+
+    private fun levenshteinDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        val prev = IntArray(b.length + 1) { it }
+        val cur = IntArray(b.length + 1)
+        for (i in a.indices) {
+            cur[0] = i + 1
+            for (j in b.indices) {
+                val cost = if (a[i] == b[j]) 0 else 1
+                cur[j + 1] = minOf(cur[j] + 1, prev[j + 1] + 1, prev[j] + cost)
+            }
+            System.arraycopy(cur, 0, prev, 0, prev.size)
+        }
+        return prev[b.length]
+    }
+
+    private fun phoneticSkeleton(s: String): String {
+        return s.lowercase(Locale.ROOT)
+            .replace(Regex("""[^a-z0-9؀-ۿ]+"""), "")
+            .replace(Regex("""[aeiou]"""), "")
+            .replace("ph", "f")
+            .replace("c", "k")
+            .replace("w", "v")
+    }
+
+    /**
+     * Pure-JVM fuzzy matcher for visible on-screen items before falling back to Search.
+     */
+    fun fuzzyMatchVisibleItem(query: String, items: List<ScreenItem>, minScore: Double = 0.45): ScreenItem? {
+        val cleanQ = query.trim().lowercase(Locale.ROOT)
+        if (cleanQ.length < 2 || items.isEmpty()) return null
+        val qTokens = cleanQ.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
+        val qSkel = phoneticSkeleton(cleanQ)
+        var best: ScreenItem? = null
+        var bestScore = 0.0
+        for (item in items) {
+            val lbl = item.label.trim().lowercase(Locale.ROOT)
+            if (lbl.isEmpty()) continue
+            if (lbl == cleanQ || lbl.contains(cleanQ)) return item
+            val maxLen = maxOf(cleanQ.length, lbl.length).coerceAtLeast(1)
+            val levScore = 1.0 - (levenshteinDistance(cleanQ, lbl).toDouble() / maxLen)
+            val lTokens = lbl.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
+            val tokScore = if (qTokens.isNotEmpty() && lTokens.isNotEmpty()) {
+                qTokens.intersect(lTokens).size.toDouble() / maxOf(qTokens.size, lTokens.size)
+            } else 0.0
+            val lSkel = phoneticSkeleton(lbl)
+            val skelMax = maxOf(qSkel.length, lSkel.length).coerceAtLeast(1)
+            val skelScore = if (qSkel.isNotEmpty() && lSkel.isNotEmpty()) {
+                1.0 - (levenshteinDistance(qSkel, lSkel).toDouble() / skelMax)
+            } else 0.0
+            val score = maxOf(levScore, tokScore * 0.95, skelScore * 0.9)
+            if (score > bestScore) {
+                bestScore = score
+                best = item
+            }
+        }
+        return if (bestScore >= minScore) best else null
+    }
+
+    /**
+     * Zero-token standalone "send it" / "send" / "press send" / "بفرست" / "ارسال کن" matcher.
+     */
+    fun isStandaloneSendCommand(rawText: String): Boolean {
+        val norm = rawText.trim().lowercase(Locale.ROOT)
+            .replace(Regex("""^(?:hey\s+)?jarvis[,:\s]+"""), "")
+            .replace(Regex("""[,:\s]+jarvis[.!?]*$"""), "")
+            .replace(Regex("""^(?:هی\s+)?جارویس[،,:\s]+"""), "")
+            .replace(Regex("""[.!?،؟]+$"""), "")
+            .trim()
+        return norm in setOf(
+            "send", "send it", "press send", "hit send", "tap send", "submit", "submit it",
+            "بفرست", "بفرستش", "ارسال", "ارسال کن", "دکمه ارسال"
+        )
+    }
+
     val SILENT_UI_ACTIONS = setOf(
         "open_app", "open_camera", "switch_camera", "take_photo",
         "tap", "tap_label", "long_press", "double_tap",
@@ -1840,7 +1974,8 @@ object UnifiedAgentBrain {
         "send", "submit", "search", "go", "done", "post", "reply", "ارسال", "جستجو", "ثبت", "پست"
     )
     val SUBMIT_VIEW_ID_KEYWORDS = listOf(
-        "btn_send", "send_button", "send_btn", "send", "submit", "search_go_btn", "search", "action_send", "post"
+        "btn_send", "send_button", "send_btn", "chat_send", "compose_send", "message_send",
+        "send", "submit", "search_go_btn", "search", "action_send", "post"
     )
 
     /**
@@ -1885,6 +2020,7 @@ object UnifiedAgentBrain {
         preTextHint: String = ""
     ): Boolean {
         if (acc == null) return false
+        val inputRect = acc.getActiveInputBounds()
         val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
         val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
 
@@ -1895,16 +2031,19 @@ object UnifiedAgentBrain {
             return verifySubmitSucceeded(preText, postText, preSig, postSig)
         }
 
-        // Strategy A: IME Enter
+        // Strategy A: IME Enter (API 30+)
         if (acc.performPressEnter() && checkVerified()) return true
 
-        // Strategy B: Node matching text / contentDescription / viewIdResourceName
-        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS) && checkVerified()) return true
+        // Strategy B: Node matching text / contentDescription / viewIdResourceName OR same-row icon
+        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS, inputRect) && checkVerified()) return true
 
-        // Strategy C: Bottom-right action tap fallback
-        if (acc.tapBottomRightActionArea(0.92f) && checkVerified()) return true
+        // Strategy C1: Row-aligned right-edge tap directly at inputRect.centerY()
+        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = false) && checkVerified()) return true
 
-        // Strategy D: Final re-check in case UI settled slowly
+        // Strategy C2: Row-aligned left-edge tap once for RTL layouts
+        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = true) && checkVerified()) return true
+
+        // Strategy D: Final settle re-check
         return checkVerified()
     }
 

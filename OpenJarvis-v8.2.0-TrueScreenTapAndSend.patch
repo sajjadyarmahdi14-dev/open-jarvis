@@ -1,0 +1,588 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 4bb9338e..a6daed94 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 78
+-        versionName = "8.1.0"
++        versionCode = 79
++        versionName = "8.2.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index 7f877304..c3c45622 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -771,11 +771,14 @@ class JarvisAccessibilityService : AccessibilityService() {
+     }
+ 
+     fun tapAtCoordinates(x: Float, y: Float): Boolean {
+-        val path = Path().apply { moveTo(x, y) }
+-        val stroke = GestureDescription.StrokeDescription(path, 0, 100)
++        val (sw, sh) = getScreenDimensions()
++        val cx = x.coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
++        val cy = y.coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
++        val path = Path().apply { moveTo(cx, cy) }
++        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+         val gesture = GestureDescription.Builder().addStroke(stroke).build()
+         val dispatched = dispatchGesture(gesture, null, null)
+-        Log.i(TAG, "tapAtCoordinates ($x, $y) dispatched=$dispatched")
++        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched")
+         return dispatched
+     }
+ 
+@@ -1733,30 +1736,84 @@ class JarvisAccessibilityService : AccessibilityService() {
+      * Strategy B (v8.0.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
+      * matching text, contentDescription, or viewIdResourceName (walking up to 4 clickable parents).
+      */
++    /**
++     * Finds the active input box: prefers focused editable node, otherwise falls back
++     * to any visible non-empty EditText (works even when the keyboard was dismissed!).
++     */
++    fun findActiveInputNode(): AccessibilityNodeInfo? {
++        val root = rootInActiveWindow ?: return null
++        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
++        if (focused != null && focused.isEditable && focused.isVisibleToUser) return focused
++        var nonEmptyFallback: AccessibilityNodeInfo? = null
++        var anyEditable: AccessibilityNodeInfo? = null
++        fun walk(n: AccessibilityNodeInfo?) {
++            if (n == null) return
++            if (n.isEditable && n.isVisibleToUser) {
++                if (anyEditable == null) anyEditable = n
++                if (!n.text.isNullOrBlank()) nonEmptyFallback = n
++            }
++            for (i in 0 until n.childCount) walk(n.getChild(i))
++        }
++        walk(root)
++        return nonEmptyFallback ?: anyEditable
++    }
++
++    fun getActiveInputBounds(): Rect? {
++        val n = findActiveInputNode() ?: return null
++        val r = Rect()
++        n.getBoundsInScreen(r)
++        return if (r.width() > 0 && r.height() > 0) r else null
++    }
++
++    /**
++     * Strategy B (v8.2.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
++     * matching text, contentDescription, viewIdResourceName, OR a small clickable icon sitting
++     * in the same horizontal row directly beside the active input box (even with no label!).
++     */
+     fun findAndClickSubmitNode(
+         labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
+-        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
++        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS,
++        inputRectHint: Rect? = null
+     ): Boolean {
+         val root = rootInActiveWindow ?: return false
+-        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return false
+-        var cur: AccessibilityNodeInfo? = target
+-        var hops = 0
+-        while (cur != null && hops < 4) {
+-            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+-                return true
+-            }
+-            cur = cur.parent
+-            hops++
+-        }
++        val inputRect = inputRectHint ?: getActiveInputBounds()
++        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
++            ?: if (inputRect != null) findSameRowSendIcon(root, inputRect) else null
++            ?: return false
++        if (clickNodeOrParent(target)) return true
+         val rect = Rect()
+         target.getBoundsInScreen(rect)
+-        return if (!rect.isEmpty) {
++        return if (rect.width() > 0 && rect.height() > 0) {
+             tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+         } else {
+             false
+         }
+     }
+ 
++    private fun findSameRowSendIcon(root: AccessibilityNodeInfo, inputRect: Rect): AccessibilityNodeInfo? {
++        val (sw, _) = getScreenDimensions()
++        val rowTol = (inputRect.height().coerceAtLeast(48)) * 1.1f
++        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
++        fun walk(n: AccessibilityNodeInfo?) {
++            if (n == null) return
++            if (n.isVisibleToUser && !n.isEditable && (n.isClickable || n.isFocusable)) {
++                val r = Rect()
++                n.getBoundsInScreen(r)
++                val w = r.width()
++                val h = r.height()
++                if (w in 28..(sw / 3) && h in 28..(inputRect.height() * 2 + 40)) {
++                    val dy = kotlin.math.abs(r.centerY() - inputRect.centerY())
++                    if (dy <= rowTol && r.centerX() >= inputRect.right - 20) {
++                        candidates.add(n to r.centerX())
++                    }
++                }
++            }
++            for (i in 0 until n.childCount) walk(n.getChild(i))
++        }
++        walk(root)
++        return candidates.maxByOrNull { it.second }?.first
++    }
++
+     private fun findSubmitNodeRecursive(
+         node: AccessibilityNodeInfo?,
+         labelKeywords: List<String>,
+@@ -1779,15 +1836,76 @@ class JarvisAccessibilityService : AccessibilityService() {
+     }
+ 
+     /**
+-     * Strategy C (v8.0.0): Bottom-right keyboard/compose action tap fallback (~92% width).
++     * Strategy C (v8.2.0): Row-aligned Send button tap at inputRect.centerY() (works when
++     * keyboard is BOTH open and closed, with RTL left-edge support).
+      */
+-    fun tapBottomRightActionArea(yFraction: Float = 0.92f): Boolean {
++    fun tapBottomRightActionArea(
++        yFraction: Float = 0.92f,
++        inputRect: Rect? = null,
++        isRtl: Boolean = false
++    ): Boolean {
+         val (sw, sh) = getScreenDimensions()
+-        val x = sw * 0.92f
+-        val y = sh * yFraction.coerceIn(0.45f, 0.96f)
++        val rect = inputRect ?: getActiveInputBounds()
++        val (x, y) = if (rect != null) {
++            UnifiedAgentBrain.computeSendButtonPoint(
++                inputLeft = rect.left,
++                inputTop = rect.top,
++                inputRight = rect.right,
++                inputBottom = rect.bottom,
++                screenWidth = sw,
++                screenHeight = sh,
++                isRtl = isRtl
++            )
++        } else {
++            val fx = if (isRtl) sw * 0.08f else sw * 0.92f
++            val fy = sh * yFraction.coerceIn(0.45f, 0.96f)
++            fx to fy
++        }
+         return tapAtCoordinates(x, y)
+     }
+ 
++    /**
++     * Full-screen element dump with exact pixel center @x,y (v8.2.0):
++     * Captures clickable/focusable nodes with text, contentDescription, hintText,
++     * viewIdResourceName, or non-trivial icon/story containers across ALL apps.
++     */
++    fun captureCompactScreenElements(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): String {
++        val root = rootInActiveWindow ?: return ""
++        val items = mutableListOf<String>()
++        val seen = HashSet<String>()
++        fun walk(n: AccessibilityNodeInfo?) {
++            if (n == null || items.size >= maxItems) return
++            if (n.isVisibleToUser) {
++                val r = Rect()
++                n.getBoundsInScreen(r)
++                if (r.width() > 16 && r.height() > 16) {
++                    val txt = n.text?.toString()?.trim().orEmpty()
++                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
++                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.hintText?.toString()?.trim().orEmpty() else ""
++                    val rawLabel = txt.ifBlank { desc }.ifBlank { hint }.take(26).replace("\n", " ")
++                    val interactive = n.isClickable || n.isFocusable || n.isEditable
++                    if (interactive && rawLabel.isNotBlank()) {
++                        val key = "${rawLabel.lowercase(Locale.ROOT)}@${r.centerX() / 20},${r.centerY() / 20}"
++                        if (seen.add(key)) {
++                            items.add("${items.size + 1}:$rawLabel@${r.centerX()},${r.centerY()}")
++                        }
++                    } else if (interactive && n.viewIdResourceName != null) {
++                        val shortId = n.viewIdResourceName.substringAfterLast("/").take(18)
++                        if (shortId.isNotBlank()) {
++                            val key = "$shortId@${r.centerX() / 20},${r.centerY() / 20}"
++                            if (seen.add(key)) {
++                                items.add("${items.size + 1}:[$shortId]@${r.centerX()},${r.centerY()}")
++                            }
++                        }
++                    }
++                }
++            }
++            for (i in 0 until n.childCount) walk(n.getChild(i))
++        }
++        walk(root)
++        return items.joinToString(" ")
++    }
++
+     fun performOpenUrl(rawUrl: String): Boolean {
+         val trimmed = rawUrl.trim()
+         if (trimmed.isBlank()) return false
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 3fb39479..a9d0809d 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3757,6 +3757,39 @@ class JarvisVoiceService : Service() {
+         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
+         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
+ 
++        // v8.2.0 Zero-token standalone "send it" / "بفرست" fast-path: submit immediately without LLM round-trip
++        if (UnifiedAgentBrain.isStandaloneSendCommand(resolvedClean)) {
++            activeTurnJob?.cancel()
++            val sendJob = scope.launch(Dispatchers.IO) {
++                isProcessingUserTurn.set(true)
++                isCommandInFlight.set(true)
++                isProcessing = true
++                try {
++                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance)
++                    val msg = if (sent) {
++                        if (isFa) "ارسال شد." else "Sent."
++                    } else {
++                        if (isFa) "ارسال نشد." else "Typed, couldn't press Send"
++                    }
++                    DynamicIslandOverlay.show(
++                        applicationContext,
++                        if (sent) DynamicIslandOverlay.IslandState.IDLE else DynamicIslandOverlay.IslandState.ERROR,
++                        if (sent) "" else msg,
++                        isFa
++                    )
++                    broadcastUiUpdate(assistantReply = msg, isAppend = false, wakeStatus = if (sent) "idle" else "speaking")
++                    if (!sent) enqueueSpeech(msg, languageHint = if (isFa) "fa" else "en")
++                } finally {
++                    isProcessingUserTurn.set(false)
++                    isCommandInFlight.set(false)
++                    isProcessing = false
++                    proVoiceEngine?.notifyProcessing(false)
++                }
++            }
++            activeTurnJob = sendJob
++            return
++        }
++
+         // v6.8.0 Zero-token instant app launch fast-path from ANY screen (even in ONLINE_AI mode!)
+         val pureAppTarget = UnifiedAgentBrain.parsePureAppLaunchTarget(resolvedClean)
+         if (pureAppTarget != null) {
+@@ -3893,12 +3926,6 @@ class JarvisVoiceService : Service() {
+             isCommandInFlight.set(true)
+             isProcessing = true
+             try {
+-                DynamicIslandOverlay.show(
+-                    applicationContext,
+-                    DynamicIslandOverlay.IslandState.WORKING,
+-                    if (isFa) "در حال انجام..." else NetworkMonitor.BADGE_ONLINE,
+-                    isFa
+-                )
+                 withTimeout(60_000L) {
+                     UnifiedAgentBrain.runAutonomousGoalLoop(
+                         context = applicationContext,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index d102bbb7..2fdfe671 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         val pkg = currentPackage.ifBlank { lastPackage }
+         val appName = friendlyAppLabel(pkg)
+-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. For routine UI actions (open/scroll/swipe/tap/type/back/home), return reply:\"\" (no narration). Only reply for sent msg/email/post, saved memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
++        append("Android UI agent. ONE JSON action. STAY in CURRENT app. Only switch mode/tab when asked. UI items have @x,y; pass x,y for icons/stories/ordinals. Check screen FIRST: if text already in field, submit; if goal done, done:true. Routine UI actions return reply:\"\" (no narration). Only reply for sent msg/email/post, memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
+         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
+@@ -1363,7 +1363,12 @@ object UnifiedAgentBrain {
+             append(stepHistory.takeLast(MAX_HISTORY_LINES).joinToString(" | "))
+             append("\n")
+         }
+-        val compactScreen = compressScreenTree(screenJson)
++        val liveCoords = if (screenJson.isNotBlank() && !screenJson.contains("@")) {
++            JarvisAccessibilityService.instance?.captureCompactScreenElements(MAX_INDEXED_NODES).orEmpty()
++        } else {
++            ""
++        }
++        val compactScreen = liveCoords.ifBlank { compressScreenTree(screenJson) }
+         if (compactScreen.isNotBlank()) {
+             append("UI: $compactScreen\n")
+         }
+@@ -1786,6 +1791,135 @@ object UnifiedAgentBrain {
+         return null
+     }
+ 
++    data class ScreenItem(
++        val label: String,
++        val cx: Int,
++        val cy: Int,
++        val isClickable: Boolean = true
++    )
++
++    /**
++     * Pure-JVM row-aligned Send button coordinate calculation (v8.2.0).
++     * Always aligns Y with inputRect.centerY() so Send is hit whether keyboard is open OR closed.
++     */
++    fun computeSendButtonPoint(
++        inputLeft: Int,
++        inputTop: Int,
++        inputRight: Int,
++        inputBottom: Int,
++        screenWidth: Int,
++        screenHeight: Int,
++        isRtl: Boolean = false
++    ): Pair<Float, Float> {
++        val sw = screenWidth.coerceAtLeast(100)
++        val sh = screenHeight.coerceAtLeast(100)
++        val cy = ((inputTop + inputBottom) / 2f).coerceIn(1f, (sh - 1).toFloat())
++        val margin = (sw * 0.08f).coerceIn(36f, 110f)
++        val cx = if (isRtl) {
++            (inputLeft - margin * 0.5f).coerceIn(margin * 0.4f, sw * 0.25f)
++        } else {
++            val beside = inputRight + margin * 0.65f
++            if (beside < sw - 12f) beside else (sw - margin)
++        }.coerceIn(1f, (sw - 1).toFloat())
++        return cx to cy
++    }
++
++    /**
++     * Pure-JVM ordinal selector across visible row/list items (EN & FA).
++     * Handles "first", "second", "third", "last", "1st", "2nd", "3rd", "from left/right", "اولی", "دومی", "سومی".
++     */
++    fun resolveOrdinalElement(query: String, items: List<ScreenItem>): ScreenItem? {
++        if (items.isEmpty()) return null
++        val q = query.trim().lowercase(Locale.ROOT)
++        val fromRight = q.contains("from right") || q.contains("از راست")
++        val sorted = if (fromRight) items.sortedByDescending { it.cx } else items.sortedWith(compareBy({ it.cy / 80 }, { it.cx }))
++        val idx = when {
++            q.contains("last") || q.contains("آخری") || q.contains("آخر") -> sorted.lastIndex
++            q.contains("first") || q.contains("1st") || q.contains("اولی") || q.contains("اول") -> 0
++            q.contains("second") || q.contains("2nd") || q.contains("دومی") || q.contains("دوم") -> 1
++            q.contains("third") || q.contains("3rd") || q.contains("سومی") || q.contains("سوم") -> 2
++            q.contains("fourth") || q.contains("4th") || q.contains("چهارمی") -> 3
++            else -> return null
++        }
++        return sorted.getOrNull(idx)
++    }
++
++    private fun levenshteinDistance(a: String, b: String): Int {
++        if (a == b) return 0
++        if (a.isEmpty()) return b.length
++        if (b.isEmpty()) return a.length
++        val prev = IntArray(b.length + 1) { it }
++        val cur = IntArray(b.length + 1)
++        for (i in a.indices) {
++            cur[0] = i + 1
++            for (j in b.indices) {
++                val cost = if (a[i] == b[j]) 0 else 1
++                cur[j + 1] = minOf(cur[j] + 1, prev[j + 1] + 1, prev[j] + cost)
++            }
++            System.arraycopy(cur, 0, prev, 0, prev.size)
++        }
++        return prev[b.length]
++    }
++
++    private fun phoneticSkeleton(s: String): String {
++        return s.lowercase(Locale.ROOT)
++            .replace(Regex("""[^a-z0-9؀-ۿ]+"""), "")
++            .replace(Regex("""[aeiou]"""), "")
++            .replace("ph", "f")
++            .replace("c", "k")
++            .replace("w", "v")
++    }
++
++    /**
++     * Pure-JVM fuzzy matcher for visible on-screen items before falling back to Search.
++     */
++    fun fuzzyMatchVisibleItem(query: String, items: List<ScreenItem>, minScore: Double = 0.45): ScreenItem? {
++        val cleanQ = query.trim().lowercase(Locale.ROOT)
++        if (cleanQ.length < 2 || items.isEmpty()) return null
++        val qTokens = cleanQ.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
++        val qSkel = phoneticSkeleton(cleanQ)
++        var best: ScreenItem? = null
++        var bestScore = 0.0
++        for (item in items) {
++            val lbl = item.label.trim().lowercase(Locale.ROOT)
++            if (lbl.isEmpty()) continue
++            if (lbl == cleanQ || lbl.contains(cleanQ)) return item
++            val maxLen = maxOf(cleanQ.length, lbl.length).coerceAtLeast(1)
++            val levScore = 1.0 - (levenshteinDistance(cleanQ, lbl).toDouble() / maxLen)
++            val lTokens = lbl.split(Regex("""\s+""")).filter { it.length >= 2 }.toSet()
++            val tokScore = if (qTokens.isNotEmpty() && lTokens.isNotEmpty()) {
++                qTokens.intersect(lTokens).size.toDouble() / maxOf(qTokens.size, lTokens.size)
++            } else 0.0
++            val lSkel = phoneticSkeleton(lbl)
++            val skelMax = maxOf(qSkel.length, lSkel.length).coerceAtLeast(1)
++            val skelScore = if (qSkel.isNotEmpty() && lSkel.isNotEmpty()) {
++                1.0 - (levenshteinDistance(qSkel, lSkel).toDouble() / skelMax)
++            } else 0.0
++            val score = maxOf(levScore, tokScore * 0.95, skelScore * 0.9)
++            if (score > bestScore) {
++                bestScore = score
++                best = item
++            }
++        }
++        return if (bestScore >= minScore) best else null
++    }
++
++    /**
++     * Zero-token standalone "send it" / "send" / "press send" / "بفرست" / "ارسال کن" matcher.
++     */
++    fun isStandaloneSendCommand(rawText: String): Boolean {
++        val norm = rawText.trim().lowercase(Locale.ROOT)
++            .replace(Regex("""^(?:hey\s+)?jarvis[,:\s]+"""), "")
++            .replace(Regex("""[,:\s]+jarvis[.!?]*$"""), "")
++            .replace(Regex("""^(?:هی\s+)?جارویس[،,:\s]+"""), "")
++            .replace(Regex("""[.!?،؟]+$"""), "")
++            .trim()
++        return norm in setOf(
++            "send", "send it", "press send", "hit send", "tap send", "submit", "submit it",
++            "بفرست", "بفرستش", "ارسال", "ارسال کن", "دکمه ارسال"
++        )
++    }
++
+     val SILENT_UI_ACTIONS = setOf(
+         "open_app", "open_camera", "switch_camera", "take_photo",
+         "tap", "tap_label", "long_press", "double_tap",
+@@ -1840,7 +1974,8 @@ object UnifiedAgentBrain {
+         "send", "submit", "search", "go", "done", "post", "reply", "ارسال", "جستجو", "ثبت", "پست"
+     )
+     val SUBMIT_VIEW_ID_KEYWORDS = listOf(
+-        "btn_send", "send_button", "send_btn", "send", "submit", "search_go_btn", "search", "action_send", "post"
++        "btn_send", "send_button", "send_btn", "chat_send", "compose_send", "message_send",
++        "send", "submit", "search_go_btn", "search", "action_send", "post"
+     )
+ 
+     /**
+@@ -1885,6 +2020,7 @@ object UnifiedAgentBrain {
+         preTextHint: String = ""
+     ): Boolean {
+         if (acc == null) return false
++        val inputRect = acc.getActiveInputBounds()
+         val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
+         val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
+ 
+@@ -1895,16 +2031,19 @@ object UnifiedAgentBrain {
+             return verifySubmitSucceeded(preText, postText, preSig, postSig)
+         }
+ 
+-        // Strategy A: IME Enter
++        // Strategy A: IME Enter (API 30+)
+         if (acc.performPressEnter() && checkVerified()) return true
+ 
+-        // Strategy B: Node matching text / contentDescription / viewIdResourceName
+-        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS) && checkVerified()) return true
++        // Strategy B: Node matching text / contentDescription / viewIdResourceName OR same-row icon
++        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS, inputRect) && checkVerified()) return true
++
++        // Strategy C1: Row-aligned right-edge tap directly at inputRect.centerY()
++        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = false) && checkVerified()) return true
+ 
+-        // Strategy C: Bottom-right action tap fallback
+-        if (acc.tapBottomRightActionArea(0.92f) && checkVerified()) return true
++        // Strategy C2: Row-aligned left-edge tap once for RTL layouts
++        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = true) && checkVerified()) return true
+ 
+-        // Strategy D: Final re-check in case UI settled slowly
++        // Strategy D: Final settle re-check
+         return checkVerified()
+     }
+ 
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V820TrueScreenTapAndSendTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V820TrueScreenTapAndSendTest.kt
+new file mode 100644
+index 00000000..0d1e75b8
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V820TrueScreenTapAndSendTest.kt
+@@ -0,0 +1,103 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v8.2.0:
++ * 1. Row-aligned Send button coordinate computation (keyboard open/closed + RTL).
++ * 2. Spatial/ordinal element selection across horizontal strips (EN & FA).
++ * 3. On-screen fuzzy matching for noisy STT before jumping to Search.
++ * 4. Zero-token standalone "send it" / "بفرست" command detection.
++ * 5. Compact prompt keeps @x,y guidance, Camera neutrality, silent rule & honest submit rule.
++ */
++class V820TrueScreenTapAndSendTest {
++
++    @Test
++    fun computeSendButtonPoint_alignsWithInputCenterYOpenClosedAndRtl() {
++        // Keyboard closed (input near bottom ~94%)
++        val (rx1, ry1) = UnifiedAgentBrain.computeSendButtonPoint(
++            inputLeft = 120, inputTop = 2160, inputRight = 900, inputBottom = 2280,
++            screenWidth = 1080, screenHeight = 2400, isRtl = false
++        )
++        assertEquals(2220f, ry1, 1f)
++        assertTrue(rx1 > 900f && rx1 < 1080f)
++
++        // Keyboard open (input near ~62%)
++        val (rx2, ry2) = UnifiedAgentBrain.computeSendButtonPoint(
++            inputLeft = 120, inputTop = 1440, inputRight = 900, inputBottom = 1560,
++            screenWidth = 1080, screenHeight = 2400, isRtl = false
++        )
++        assertEquals(1500f, ry2, 1f)
++        assertTrue(rx2 > 900f && rx2 < 1080f)
++
++        // RTL mode (left edge)
++        val (lx, ly) = UnifiedAgentBrain.computeSendButtonPoint(
++            inputLeft = 180, inputTop = 2160, inputRight = 960, inputBottom = 2280,
++            screenWidth = 1080, screenHeight = 2400, isRtl = true
++        )
++        assertEquals(2220f, ly, 1f)
++        assertTrue(lx < 270f)
++    }
++
++    @Test
++    fun resolveOrdinalElement_picksCorrectStoryOrTabFromLeftAndRight() {
++        val stories = listOf(
++            UnifiedAgentBrain.ScreenItem("Your story", 140, 320),
++            UnifiedAgentBrain.ScreenItem("tchalamet", 380, 320),
++            UnifiedAgentBrain.ScreenItem("osmose1111", 620, 320),
++            UnifiedAgentBrain.ScreenItem("michaelbjo", 860, 320)
++        )
++        assertEquals("Your story", UnifiedAgentBrain.resolveOrdinalElement("first story", stories)?.label)
++        assertEquals("tchalamet", UnifiedAgentBrain.resolveOrdinalElement("second story", stories)?.label)
++        assertEquals("osmose1111", UnifiedAgentBrain.resolveOrdinalElement("3rd from left", stories)?.label)
++        assertEquals("michaelbjo", UnifiedAgentBrain.resolveOrdinalElement("first from right", stories)?.label)
++        assertEquals("tchalamet", UnifiedAgentBrain.resolveOrdinalElement("دومی", stories)?.label)
++    }
++
++    @Test
++    fun fuzzyMatchVisibleItem_handlesNoisySttBeforeJumpingToSearch() {
++        val chats = listOf(
++            UnifiedAgentBrain.ScreenItem("Saved Messages", 400, 300),
++            UnifiedAgentBrain.ScreenItem("Holkimanyus", 400, 520),
++            UnifiedAgentBrain.ScreenItem("ZILIDRIN", 400, 740)
++        )
++        val hit = UnifiedAgentBrain.fuzzyMatchVisibleItem("holky manyus", chats)
++        assertNotNull(hit)
++        assertEquals("Holkimanyus", hit?.label)
++    }
++
++    @Test
++    fun isStandaloneSendCommand_matchesEnglishAndPersianSendRequests() {
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("send it"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("Send it Jarvis"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("press send"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("بفرست"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("ارسال کن"))
++        assertFalse(UnifiedAgentBrain.isStandaloneSendCommand("send hello to Ali"))
++        assertFalse(UnifiedAgentBrain.isStandaloneSendCommand("open telegram"))
++    }
++
++    @Test
++    fun prompt_keepsCompactSizeCoordinatesNeutralityAndRules() {
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "open camera",
++            stepIndex = 0,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = emptyList(),
++            screenJson = "",
++            currentPackage = "com.android.camera"
++        )
++        assertFalse(prompt.contains("swipe to video"))
++        assertFalse(prompt.contains("Video mode"))
++        assertFalse(prompt.contains("NEVER open Gallery"))
++        assertTrue(prompt.contains("STAY in CURRENT app"))
++        assertTrue(prompt.contains("@x,y"))
++        assertTrue(prompt.contains("no narration"))
++        assertTrue(prompt.contains("NEVER return done:true after typing"))
++        assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
++    }
++}

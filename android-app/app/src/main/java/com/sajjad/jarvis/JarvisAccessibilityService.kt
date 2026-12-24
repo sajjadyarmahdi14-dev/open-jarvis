@@ -771,11 +771,14 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 100)
+        val (sw, sh) = getScreenDimensions()
+        val cx = x.coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
+        val cy = y.coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
+        val path = Path().apply { moveTo(cx, cy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
         val dispatched = dispatchGesture(gesture, null, null)
-        Log.i(TAG, "tapAtCoordinates ($x, $y) dispatched=$dispatched")
+        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched")
         return dispatched
     }
 
@@ -1733,28 +1736,82 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Strategy B (v8.0.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
      * matching text, contentDescription, or viewIdResourceName (walking up to 4 clickable parents).
      */
+    /**
+     * Finds the active input box: prefers focused editable node, otherwise falls back
+     * to any visible non-empty EditText (works even when the keyboard was dismissed!).
+     */
+    fun findActiveInputNode(): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable && focused.isVisibleToUser) return focused
+        var nonEmptyFallback: AccessibilityNodeInfo? = null
+        var anyEditable: AccessibilityNodeInfo? = null
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null) return
+            if (n.isEditable && n.isVisibleToUser) {
+                if (anyEditable == null) anyEditable = n
+                if (!n.text.isNullOrBlank()) nonEmptyFallback = n
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i))
+        }
+        walk(root)
+        return nonEmptyFallback ?: anyEditable
+    }
+
+    fun getActiveInputBounds(): Rect? {
+        val n = findActiveInputNode() ?: return null
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        return if (r.width() > 0 && r.height() > 0) r else null
+    }
+
+    /**
+     * Strategy B (v8.2.0): Finds and clicks any visible Send/Submit/Search/Go/Post/Reply node
+     * matching text, contentDescription, viewIdResourceName, OR a small clickable icon sitting
+     * in the same horizontal row directly beside the active input box (even with no label!).
+     */
     fun findAndClickSubmitNode(
         labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
-        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
+        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS,
+        inputRectHint: Rect? = null
     ): Boolean {
         val root = rootInActiveWindow ?: return false
-        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return false
-        var cur: AccessibilityNodeInfo? = target
-        var hops = 0
-        while (cur != null && hops < 4) {
-            if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
-            }
-            cur = cur.parent
-            hops++
-        }
+        val inputRect = inputRectHint ?: getActiveInputBounds()
+        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
+            ?: if (inputRect != null) findSameRowSendIcon(root, inputRect) else null
+            ?: return false
+        if (clickNodeOrParent(target)) return true
         val rect = Rect()
         target.getBoundsInScreen(rect)
-        return if (!rect.isEmpty) {
+        return if (rect.width() > 0 && rect.height() > 0) {
             tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
         } else {
             false
         }
+    }
+
+    private fun findSameRowSendIcon(root: AccessibilityNodeInfo, inputRect: Rect): AccessibilityNodeInfo? {
+        val (sw, _) = getScreenDimensions()
+        val rowTol = (inputRect.height().coerceAtLeast(48)) * 1.1f
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Int>>()
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null) return
+            if (n.isVisibleToUser && !n.isEditable && (n.isClickable || n.isFocusable)) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                val w = r.width()
+                val h = r.height()
+                if (w in 28..(sw / 3) && h in 28..(inputRect.height() * 2 + 40)) {
+                    val dy = kotlin.math.abs(r.centerY() - inputRect.centerY())
+                    if (dy <= rowTol && r.centerX() >= inputRect.right - 20) {
+                        candidates.add(n to r.centerX())
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i))
+        }
+        walk(root)
+        return candidates.maxByOrNull { it.second }?.first
     }
 
     private fun findSubmitNodeRecursive(
@@ -1779,13 +1836,74 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Strategy C (v8.0.0): Bottom-right keyboard/compose action tap fallback (~92% width).
+     * Strategy C (v8.2.0): Row-aligned Send button tap at inputRect.centerY() (works when
+     * keyboard is BOTH open and closed, with RTL left-edge support).
      */
-    fun tapBottomRightActionArea(yFraction: Float = 0.92f): Boolean {
+    fun tapBottomRightActionArea(
+        yFraction: Float = 0.92f,
+        inputRect: Rect? = null,
+        isRtl: Boolean = false
+    ): Boolean {
         val (sw, sh) = getScreenDimensions()
-        val x = sw * 0.92f
-        val y = sh * yFraction.coerceIn(0.45f, 0.96f)
+        val rect = inputRect ?: getActiveInputBounds()
+        val (x, y) = if (rect != null) {
+            UnifiedAgentBrain.computeSendButtonPoint(
+                inputLeft = rect.left,
+                inputTop = rect.top,
+                inputRight = rect.right,
+                inputBottom = rect.bottom,
+                screenWidth = sw,
+                screenHeight = sh,
+                isRtl = isRtl
+            )
+        } else {
+            val fx = if (isRtl) sw * 0.08f else sw * 0.92f
+            val fy = sh * yFraction.coerceIn(0.45f, 0.96f)
+            fx to fy
+        }
         return tapAtCoordinates(x, y)
+    }
+
+    /**
+     * Full-screen element dump with exact pixel center @x,y (v8.2.0):
+     * Captures clickable/focusable nodes with text, contentDescription, hintText,
+     * viewIdResourceName, or non-trivial icon/story containers across ALL apps.
+     */
+    fun captureCompactScreenElements(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): String {
+        val root = rootInActiveWindow ?: return ""
+        val items = mutableListOf<String>()
+        val seen = HashSet<String>()
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null || items.size >= maxItems) return
+            if (n.isVisibleToUser) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 16 && r.height() > 16) {
+                    val txt = n.text?.toString()?.trim().orEmpty()
+                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.hintText?.toString()?.trim().orEmpty() else ""
+                    val rawLabel = txt.ifBlank { desc }.ifBlank { hint }.take(26).replace("\n", " ")
+                    val interactive = n.isClickable || n.isFocusable || n.isEditable
+                    if (interactive && rawLabel.isNotBlank()) {
+                        val key = "${rawLabel.lowercase(Locale.ROOT)}@${r.centerX() / 20},${r.centerY() / 20}"
+                        if (seen.add(key)) {
+                            items.add("${items.size + 1}:$rawLabel@${r.centerX()},${r.centerY()}")
+                        }
+                    } else if (interactive && n.viewIdResourceName != null) {
+                        val shortId = n.viewIdResourceName.substringAfterLast("/").take(18)
+                        if (shortId.isNotBlank()) {
+                            val key = "$shortId@${r.centerX() / 20},${r.centerY() / 20}"
+                            if (seen.add(key)) {
+                                items.add("${items.size + 1}:[$shortId]@${r.centerX()},${r.centerY()}")
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i))
+        }
+        walk(root)
+        return items.joinToString(" ")
     }
 
     fun performOpenUrl(rawUrl: String): Boolean {

@@ -1,26 +1,17 @@
-# OpenJarvis v8.1.0 — Silent Fast Execution (Commit ef2d8869)
+# OpenJarvis v8.2.0 — True Screen Tap & Send (Commit 6d7d1248)
 
-- Branch: `feat/v8.1.0-silent-fast-execution`
-- Base commit: `9d357063` (v8.0.0, versionCode 77)
-- New HEAD: `ef2d8869` (v8.1.0, versionCode 78)
-- Patch: `OpenJarvis-v8.1.0-SilentFastExec.patch` (`9d357063..ef2d8869`, verified with `git apply --reverse --check`)
+- Branch: `feat/v8.2.0-true-screen-tap-and-send`
+- Base commit: `ef2d8869` (v8.1.0, versionCode 78)
+- New HEAD: `6d7d1248` (v8.2.0, versionCode 79)
+- Patch: `OpenJarvis-v8.2.0-TrueScreenTapAndSend.patch` (`ef2d8869..6d7d1248`, verified with `git apply --reverse --check`)
 
-## Changes
-1. **Silent Fast Completion (`UnifiedAgentBrain.kt`, `JarvisVoiceService.kt`):**
-   - Added pure-JVM `shouldCompleteSilently(...)` & `isValidSilentDone(...)` + `SILENT_UI_ACTIONS`.
-   - Zero-token app launches, fast in-app actions, and compound chains complete silently into immediate `IDLE` / ready state (no TTS, no extra LLM confirmation call).
-   - High-stakes actions (send/reply/post/email/SMS/message, memory/note/reminder, settings toggles), errors/incomplete (`"Typed, couldn't press Send"`), Q&A, and disambiguation still speak short reports.
-   - Empty `reply: ""` on `done:true` never falls back to `"Done!"` or `"No reply from AI"`.
-   - Intermediate step narration suppressed during multi-step execution.
-2. **Compact System Prompt (`UnifiedAgentBrain.kt`):**
-   - Instructs model to return `reply: ""` (no narration) for routine UI actions while preserving Camera neutrality & honest submit verification (`v810 = 192`, `v670 = 213` est. tokens, both `< 220`).
-3. **Speed, Latency & Cleanup:**
-   - Trimmed `COMPOUND_SETTLE_DELAY_MS` (`550L` → `420L`), `STEP_SETTLE_DELAY_MS` (`650L` → `480L`), and non-app compound delay (`260L` → `180L`), keeping `submitAndVerify` settle at `320L`.
-   - Cleaned duplicate `"openrouter"` branch in `DirectLlmClient.kt:709`.
-   - Cleaned unnecessary safe call on `ri.loadLabel(pm)` in `DeviceAwarenessIndex.kt:203`.
-4. **Tests:** Added pure-JVM `V810SilentFastExecutionTest.kt`.
+## Fixes From 3 Real-Device Videos
+1. **Instagram stories (`1000062248.mp4`)**: Added `captureCompactScreenElements` emitting full-screen interactive nodes with exact `@x,y` centers (text, contentDescription, hintText, viewId), pure-JVM `resolveOrdinalElement(...)` (EN/FA ordinals from left/right), clamped `40ms` `dispatchGesture` tap fallback in `tapAtCoordinates`.
+2. **Telegram reply & Send (`1000062247.mp4`)**: Added `findActiveInputNode()` / `getActiveInputBounds()` (works with keyboard open OR closed), same-row clickable icon scan `findSameRowSendIcon(...)`, pure-JVM `computeSendButtonPoint(...)` aligned directly to `inputRect.centerY()` with RTL left-edge retry, expanded `SUBMIT_VIEW_ID_KEYWORDS`, and 0-token standalone `"send it"` / `"بفرست"` fast-path.
+3. **Telegram chat list (`1000062246.mp4`)**: Added pure-JVM `fuzzyMatchVisibleItem(...)` (Levenshtein + token + phonetic skeleton) for noisy STT matching before falling back to Search.
+4. **Zero lingering `Working...` pill**: Removed premature `Working...` flash before online loop starts; 0-token and silent completions clear directly to `IDLE` with 0ms linger.
 
-## Apply on clean `9d357063`
+## Apply on clean `ef2d8869`
 ```bash
-git apply OpenJarvis-v8.1.0-SilentFastExec.patch
+git apply OpenJarvis-v8.2.0-TrueScreenTapAndSend.patch
 ```
