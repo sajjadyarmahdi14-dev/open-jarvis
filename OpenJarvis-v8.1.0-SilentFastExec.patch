@@ -1,0 +1,394 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index f29da323..4bb9338e 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 77
+-        versionName = "8.0.0"
++        versionCode = 78
++        versionName = "8.1.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+index 3dd0c3ad..6c73c1d8 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+@@ -200,7 +200,7 @@ object DeviceAwarenessIndex {
+                 val entries = resolved.mapNotNull { ri ->
+                     val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+                     if (pkg.isEmpty()) return@mapNotNull null
+-                    val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
++                    val label = ri.loadLabel(pm).toString().trim().ifBlank { pkg }
+                     AppEntry(
+                         label = label,
+                         packageName = pkg,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index ed588477..ee717451 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -706,7 +706,7 @@ object DirectLlmClient {
+     ): ModelsRequestSpec {
+         val resolved = when (provider.trim().lowercase(Locale.ROOT)) {
+             PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> PROVIDER_GOOGLE_AI_STUDIO
+-            PROVIDER_OPENROUTER, "openrouter" -> PROVIDER_OPENROUTER
++            PROVIDER_OPENROUTER -> PROVIDER_OPENROUTER
+             PROVIDER_CUSTOM_OPENAI, "custom" -> PROVIDER_CUSTOM_OPENAI
+             else -> resolveProvider(provider, apiKey)
+         }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index c8c6e1df..3fb39479 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3791,12 +3791,9 @@ class JarvisVoiceService : Service() {
+                 AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, launchQuery))
+             }
+             if (launched) {
+-                val doneLabel = "Opened $pureAppTarget"
+-                val spoken = if (isFa) "$pureAppTarget باز شد." else "Opened $pureAppTarget."
+-                recordStandaloneSpoken(spoken)
+-                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
+-                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+-                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                // v8.1.0 Silent fast completion: immediate Idle/Ready, zero TTS, zero confirmation LLM call
++                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
++                broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
+                 return
+             }
+         }
+@@ -3806,10 +3803,16 @@ class JarvisVoiceService : Service() {
+         if (fastAction != null) {
+             val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
+             if (ok) {
+-                val spoken = if (isFa) "انجام شد قربان." else label
+-                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
+-                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+-                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                val silent = UnifiedAgentBrain.shouldCompleteSilently("tap", resolvedClean)
++                if (silent) {
++                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
++                    broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
++                } else {
++                    val spoken = if (isFa) "انجام شد قربان." else label
++                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
++                    broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
++                    enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                }
+                 return
+             }
+         }
+@@ -3839,10 +3842,15 @@ class JarvisVoiceService : Service() {
+                 try {
+                     val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
+                     if (cOk && remainingAiGoal.isNullOrBlank()) {
+-                        val spoken = if (isFa) "انجام شد قربان." else cLabel
+-                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
+-                        broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+-                        enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                        if (UnifiedAgentBrain.shouldCompleteSilently("done", resolvedClean)) {
++                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
++                            broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
++                        } else {
++                            val spoken = if (isFa) "انجام شد قربان." else cLabel
++                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
++                            broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
++                            enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
++                        }
+                         return@launch
+                     }
+                     if (!cOk && remainingAiGoal.isNullOrBlank()) {
+@@ -3858,13 +3866,13 @@ class JarvisVoiceService : Service() {
+                             maxSteps = UnifiedAgentBrain.MAX_STEPS
+                         ) { progressReply, _, isDone ->
+                             val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
+-                            if (cleanReply.isNotBlank()) {
+-                                val st = if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING
+-                                DynamicIslandOverlay.show(applicationContext, st, cleanReply, isFa)
+-                                if (isDone) {
+-                                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
+-                                    enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
+-                                }
++                            if (isDone && cleanReply.isBlank()) {
++                                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
++                                broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
++                            } else if (cleanReply.isNotBlank() && isDone) {
++                                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cleanReply, isFa)
++                                broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
++                                enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
+                             }
+                         }
+                     }
+@@ -3910,18 +3918,28 @@ class JarvisVoiceService : Service() {
+                             broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
+                             enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
+                         }
+-                    ) { progressReply, step, isDone ->
++                    ) { progressReply, _, isDone ->
+                         val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
+-                        if (cleanReply.isNotBlank()) {
+-                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
++                        if (isDone && cleanReply.isBlank()) {
++                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
++                            broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
++                        } else if (isDone && cleanReply.isNotBlank()) {
++                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
+                             enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
++                            DynamicIslandOverlay.show(
++                                applicationContext,
++                                DynamicIslandOverlay.IslandState.DONE,
++                                cleanReply.take(38),
++                                isFa
++                            )
++                        } else if (cleanReply.isNotBlank()) {
++                            DynamicIslandOverlay.show(
++                                applicationContext,
++                                DynamicIslandOverlay.IslandState.WORKING,
++                                cleanReply.take(38),
++                                isFa
++                            )
+                         }
+-                        DynamicIslandOverlay.show(
+-                            applicationContext,
+-                            if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
+-                            cleanReply.ifBlank { if (isDone) "Done" else "Working..." }.take(38),
+-                            isFa
+-                        )
+                     }
+                 }
+             } catch (e: TimeoutCancellationException) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index efe187e0..d102bbb7 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -39,7 +39,7 @@ object UnifiedAgentBrain {
+     const val MIN_NODES_SKIP_VISION = 6
+     const val MAX_HISTORY_LINES = 3
+     const val MIN_LLM_CALL_GAP_MS = 1500L
+-    const val COMPOUND_SETTLE_DELAY_MS = 550L
++    const val COMPOUND_SETTLE_DELAY_MS = 420L
+ 
+     private val CAMERA_PKG_HINTS = listOf(
+         "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
+@@ -561,7 +561,7 @@ object UnifiedAgentBrain {
+             if (!ok) return false to label
+             lastLabel = label
+             if (idx < steps.lastIndex) {
+-                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 260L)
++                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 180L)
+             }
+         }
+         return true to lastLabel.ifBlank { "Done!" }
+@@ -785,7 +785,7 @@ object UnifiedAgentBrain {
+         return VISUAL_GOAL_KEYWORDS.any { goalLow.contains(it) }
+     }
+ 
+-    const val STEP_SETTLE_DELAY_MS = 650L
++    const val STEP_SETTLE_DELAY_MS = 480L
+ 
+     data class AgentDecision(
+         val reply: String,
+@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         val pkg = currentPackage.ifBlank { lastPackage }
+         val appName = friendlyAppLabel(pkg)
+-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
++        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. For routine UI actions (open/scroll/swipe/tap/type/back/home), return reply:\"\" (no narration). Only reply for sent msg/email/post, saved memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
+         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
+@@ -1588,14 +1588,24 @@ object UnifiedAgentBrain {
+             }
+ 
+             if (decision.action == "none") {
++                if (isValidSilentDone(decision.action, decision.done, rawSafeReply)) {
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
++                    onProgress("", step + 1, true)
++                    return decision.copy(reply = "", done = true)
++                }
+                 if (safeReply.isNotBlank()) {
+-                    onProgress(safeReply, step + 1, true)
++                    val emitReply = if (shouldCompleteSilently(decision.action, activeGoal)) "" else safeReply
++                    if (emitReply.isEmpty()) {
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
++                    }
++                    onProgress(emitReply, step + 1, true)
++                    return decision.copy(reply = emitReply, done = true)
+                 } else {
+                     val failMsg = formatShortErrorReason(finalRes.httpCode, finalRes.text)
+                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
+                     onProgress(failMsg, currentStep + 1, false)
++                    return decision.copy(reply = failMsg, done = false)
+                 }
+-                return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
+             }
+ 
+             if (abortRequested.get()) {
+@@ -1620,8 +1630,9 @@ object UnifiedAgentBrain {
+                         return decision.copy(reply = msg, done = false)
+                     } else {
+                         history.add("${currentStep + 1}:ALREADY_TYPED ok")
+-                        onProgress("Already typed.", step + 1, true)
+-                        return decision.copy(reply = "Already typed.", done = true)
++                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
++                        onProgress("", step + 1, true)
++                        return decision.copy(reply = "", done = true)
+                     }
+                 }
+             }
+@@ -1646,7 +1657,7 @@ object UnifiedAgentBrain {
+                 duplicateActionHits = 0
+             }
+ 
+-            if (safeReply.isNotBlank()) {
++            if (safeReply.isNotBlank() && !shouldCompleteSilently(decision.action, activeGoal)) {
+                 onProgress(safeReply, step + 1, false)
+             }
+             if (abortRequested.get()) {
+@@ -1703,7 +1714,12 @@ object UnifiedAgentBrain {
+             }
+ 
+             if (decision.done) {
+-                val doneMsg = safeReply.ifBlank { "Done!" }
++                if (shouldCompleteSilently(decision.action, activeGoal)) {
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
++                    onProgress("", step + 1, true)
++                    return decision.copy(reply = "", done = true)
++                }
++                val doneMsg = rawSafeReply.ifBlank { if (isValidSilentDone(decision.action, true, rawSafeReply)) "" else "Done!" }
+                 onProgress(doneMsg, step + 1, true)
+                 return decision.copy(reply = doneMsg, done = true)
+             }
+@@ -1770,6 +1786,56 @@ object UnifiedAgentBrain {
+         return null
+     }
+ 
++    val SILENT_UI_ACTIONS = setOf(
++        "open_app", "open_camera", "switch_camera", "take_photo",
++        "tap", "tap_label", "long_press", "double_tap",
++        "swipe", "scroll", "drag", "back", "home", "recents",
++        "press_enter", "highlight", "draw_shape", "wait", "done", "type"
++    )
++
++    private val IMPORTANT_REPORT_GOAL_HINTS = listOf(
++        "send", "reply", "post", "email", "sms", "message", "text ",
++        "remember", "save note", "save memory", "reminder", "setting", "toggle",
++        "turn on", "turn off", "wifi", "bluetooth", "alarm", "timer",
++        "بفرست", "ارسال", "پاسخ", "ریپلای", "پست", "ایمیل", "پیام", "ذخیره", "یادآور", "خاموش", "روشن"
++    )
++
++    private val QUESTION_GOAL_HINTS = listOf(
++        "?", "what ", "who ", "where ", "when ", "why ", "how ", "explain", "tell me",
++        "کیست", "چیست", "کجاست", "چرا", "چطور", "توضیح"
++    )
++
++    /**
++     * Pure-JVM classifier (v8.1.0): returns true when a completed UI outcome should finish
++     * silently (no TTS, no extra LLM confirmation call, immediate Idle/Ready) instead of
++     * narrating routine visible actions.
++     */
++    fun shouldCompleteSilently(
++        action: String,
++        goal: String,
++        isError: Boolean = false,
++        isAmbiguous: Boolean = false
++    ): Boolean {
++        if (isError || isAmbiguous) return false
++        val g = goal.trim().lowercase(Locale.ROOT)
++        if (QUESTION_GOAL_HINTS.any { g.contains(it) }) return false
++        if (IMPORTANT_REPORT_GOAL_HINTS.any { g.contains(it) }) return false
++        val normAction = normalizeActionName(action)
++        if (normAction == "none") return g.isNotEmpty()
++        return normAction in SILENT_UI_ACTIONS
++    }
++
++    /**
++     * Pure-JVM helper (v8.1.0): empty reply on done:true is a valid silent completion
++     * rather than an AI error / "No reply from AI".
++     */
++    fun isValidSilentDone(action: String, done: Boolean, sanitizedReply: String): Boolean {
++        if (!done) return false
++        if (sanitizedReply.isNotBlank()) return false
++        val normAction = normalizeActionName(action)
++        return normAction == "none" || normAction in SILENT_UI_ACTIONS
++    }
++
+     val SUBMIT_LABEL_KEYWORDS = listOf(
+         "send", "submit", "search", "go", "done", "post", "reply", "ارسال", "جستجو", "ثبت", "پست"
+     )
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V810SilentFastExecutionTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V810SilentFastExecutionTest.kt
+new file mode 100644
+index 00000000..e06fcf27
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V810SilentFastExecutionTest.kt
+@@ -0,0 +1,68 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM unit tests for OpenJarvis v8.1.0:
++ * 1. Routine visible UI actions complete silently (no TTS, no extra LLM wrap-up call).
++ * 2. High-stakes actions, Q&A, errors, and disambiguation still speak short reports.
++ * 3. Empty reply on done:true is a valid silent completion (never "No reply from AI").
++ * 4. Compact system prompt preserves Camera neutrality & honest submit verification.
++ */
++class V810SilentFastExecutionTest {
++
++    @Test
++    fun shouldCompleteSilently_silencesRoutineVisibleActions() {
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("open_camera", "open camera"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("open_app", "open chrome"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("scroll", "scroll down"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("swipe", "swipe left"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("tap", "tap video"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("back", "go back"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("home", "go home"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("type", "search best song 2026"))
++        assertTrue(UnifiedAgentBrain.shouldCompleteSilently("done", "open telegram"))
++    }
++
++    @Test
++    fun shouldCompleteSilently_reportsImportantOutcomesErrorsQuestionsAndDisambiguation() {
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("type", "send hello to Ali"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("done", "reply hello"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("done", "save memory my boss is Ali"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("done", "send email to boss"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("done", "turn on wifi"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("none", "what is the weather?"))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("done", "open camera", isError = true))
++        assertFalse(UnifiedAgentBrain.shouldCompleteSilently("open_app", "open music", isAmbiguous = true))
++    }
++
++    @Test
++    fun isValidSilentDone_acceptsEmptyReplyOnDoneTrue() {
++        assertTrue(UnifiedAgentBrain.isValidSilentDone("none", done = true, sanitizedReply = ""))
++        assertTrue(UnifiedAgentBrain.isValidSilentDone("open_app", done = true, sanitizedReply = ""))
++        assertFalse(UnifiedAgentBrain.isValidSilentDone("none", done = false, sanitizedReply = ""))
++        assertFalse(UnifiedAgentBrain.isValidSilentDone("none", done = true, sanitizedReply = "Hello"))
++    }
++
++    @Test
++    fun prompt_keepsSilentRuleCameraNeutralityAndHonestSubmitVerification() {
++        val prompt = UnifiedAgentBrain.buildAutonomousStepPrompt(
++            goal = "open camera",
++            stepIndex = 0,
++            maxSteps = UnifiedAgentBrain.MAX_STEPS,
++            stepHistory = emptyList(),
++            screenJson = "",
++            currentPackage = "com.android.camera"
++        )
++        assertFalse(prompt.contains("swipe to video"))
++        assertFalse(prompt.contains("Video mode"))
++        assertFalse(prompt.contains("NEVER open Gallery"))
++        assertTrue(prompt.contains("STAY in CURRENT app"))
++        assertTrue(prompt.contains("already in field"))
++        assertTrue(prompt.contains("no narration"))
++        assertTrue(prompt.contains("NEVER return done:true after typing"))
++        assertTrue("Expected compact prompt under 220 est tokens", UnifiedAgentBrain.estimateTokens(prompt) < 220)
++    }
++}

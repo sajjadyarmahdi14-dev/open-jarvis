@@ -3791,12 +3791,9 @@ class JarvisVoiceService : Service() {
                 AppLauncher.isLaunchSuccessJson(AppLauncher.launchApp(applicationContext, launchQuery))
             }
             if (launched) {
-                val doneLabel = "Opened $pureAppTarget"
-                val spoken = if (isFa) "$pureAppTarget باز شد." else "Opened $pureAppTarget."
-                recordStandaloneSpoken(spoken)
-                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, doneLabel, isFa)
-                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
-                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                // v8.1.0 Silent fast completion: immediate Idle/Ready, zero TTS, zero confirmation LLM call
+                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
+                broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
                 return
             }
         }
@@ -3806,10 +3803,16 @@ class JarvisVoiceService : Service() {
         if (fastAction != null) {
             val (ok, label) = UnifiedAgentBrain.executeFastInAppAction(applicationContext, fastAction)
             if (ok) {
-                val spoken = if (isFa) "انجام شد قربان." else label
-                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
-                broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
-                enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                val silent = UnifiedAgentBrain.shouldCompleteSilently("tap", resolvedClean)
+                if (silent) {
+                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
+                    broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
+                } else {
+                    val spoken = if (isFa) "انجام شد قربان." else label
+                    DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, label, isFa)
+                    broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                    enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                }
                 return
             }
         }
@@ -3839,10 +3842,15 @@ class JarvisVoiceService : Service() {
                 try {
                     val (cOk, cLabel) = UnifiedAgentBrain.executeZeroTokenCompoundSteps(applicationContext, compoundSteps)
                     if (cOk && remainingAiGoal.isNullOrBlank()) {
-                        val spoken = if (isFa) "انجام شد قربان." else cLabel
-                        DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
-                        broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
-                        enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                        if (UnifiedAgentBrain.shouldCompleteSilently("done", resolvedClean)) {
+                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
+                            broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
+                        } else {
+                            val spoken = if (isFa) "انجام شد قربان." else cLabel
+                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cLabel, isFa)
+                            broadcastUiUpdate(assistantReply = spoken, isAppend = false, wakeStatus = "speaking")
+                            enqueueSpeech(spoken, languageHint = if (isFa) "fa" else "en")
+                        }
                         return@launch
                     }
                     if (!cOk && remainingAiGoal.isNullOrBlank()) {
@@ -3858,13 +3866,13 @@ class JarvisVoiceService : Service() {
                             maxSteps = UnifiedAgentBrain.MAX_STEPS
                         ) { progressReply, _, isDone ->
                             val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
-                            if (cleanReply.isNotBlank()) {
-                                val st = if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING
-                                DynamicIslandOverlay.show(applicationContext, st, cleanReply, isFa)
-                                if (isDone) {
-                                    broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
-                                    enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
-                                }
+                            if (isDone && cleanReply.isBlank()) {
+                                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
+                                broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
+                            } else if (cleanReply.isNotBlank() && isDone) {
+                                DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.DONE, cleanReply, isFa)
+                                broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
+                                enqueueSpeech(cleanReply, languageHint = if (isFa) "fa" else "en")
                             }
                         }
                     }
@@ -3910,18 +3918,28 @@ class JarvisVoiceService : Service() {
                             broadcastUiUpdate(assistantReply = fbReply, isAppend = false, wakeStatus = "speaking")
                             enqueueSpeech(fbReply, languageHint = fallback.languageHint ?: if (isFa) "fa" else "en")
                         }
-                    ) { progressReply, step, isDone ->
+                    ) { progressReply, _, isDone ->
                         val cleanReply = UnifiedAgentBrain.sanitizeDisplayAndSpeechText(progressReply)
-                        if (cleanReply.isNotBlank()) {
-                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = if (isDone) "speaking" else "processing")
+                        if (isDone && cleanReply.isBlank()) {
+                            DynamicIslandOverlay.show(applicationContext, DynamicIslandOverlay.IslandState.IDLE, "", isFa)
+                            broadcastUiUpdate(assistantReply = "", isAppend = false, wakeStatus = "idle")
+                        } else if (isDone && cleanReply.isNotBlank()) {
+                            broadcastUiUpdate(assistantReply = cleanReply, isAppend = false, wakeStatus = "speaking")
                             enqueueSpeech(cleanReply, languageHint = if (isPersianOrArabic(cleanReply)) "fa" else "en")
+                            DynamicIslandOverlay.show(
+                                applicationContext,
+                                DynamicIslandOverlay.IslandState.DONE,
+                                cleanReply.take(38),
+                                isFa
+                            )
+                        } else if (cleanReply.isNotBlank()) {
+                            DynamicIslandOverlay.show(
+                                applicationContext,
+                                DynamicIslandOverlay.IslandState.WORKING,
+                                cleanReply.take(38),
+                                isFa
+                            )
                         }
-                        DynamicIslandOverlay.show(
-                            applicationContext,
-                            if (isDone) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.WORKING,
-                            cleanReply.ifBlank { if (isDone) "Done" else "Working..." }.take(38),
-                            isFa
-                        )
                     }
                 }
             } catch (e: TimeoutCancellationException) {

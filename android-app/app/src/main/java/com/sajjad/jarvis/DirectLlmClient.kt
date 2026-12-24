@@ -706,7 +706,7 @@ object DirectLlmClient {
     ): ModelsRequestSpec {
         val resolved = when (provider.trim().lowercase(Locale.ROOT)) {
             PROVIDER_GOOGLE_AI_STUDIO, "google_ai", "gemini" -> PROVIDER_GOOGLE_AI_STUDIO
-            PROVIDER_OPENROUTER, "openrouter" -> PROVIDER_OPENROUTER
+            PROVIDER_OPENROUTER -> PROVIDER_OPENROUTER
             PROVIDER_CUSTOM_OPENAI, "custom" -> PROVIDER_CUSTOM_OPENAI
             else -> resolveProvider(provider, apiKey)
         }

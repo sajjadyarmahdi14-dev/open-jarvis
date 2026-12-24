@@ -39,7 +39,7 @@ object UnifiedAgentBrain {
     const val MIN_NODES_SKIP_VISION = 6
     const val MAX_HISTORY_LINES = 3
     const val MIN_LLM_CALL_GAP_MS = 1500L
-    const val COMPOUND_SETTLE_DELAY_MS = 550L
+    const val COMPOUND_SETTLE_DELAY_MS = 420L
 
     private val CAMERA_PKG_HINTS = listOf(
         "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
@@ -561,7 +561,7 @@ object UnifiedAgentBrain {
             if (!ok) return false to label
             lastLabel = label
             if (idx < steps.lastIndex) {
-                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 260L)
+                delay(if (step is CompoundStep.OpenApp) COMPOUND_SETTLE_DELAY_MS else 180L)
             }
         }
         return true to lastLabel.ifBlank { "Done!" }
@@ -785,7 +785,7 @@ object UnifiedAgentBrain {
         return VISUAL_GOAL_KEYWORDS.any { goalLow.contains(it) }
     }
 
-    const val STEP_SETTLE_DELAY_MS = 650L
+    const val STEP_SETTLE_DELAY_MS = 480L
 
     data class AgentDecision(
         val reply: String,
@@ -1350,7 +1350,7 @@ object UnifiedAgentBrain {
     ): String = buildString {
         val pkg = currentPackage.ifBlank { lastPackage }
         val appName = friendlyAppLabel(pkg)
-        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
+        append("Android UI agent. ONE JSON action only. STAY in CURRENT app unless user names another. Only switch mode/tab when asked. Check screen FIRST: if text is already in field, submit instead of re-typing; if goal is done, set done:true. For routine UI actions (open/scroll/swipe/tap/type/back/home), return reply:\"\" (no narration). Only reply for sent msg/email/post, saved memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
         append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
@@ -1588,14 +1588,24 @@ object UnifiedAgentBrain {
             }
 
             if (decision.action == "none") {
+                if (isValidSilentDone(decision.action, decision.done, rawSafeReply)) {
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
+                    onProgress("", step + 1, true)
+                    return decision.copy(reply = "", done = true)
+                }
                 if (safeReply.isNotBlank()) {
-                    onProgress(safeReply, step + 1, true)
+                    val emitReply = if (shouldCompleteSilently(decision.action, activeGoal)) "" else safeReply
+                    if (emitReply.isEmpty()) {
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
+                    }
+                    onProgress(emitReply, step + 1, true)
+                    return decision.copy(reply = emitReply, done = true)
                 } else {
                     val failMsg = formatShortErrorReason(finalRes.httpCode, finalRes.text)
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, failMsg)
                     onProgress(failMsg, currentStep + 1, false)
+                    return decision.copy(reply = failMsg, done = false)
                 }
-                return decision.copy(reply = safeReply, done = safeReply.isNotBlank())
             }
 
             if (abortRequested.get()) {
@@ -1620,8 +1630,9 @@ object UnifiedAgentBrain {
                         return decision.copy(reply = msg, done = false)
                     } else {
                         history.add("${currentStep + 1}:ALREADY_TYPED ok")
-                        onProgress("Already typed.", step + 1, true)
-                        return decision.copy(reply = "Already typed.", done = true)
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
+                        onProgress("", step + 1, true)
+                        return decision.copy(reply = "", done = true)
                     }
                 }
             }
@@ -1646,7 +1657,7 @@ object UnifiedAgentBrain {
                 duplicateActionHits = 0
             }
 
-            if (safeReply.isNotBlank()) {
+            if (safeReply.isNotBlank() && !shouldCompleteSilently(decision.action, activeGoal)) {
                 onProgress(safeReply, step + 1, false)
             }
             if (abortRequested.get()) {
@@ -1703,7 +1714,12 @@ object UnifiedAgentBrain {
             }
 
             if (decision.done) {
-                val doneMsg = safeReply.ifBlank { "Done!" }
+                if (shouldCompleteSilently(decision.action, activeGoal)) {
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
+                    onProgress("", step + 1, true)
+                    return decision.copy(reply = "", done = true)
+                }
+                val doneMsg = rawSafeReply.ifBlank { if (isValidSilentDone(decision.action, true, rawSafeReply)) "" else "Done!" }
                 onProgress(doneMsg, step + 1, true)
                 return decision.copy(reply = doneMsg, done = true)
             }
@@ -1768,6 +1784,56 @@ object UnifiedAgentBrain {
             if (res != null) return res
         }
         return null
+    }
+
+    val SILENT_UI_ACTIONS = setOf(
+        "open_app", "open_camera", "switch_camera", "take_photo",
+        "tap", "tap_label", "long_press", "double_tap",
+        "swipe", "scroll", "drag", "back", "home", "recents",
+        "press_enter", "highlight", "draw_shape", "wait", "done", "type"
+    )
+
+    private val IMPORTANT_REPORT_GOAL_HINTS = listOf(
+        "send", "reply", "post", "email", "sms", "message", "text ",
+        "remember", "save note", "save memory", "reminder", "setting", "toggle",
+        "turn on", "turn off", "wifi", "bluetooth", "alarm", "timer",
+        "بفرست", "ارسال", "پاسخ", "ریپلای", "پست", "ایمیل", "پیام", "ذخیره", "یادآور", "خاموش", "روشن"
+    )
+
+    private val QUESTION_GOAL_HINTS = listOf(
+        "?", "what ", "who ", "where ", "when ", "why ", "how ", "explain", "tell me",
+        "کیست", "چیست", "کجاست", "چرا", "چطور", "توضیح"
+    )
+
+    /**
+     * Pure-JVM classifier (v8.1.0): returns true when a completed UI outcome should finish
+     * silently (no TTS, no extra LLM confirmation call, immediate Idle/Ready) instead of
+     * narrating routine visible actions.
+     */
+    fun shouldCompleteSilently(
+        action: String,
+        goal: String,
+        isError: Boolean = false,
+        isAmbiguous: Boolean = false
+    ): Boolean {
+        if (isError || isAmbiguous) return false
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (QUESTION_GOAL_HINTS.any { g.contains(it) }) return false
+        if (IMPORTANT_REPORT_GOAL_HINTS.any { g.contains(it) }) return false
+        val normAction = normalizeActionName(action)
+        if (normAction == "none") return g.isNotEmpty()
+        return normAction in SILENT_UI_ACTIONS
+    }
+
+    /**
+     * Pure-JVM helper (v8.1.0): empty reply on done:true is a valid silent completion
+     * rather than an AI error / "No reply from AI".
+     */
+    fun isValidSilentDone(action: String, done: Boolean, sanitizedReply: String): Boolean {
+        if (!done) return false
+        if (sanitizedReply.isNotBlank()) return false
+        val normAction = normalizeActionName(action)
+        return normAction == "none" || normAction in SILENT_UI_ACTIONS
     }
 
     val SUBMIT_LABEL_KEYWORDS = listOf(

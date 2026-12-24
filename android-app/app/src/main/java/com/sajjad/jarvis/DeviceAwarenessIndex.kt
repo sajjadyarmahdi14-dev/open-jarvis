@@ -200,7 +200,7 @@ object DeviceAwarenessIndex {
                 val entries = resolved.mapNotNull { ri ->
                     val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
                     if (pkg.isEmpty()) return@mapNotNull null
-                    val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                    val label = ri.loadLabel(pm).toString().trim().ifBlank { pkg }
                     AppEntry(
                         label = label,
                         packageName = pkg,
