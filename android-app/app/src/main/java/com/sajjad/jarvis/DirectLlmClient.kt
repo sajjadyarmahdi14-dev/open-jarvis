@@ -35,7 +35,7 @@ object DirectLlmClient {
     const val PROVIDER_CUSTOM_OPENAI = "custom_openai"
 
     const val DEFAULT_TIMEZONE_ID = "Asia/Tehran"
-    const val DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
+    const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
     const val DEFAULT_OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
     const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 
@@ -347,15 +347,51 @@ object DirectLlmClient {
         )
     }
 
+    /**
+     * Redacts any API key-like tokens (AIza..., sk-..., gsk_...) before surfacing error text.
+     */
+    fun redactApiKeys(raw: String): String {
+        return raw
+            .replace(Regex("""AIza[0-9A-Za-z_\-]{16,}"""), "[KEY]")
+            .replace(Regex("""sk-[0-9A-Za-z_\-]{16,}"""), "[KEY]")
+            .replace(Regex("""gsk_[0-9A-Za-z_\-]{16,}"""), "[KEY]")
+    }
+
+    /**
+     * Extracts a compact human-readable error message from Google/OpenAI JSON error bodies.
+     */
+    fun extractShortApiErrorDetail(body: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        val parsed = try {
+            val root = JSONObject(trimmed)
+            val errObj = root.optJSONObject("error")
+            errObj?.optString("message")?.trim()
+                ?: root.optString("message").trim()
+        } catch (_: Throwable) {
+            ""
+        }
+        val raw = parsed.ifBlank { trimmed.replace("\n", " ") }
+        return redactApiKeys(raw).replace(Regex("""\s+"""), " ").trim().take(110)
+    }
+
+    /**
+     * Pure-JVM Gemini model ID normalizer: trims whitespace and strips optional "models/" prefix.
+     */
+    fun normalizeGeminiModelId(rawModel: String): String {
+        return rawModel.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+    }
+
     fun formatHttpError(code: Int, bodySnippet: String, provider: String): String {
-        val cleanSnippet = bodySnippet.replace("\n", " ").trim().take(160)
+        val detail = extractShortApiErrorDetail(bodySnippet)
+        val suffix = if (detail.isNotBlank()) " ($detail)" else ""
         return when (code) {
-            400 -> "HTTP 400 / Bad request for $provider. Check model ID or prompt format."
-            401, 403 -> "HTTP $code / API key error for $provider. Please verify your API key in Engine Settings."
-            404 -> "HTTP 404 / Model or endpoint not found for $provider."
-            429 -> "HTTP 429 / Rate limit reached for $provider. Try again shortly or pick another free model."
-            in 500..599 -> "HTTP $code / $provider server error. Please retry."
-            else -> if (cleanSnippet.isNotBlank()) "HTTP $code / $cleanSnippet" else "HTTP $code / Request failed."
+            400 -> "HTTP 400 / Bad request for $provider$suffix"
+            401, 403 -> "HTTP $code / API key error for $provider$suffix. Please verify your API key in Engine Settings."
+            404 -> "HTTP 404 / Model or endpoint not found for $provider$suffix"
+            429 -> "HTTP 429 / Rate limit reached for $provider$suffix. Try again shortly or pick another free model."
+            in 500..599 -> "HTTP $code / $provider server error$suffix. Please retry."
+            else -> if (detail.isNotBlank()) "HTTP $code / $detail" else "HTTP $code / Request failed."
         }
     }
 
@@ -632,6 +668,24 @@ object DirectLlmClient {
             call.execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
+                    if (provider == PROVIDER_GOOGLE_AI_STUDIO &&
+                        shouldDisableGeminiThinking(config.model) &&
+                        (resp.code == 400 || resp.code == 422)
+                    ) {
+                        logWarn("sendChat retrying $provider/${config.model} cleanly WITHOUT thinkingConfig (HTTP ${resp.code})")
+                        val retryReq = buildGoogleRequest(userMessage, config, systemPrompt, conversationHistory, includeThinkingFlags = false)
+                        httpClient.newCall(retryReq).execute().use { r2 ->
+                            val b2 = r2.body?.string().orEmpty()
+                            if (r2.isSuccessful) {
+                                val t2 = parseGoogleResponse(b2)
+                                if (t2.isNotBlank()) {
+                                    return LlmResult(ok = true, text = t2, provider = provider, model = config.model, httpCode = r2.code)
+                                }
+                            } else {
+                                return LlmResult(ok = false, provider = provider, model = config.model, httpCode = r2.code, errorMessage = formatHttpError(r2.code, b2, provider))
+                            }
+                        }
+                    }
                     return LlmResult(
                         ok = false,
                         provider = provider,
@@ -1117,9 +1171,10 @@ object DirectLlmClient {
         userMessage: String,
         config: LlmConfig,
         systemPrompt: String,
-        history: List<Pair<String, String>>
+        history: List<Pair<String, String>>,
+        includeThinkingFlags: Boolean = true
     ): Request {
-        val model = config.model.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL }
+        val model = normalizeGeminiModelId(config.model)
         val url = "$GOOGLE_BASE_URL/models/$model:generateContent"
         val contents = JSONArray()
         for ((role, text) in history.takeLast(8)) {
@@ -1145,7 +1200,7 @@ object DirectLlmClient {
                     .put("temperature", config.temperature)
                     .put("maxOutputTokens", config.maxTokens)
                     .apply {
-                        if (shouldDisableGeminiThinking(model)) {
+                        if (includeThinkingFlags && shouldDisableGeminiThinking(model)) {
                             put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                         }
                     }

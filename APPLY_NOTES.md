@@ -1,17 +1,15 @@
-# OpenJarvis v8.2.0 — True Screen Tap & Send (Commit 6d7d1248)
+# OpenJarvis v8.2.1 — Green (Commit 9aae6bdc)
 
-- Branch: `feat/v8.2.0-true-screen-tap-and-send`
-- Base commit: `ef2d8869` (v8.1.0, versionCode 78)
-- New HEAD: `6d7d1248` (v8.2.0, versionCode 79)
-- Patch: `OpenJarvis-v8.2.0-TrueScreenTapAndSend.patch` (`ef2d8869..6d7d1248`, verified with `git apply --reverse --check`)
+- Branch: `fix/v8.2.1-gemini-key-diag-and-compat`
+- **Base commit for `git apply`:** `6d7d1248` (v8.2.0, versionCode 79)
+- New HEAD: `9aae6bdc` (v8.2.1, versionCode 80)
+- Patch: `OpenJarvis-v8.2.1-Green.patch` (`6d7d1248..9aae6bdc`, verified with `git apply --reverse --check`)
 
-## Fixes From 3 Real-Device Videos
-1. **Instagram stories (`1000062248.mp4`)**: Added `captureCompactScreenElements` emitting full-screen interactive nodes with exact `@x,y` centers (text, contentDescription, hintText, viewId), pure-JVM `resolveOrdinalElement(...)` (EN/FA ordinals from left/right), clamped `40ms` `dispatchGesture` tap fallback in `tapAtCoordinates`.
-2. **Telegram reply & Send (`1000062247.mp4`)**: Added `findActiveInputNode()` / `getActiveInputBounds()` (works with keyboard open OR closed), same-row clickable icon scan `findSameRowSendIcon(...)`, pure-JVM `computeSendButtonPoint(...)` aligned directly to `inputRect.centerY()` with RTL left-edge retry, expanded `SUBMIT_VIEW_ID_KEYWORDS`, and 0-token standalone `"send it"` / `"بفرست"` fast-path.
-3. **Telegram chat list (`1000062246.mp4`)**: Added pure-JVM `fuzzyMatchVisibleItem(...)` (Levenshtein + token + phonetic skeleton) for noisy STT matching before falling back to Search.
-4. **Zero lingering `Working...` pill**: Removed premature `Working...` flash before online loop starts; 0-token and silent completions clear directly to `IDLE` with 0ms linger.
+## Fixes in `9aae6bdc` (over `20b29cd0`)
+1. **`JarvisAccessibilityService.kt:1780–1785`:** Parenthesized the `?:` + `if/else` chain so `?: return false` applies to the whole expression, making `target: AccessibilityNodeInfo` strictly non-null before `target.getBoundsInScreen(rect)`.
+2. **`JarvisAccessibilityService.kt:1892–1893`:** Captured `n.viewIdResourceName` in immutable local `val vid` with safe calls (`vid?.substringAfterLast("/")?.take(18).orEmpty()`) to eliminate any platform-getter smart-cast risk.
 
-## Apply on clean `ef2d8869`
+## Apply on clean `6d7d1248`
 ```bash
-git apply OpenJarvis-v8.2.0-TrueScreenTapAndSend.patch
+git apply OpenJarvis-v8.2.1-Green.patch
 ```

@@ -1475,10 +1475,16 @@ object UnifiedAgentBrain {
             val ranked = ApiKeyPool.getRankedHealthyKeys()
             val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
                 ranked.map { entry ->
+                    val entryProv = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey)
+                    val preferredModel = if (entryProv == baseCfg.provider && baseCfg.model.isNotBlank()) {
+                        baseCfg.model.trim().removePrefix("models/")
+                    } else {
+                        DirectLlmClient.defaultModelForProvider(entryProv)
+                    }
                     entry to baseCfg.copy(
-                        provider = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey),
-                        apiKey = entry.apiKey,
-                        model = DirectLlmClient.defaultModelForProvider(entry.provider),
+                        provider = entryProv,
+                        apiKey = entry.apiKey.trim(),
+                        model = preferredModel,
                         customBaseUrl = entry.baseUrl.ifBlank { baseCfg.customBaseUrl }
                     )
                 }
@@ -1547,7 +1553,7 @@ object UnifiedAgentBrain {
                         DirectLlmClient.recordKeyModelCooldown(candidateCfg.apiKey, tryModel, cdMs)
                         continue
                     }
-                    if (kind == DirectLlmClient.PoolErrorKind.MODEL_404) {
+                    if (kind == DirectLlmClient.PoolErrorKind.MODEL_404 || r.httpCode == 400 || r.httpCode == 422) {
                         continue
                     }
                     if (entry != null) {

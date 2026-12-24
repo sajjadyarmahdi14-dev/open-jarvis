@@ -1777,9 +1777,10 @@ class JarvisAccessibilityService : AccessibilityService() {
     ): Boolean {
         val root = rootInActiveWindow ?: return false
         val inputRect = inputRectHint ?: getActiveInputBounds()
-        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
-            ?: if (inputRect != null) findSameRowSendIcon(root, inputRect) else null
-            ?: return false
+        val target: AccessibilityNodeInfo = (
+            findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
+                ?: (if (inputRect != null) findSameRowSendIcon(root, inputRect) else null)
+        ) ?: return false
         if (clickNodeOrParent(target)) return true
         val rect = Rect()
         target.getBoundsInScreen(rect)
@@ -1889,8 +1890,9 @@ class JarvisAccessibilityService : AccessibilityService() {
                         if (seen.add(key)) {
                             items.add("${items.size + 1}:$rawLabel@${r.centerX()},${r.centerY()}")
                         }
-                    } else if (interactive && n.viewIdResourceName != null) {
-                        val shortId = n.viewIdResourceName.substringAfterLast("/").take(18)
+                    } else if (interactive) {
+                        val vid = n.viewIdResourceName
+                        val shortId = vid?.substringAfterLast("/")?.take(18).orEmpty()
                         if (shortId.isNotBlank()) {
                             val key = "$shortId@${r.centerX() / 20},${r.centerY() / 20}"
                             if (seen.add(key)) {
