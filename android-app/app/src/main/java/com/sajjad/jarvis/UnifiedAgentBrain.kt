@@ -25,7 +25,7 @@ object UnifiedAgentBrain {
     private val GENERIC_UPPER_TAG_RE = Regex("""\[[A-Z][A-Z0-9_]{2,28}\]""")
 
     val VALID_ACTIONS = setOf(
-        "none", "tap", "tap_label", "long_press", "double_tap", "swipe", "scroll",
+        "none", "tap", "tap_xy", "tap_label", "long_press", "double_tap", "swipe", "scroll",
         "drag", "type", "press_enter", "open_app", "open_camera", "switch_camera",
         "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
     )
@@ -629,7 +629,8 @@ object UnifiedAgentBrain {
         return when (norm) {
             "openapp", "launch_app", "launchapp", "open", "start_app", "startapp", "app" -> "open_app"
             "opencamera", "camera", "launch_camera", "launchcamera" -> "open_camera"
-            "taplabel", "click", "click_label", "press_label" -> "tap_label"
+            "taplabel", "click", "click_label", "press_label", "tap_text", "select", "press", "open_item", "touch" -> "tap_label"
+            "tap_xy", "tapxy", "click_xy", "clickxy", "tap_at", "tapat" -> "tap_xy"
             "pressenter", "enter", "submit" -> "press_enter"
             "switchcamera", "flip_camera", "flipcamera" -> "switch_camera"
             "takephoto", "shutter", "capture_photo" -> "take_photo"
@@ -1177,10 +1178,20 @@ object UnifiedAgentBrain {
                 }
             }
             "recents" -> acc?.performRecents() ?: false
-            "tap" -> {
+            "tap_xy" -> {
                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+            }
+            "tap" -> {
+                if (acc == null) return false
+                if (decision.x > 0 && decision.y > 0) {
+                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                    acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+                } else {
+                    val target = decision.label.ifBlank { decision.text }
+                    if (target.isBlank()) false else findAndTapLabelNode(context, acc, target)
+                }
             }
             "highlight" -> {
                 if (decision.x <= 0 && decision.y <= 0) return false
@@ -1700,9 +1711,10 @@ object UnifiedAgentBrain {
                 val failSig = "${decision.action}|${decision.label}|${decision.direction}"
                 consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
                 lastFailureSig = failSig
-                val errMsg = "Couldn't ${decision.action.replace('_', ' ')}."
+                val tapDiag = JarvisAccessibilityService.instance?.lastTapDiagnostic.orEmpty()
+                val errMsg = if (tapDiag.isNotBlank()) tapDiag else "Couldn't ${decision.action.replace('_', ' ')}."
                 if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {
-                    val stallMsg = "Got stuck after $consecutiveFailures tries — stopping."
+                    val stallMsg = if (tapDiag.isNotBlank()) tapDiag else "Got stuck after $consecutiveFailures tries — stopping."
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stallMsg)
                     return decision.copy(reply = stallMsg, done = false)
                 }
@@ -1757,39 +1769,56 @@ object UnifiedAgentBrain {
         rawLabel: String
     ): Boolean {
         val needles = expandSynonyms(rawLabel)
-        if (needles.isEmpty()) return false
-        val root = acc.rootInActiveWindow ?: return false
-        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) } ?: return false
-        val rect = Rect()
-        found.getBoundsInScreen(rect)
-        if (!rect.isEmpty) {
-            val cx = rect.centerX().toFloat()
-            val cy = rect.centerY().toFloat()
-            GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+        val root = acc.getForegroundAppRoot() ?: run {
+            acc.lastTapDiagnostic = "No foreground window"
+            return false
         }
-        // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
-        var target: AccessibilityNodeInfo? = found
-        var depth = 0
-        while (target != null && depth < 4) {
-            if (target.isClickable) {
-                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                break
+        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) }
+        if (found != null) {
+            val rect = Rect()
+            found.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
             }
-            target = target.parent
-            depth++
+            // Prefer real coordinate gesture for reliability on custom views (Instagram stories, Telegram rows, Compose),
+            // trying ACTION_CLICK first only if bounds are unavailable.
+            if (rect.width() > 0 && rect.height() > 0) {
+                val tapped = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+                if (tapped) return true
+            }
+            var target: AccessibilityNodeInfo? = found
+            var depth = 0
+            while (target != null && depth < 4) {
+                if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                target = target.parent
+                depth++
+            }
+            return false
         }
-        return if (!rect.isEmpty) {
-            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-        } else {
-            false
+
+        // Live v8.3.0 wiring: ordinal ("first story", "3rd from left", "دومی") & fuzzy STT matching!
+        val screenItems = acc.captureScreenItems(MAX_INDEXED_NODES)
+        val ordinalHit = resolveOrdinalElement(rawLabel, screenItems)
+        if (ordinalHit != null) {
+            GhostCursorOverlay.showTap(context, ordinalHit.cx.toFloat(), ordinalHit.cy.toFloat(), useAccessibilityOverlay = true)
+            return acc.tapAtCoordinates(ordinalHit.cx.toFloat(), ordinalHit.cy.toFloat())
         }
+        val fuzzyHit = fuzzyMatchVisibleItem(rawLabel, screenItems)
+        if (fuzzyHit != null) {
+            GhostCursorOverlay.showTap(context, fuzzyHit.cx.toFloat(), fuzzyHit.cy.toFloat(), useAccessibilityOverlay = true)
+            return acc.tapAtCoordinates(fuzzyHit.cx.toFloat(), fuzzyHit.cy.toFloat())
+        }
+        acc.lastTapDiagnostic = "No match for '${rawLabel.take(24)}'"
+        return false
     }
 
     private fun findNodeByLabel(node: AccessibilityNodeInfo?, needle: String): AccessibilityNodeInfo? {
         if (node == null) return null
         val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
         val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        if (t.contains(needle) || d.contains(needle)) return node
+        val h = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) node.hintText?.toString()?.lowercase(Locale.ROOT).orEmpty() else ""
+        val vid = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+        if (t.contains(needle) || d.contains(needle) || h.contains(needle) || vid.contains(needle)) return node
         for (i in 0 until node.childCount) {
             val res = findNodeByLabel(node.getChild(i), needle)
             if (res != null) return res

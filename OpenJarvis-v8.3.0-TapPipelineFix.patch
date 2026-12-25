@@ -1,0 +1,422 @@
+From 8d89b53f65f74b20568896e64b96c8d32e4c2195 Mon Sep 17 00:00:00 2001
+From: OpenJarvis Developer <developer@openjarvis.local>
+Date: Fri, 25 Dec 2026 05:31:27 +0000
+Subject: [PATCH] fix(v8.3.0): wire tap_xy/label aliases, foreground
+ TYPE_APPLICATION root, 90ms GestureResultCallback tap, live ordinal/fuzzy
+ fallback
+
+---
+ android-app/app/build.gradle.kts              |   4 +-
+ .../jarvis/JarvisAccessibilityService.kt      | 152 +++++++++++++++++-
+ .../com/sajjad/jarvis/UnifiedAgentBrain.kt    |  87 ++++++----
+ .../com/sajjad/jarvis/V830TapPipelineTest.kt  |  47 ++++++
+ 4 files changed, 251 insertions(+), 39 deletions(-)
+ create mode 100644 android-app/app/src/test/java/com/sajjad/jarvis/V830TapPipelineTest.kt
+
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index a96165c3..823b1054 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 80
+-        versionName = "8.2.1"
++        versionCode = 81
++        versionName = "8.3.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index 1386aa0a..704d0ef5 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -10,6 +10,10 @@ import android.content.IntentFilter
+ import android.graphics.Bitmap
+ import android.graphics.Path
+ import android.graphics.Rect
++import java.util.concurrent.TimeUnit
++import java.util.concurrent.CountDownLatch
++import android.view.accessibility.AccessibilityWindowInfo
++import android.accessibilityservice.AccessibilityServiceInfo
+ import android.hardware.camera2.CameraCharacteristics
+ import android.os.Build
+ import android.os.Bundle
+@@ -74,6 +78,9 @@ class JarvisAccessibilityService : AccessibilityService() {
+ 
+     companion object {
+         private const val TAG = "JarvisAccessibility"
++        const val TAP_GESTURE_DURATION_MS = 90L
++        const val TAP_GESTURE_START_DELAY_MS = 10L
++        const val TAP_RESULT_WAIT_MS = 350L
+ 
+         @Volatile
+         var instance: JarvisAccessibilityService? = null
+@@ -770,16 +777,103 @@ class JarvisAccessibilityService : AccessibilityService() {
+         return false
+     }
+ 
++    @Volatile
++    var lastTapDiagnostic: String = ""
++
++    fun hasGestureCapability(): Boolean {
++        return try {
++            val info = serviceInfo ?: return true
++            (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
++        } catch (_: Throwable) {
++            true
++        }
++    }
++
++    /**
++     * Prefers the largest visible foreground TYPE_APPLICATION window over bare
++     * rootInActiveWindow (which can point to the system bar, keyboard, or an overlay).
++     */
++    fun getForegroundAppRoot(): AccessibilityNodeInfo? {
++        try {
++            val winList = windows
++            if (!winList.isNullOrEmpty()) {
++                var bestRoot: AccessibilityNodeInfo? = null
++                var bestArea = -1L
++                for (w in winList) {
++                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
++                    val r = w.root ?: continue
++                    val pkg = r.packageName?.toString().orEmpty()
++                    if (pkg == packageName) continue
++                    val rect = Rect()
++                    w.getBoundsInScreen(rect)
++                    val area = rect.width().toLong() * rect.height().toLong()
++                    if (w.isActive || area > bestArea) {
++                        bestRoot = r
++                        bestArea = area
++                        if (w.isActive && area > 100_000L) break
++                    }
++                }
++                if (bestRoot != null) return bestRoot
++            }
++        } catch (_: Throwable) {
++        }
++        return rootInActiveWindow
++    }
++
+     fun tapAtCoordinates(x: Float, y: Float): Boolean {
++        lastTapDiagnostic = ""
++        if (!hasGestureCapability()) {
++            lastTapDiagnostic = "Tap blocked: gestures off"
++            Log.w(TAG, lastTapDiagnostic)
++            return false
++        }
+         val (sw, sh) = getScreenDimensions()
+-        val cx = x.coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
+-        val cy = y.coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
++        val cx = x.coerceIn(1f, (sw - 2).coerceAtLeast(1).toFloat())
++        val cy = y.coerceIn(1f, (sh - 2).coerceAtLeast(1).toFloat())
+         val path = Path().apply { moveTo(cx, cy) }
+-        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
++        val stroke = GestureDescription.StrokeDescription(path, TAP_GESTURE_START_DELAY_MS, TAP_GESTURE_DURATION_MS)
+         val gesture = GestureDescription.Builder().addStroke(stroke).build()
+-        val dispatched = dispatchGesture(gesture, null, null)
+-        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched")
+-        return dispatched
++
++        val onMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
++        if (onMain) {
++            val dispatched = dispatchGesture(gesture, null, null)
++            if (!dispatched) {
++                lastTapDiagnostic = "Tap rejected at ${cx.toInt()},${cy.toInt()}"
++            }
++            Log.i(TAG, "tapAtCoordinates(main) ($cx, $cy) dispatched=$dispatched")
++            return dispatched
++        }
++
++        val latch = CountDownLatch(1)
++        var completed = false
++        var cancelled = false
++        val callback = object : GestureResultCallback() {
++            override fun onCompleted(gestureDescription: GestureDescription?) {
++                completed = true
++                latch.countDown()
++            }
++            override fun onCancelled(gestureDescription: GestureDescription?) {
++                cancelled = true
++                latch.countDown()
++            }
++        }
++        val dispatched = dispatchGesture(gesture, callback, null)
++        if (!dispatched) {
++            lastTapDiagnostic = "Tap rejected at ${cx.toInt()},${cy.toInt()}"
++            Log.w(TAG, lastTapDiagnostic)
++            return false
++        }
++        try {
++            latch.await(TAP_RESULT_WAIT_MS, TimeUnit.MILLISECONDS)
++        } catch (_: InterruptedException) {
++        }
++        if (cancelled) {
++            lastTapDiagnostic = "Tap cancelled at ${cx.toInt()},${cy.toInt()}"
++            Log.w(TAG, lastTapDiagnostic)
++            return false
++        }
++        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched completed=$completed")
++        return true
+     }
+ 
+     fun clickNodeOrParent(node: AccessibilityNodeInfo?): Boolean {
+@@ -1741,7 +1835,7 @@ class JarvisAccessibilityService : AccessibilityService() {
+      * to any visible non-empty EditText (works even when the keyboard was dismissed!).
+      */
+     fun findActiveInputNode(): AccessibilityNodeInfo? {
+-        val root = rootInActiveWindow ?: return null
++        val root = getForegroundAppRoot() ?: return null
+         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+         if (focused != null && focused.isEditable && focused.isVisibleToUser) return focused
+         var nonEmptyFallback: AccessibilityNodeInfo? = null
+@@ -1870,8 +1964,50 @@ class JarvisAccessibilityService : AccessibilityService() {
+      * Captures clickable/focusable nodes with text, contentDescription, hintText,
+      * viewIdResourceName, or non-trivial icon/story containers across ALL apps.
+      */
++    /**
++     * Returns structured visible interactive screen items with exact @x,y pixel centers
++     * so resolveOrdinalElement(...) and fuzzyMatchVisibleItem(...) run on live UI trees.
++     */
++    fun captureScreenItems(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): List<UnifiedAgentBrain.ScreenItem> {
++        val root = getForegroundAppRoot() ?: return emptyList()
++        val items = mutableListOf<UnifiedAgentBrain.ScreenItem>()
++        val seen = HashSet<String>()
++        fun walk(n: AccessibilityNodeInfo?) {
++            if (n == null || items.size >= maxItems) return
++            if (n.isVisibleToUser) {
++                val r = Rect()
++                n.getBoundsInScreen(r)
++                if (r.width() > 16 && r.height() > 16) {
++                    val txt = n.text?.toString()?.trim().orEmpty()
++                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
++                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.hintText?.toString()?.trim().orEmpty() else ""
++                    val rawLabel = txt.ifBlank { desc }.ifBlank { hint }.take(32).replace("\n", " ")
++                    val interactive = n.isClickable || n.isFocusable || n.isEditable
++                    if (interactive && rawLabel.isNotBlank()) {
++                        val key = "${rawLabel.lowercase(Locale.ROOT)}@${r.centerX() / 20},${r.centerY() / 20}"
++                        if (seen.add(key)) {
++                            items.add(UnifiedAgentBrain.ScreenItem(rawLabel, r.centerX(), r.centerY(), n.isClickable))
++                        }
++                    } else if (interactive) {
++                        val vid = n.viewIdResourceName
++                        val shortId = vid?.substringAfterLast("/")?.take(18).orEmpty()
++                        if (shortId.isNotBlank()) {
++                            val key = "$shortId@${r.centerX() / 20},${r.centerY() / 20}"
++                            if (seen.add(key)) {
++                                items.add(UnifiedAgentBrain.ScreenItem(shortId, r.centerX(), r.centerY(), n.isClickable))
++                            }
++                        }
++                    }
++                }
++            }
++            for (i in 0 until n.childCount) walk(n.getChild(i))
++        }
++        walk(root)
++        return items
++    }
++
+     fun captureCompactScreenElements(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): String {
+-        val root = rootInActiveWindow ?: return ""
++        val root = getForegroundAppRoot() ?: return ""
+         val items = mutableListOf<String>()
+         val seen = HashSet<String>()
+         fun walk(n: AccessibilityNodeInfo?) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 7270ef1a..956ea28d 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -25,7 +25,7 @@ object UnifiedAgentBrain {
+     private val GENERIC_UPPER_TAG_RE = Regex("""\[[A-Z][A-Z0-9_]{2,28}\]""")
+ 
+     val VALID_ACTIONS = setOf(
+-        "none", "tap", "tap_label", "long_press", "double_tap", "swipe", "scroll",
++        "none", "tap", "tap_xy", "tap_label", "long_press", "double_tap", "swipe", "scroll",
+         "drag", "type", "press_enter", "open_app", "open_camera", "switch_camera",
+         "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
+     )
+@@ -629,7 +629,8 @@ object UnifiedAgentBrain {
+         return when (norm) {
+             "openapp", "launch_app", "launchapp", "open", "start_app", "startapp", "app" -> "open_app"
+             "opencamera", "camera", "launch_camera", "launchcamera" -> "open_camera"
+-            "taplabel", "click", "click_label", "press_label" -> "tap_label"
++            "taplabel", "click", "click_label", "press_label", "tap_text", "select", "press", "open_item", "touch" -> "tap_label"
++            "tap_xy", "tapxy", "click_xy", "clickxy", "tap_at", "tapat" -> "tap_xy"
+             "pressenter", "enter", "submit" -> "press_enter"
+             "switchcamera", "flip_camera", "flipcamera" -> "switch_camera"
+             "takephoto", "shutter", "capture_photo" -> "take_photo"
+@@ -1177,11 +1178,21 @@ object UnifiedAgentBrain {
+                 }
+             }
+             "recents" -> acc?.performRecents() ?: false
+-            "tap" -> {
++            "tap_xy" -> {
+                 if (acc == null || (decision.x <= 0 && decision.y <= 0)) return false
+                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
+                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
+             }
++            "tap" -> {
++                if (acc == null) return false
++                if (decision.x > 0 && decision.y > 0) {
++                    GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
++                    acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
++                } else {
++                    val target = decision.label.ifBlank { decision.text }
++                    if (target.isBlank()) false else findAndTapLabelNode(context, acc, target)
++                }
++            }
+             "highlight" -> {
+                 if (decision.x <= 0 && decision.y <= 0) return false
+                 GhostCursorOverlay.showHighlightRing(context, decision.x.toFloat(), decision.y.toFloat(), radiusPx = 64f, label = decision.label)
+@@ -1700,9 +1711,10 @@ object UnifiedAgentBrain {
+                 val failSig = "${decision.action}|${decision.label}|${decision.direction}"
+                 consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
+                 lastFailureSig = failSig
+-                val errMsg = "Couldn't ${decision.action.replace('_', ' ')}."
++                val tapDiag = JarvisAccessibilityService.instance?.lastTapDiagnostic.orEmpty()
++                val errMsg = if (tapDiag.isNotBlank()) tapDiag else "Couldn't ${decision.action.replace('_', ' ')}."
+                 if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {
+-                    val stallMsg = "Got stuck after $consecutiveFailures tries — stopping."
++                    val stallMsg = if (tapDiag.isNotBlank()) tapDiag else "Got stuck after $consecutiveFailures tries — stopping."
+                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stallMsg)
+                     return decision.copy(reply = stallMsg, done = false)
+                 }
+@@ -1757,39 +1769,56 @@ object UnifiedAgentBrain {
+         rawLabel: String
+     ): Boolean {
+         val needles = expandSynonyms(rawLabel)
+-        if (needles.isEmpty()) return false
+-        val root = acc.rootInActiveWindow ?: return false
+-        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) } ?: return false
+-        val rect = Rect()
+-        found.getBoundsInScreen(rect)
+-        if (!rect.isEmpty) {
+-            val cx = rect.centerX().toFloat()
+-            val cy = rect.centerY().toFloat()
+-            GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
++        val root = acc.getForegroundAppRoot() ?: run {
++            acc.lastTapDiagnostic = "No foreground window"
++            return false
+         }
+-        // Walk up to clickable parent row/container first (handles non-clickable child TextViews like chat rows!)
+-        var target: AccessibilityNodeInfo? = found
+-        var depth = 0
+-        while (target != null && depth < 4) {
+-            if (target.isClickable) {
+-                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+-                break
+-            }
+-            target = target.parent
+-            depth++
++        val found = needles.firstNotNullOfOrNull { findNodeByLabel(root, it) }
++        if (found != null) {
++            val rect = Rect()
++            found.getBoundsInScreen(rect)
++            if (rect.width() > 0 && rect.height() > 0) {
++                GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
++            }
++            // Prefer real coordinate gesture for reliability on custom views (Instagram stories, Telegram rows, Compose),
++            // trying ACTION_CLICK first only if bounds are unavailable.
++            if (rect.width() > 0 && rect.height() > 0) {
++                val tapped = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
++                if (tapped) return true
++            }
++            var target: AccessibilityNodeInfo? = found
++            var depth = 0
++            while (target != null && depth < 4) {
++                if (target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
++                target = target.parent
++                depth++
++            }
++            return false
+         }
+-        return if (!rect.isEmpty) {
+-            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+-        } else {
+-            false
++
++        // Live v8.3.0 wiring: ordinal ("first story", "3rd from left", "دومی") & fuzzy STT matching!
++        val screenItems = acc.captureScreenItems(MAX_INDEXED_NODES)
++        val ordinalHit = resolveOrdinalElement(rawLabel, screenItems)
++        if (ordinalHit != null) {
++            GhostCursorOverlay.showTap(context, ordinalHit.cx.toFloat(), ordinalHit.cy.toFloat(), useAccessibilityOverlay = true)
++            return acc.tapAtCoordinates(ordinalHit.cx.toFloat(), ordinalHit.cy.toFloat())
+         }
++        val fuzzyHit = fuzzyMatchVisibleItem(rawLabel, screenItems)
++        if (fuzzyHit != null) {
++            GhostCursorOverlay.showTap(context, fuzzyHit.cx.toFloat(), fuzzyHit.cy.toFloat(), useAccessibilityOverlay = true)
++            return acc.tapAtCoordinates(fuzzyHit.cx.toFloat(), fuzzyHit.cy.toFloat())
++        }
++        acc.lastTapDiagnostic = "No match for '${rawLabel.take(24)}'"
++        return false
+     }
+ 
+     private fun findNodeByLabel(node: AccessibilityNodeInfo?, needle: String): AccessibilityNodeInfo? {
+         if (node == null) return null
+         val t = node.text?.toString()?.lowercase(Locale.ROOT).orEmpty()
+         val d = node.contentDescription?.toString()?.lowercase(Locale.ROOT).orEmpty()
+-        if (t.contains(needle) || d.contains(needle)) return node
++        val h = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) node.hintText?.toString()?.lowercase(Locale.ROOT).orEmpty() else ""
++        val vid = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
++        if (t.contains(needle) || d.contains(needle) || h.contains(needle) || vid.contains(needle)) return node
+         for (i in 0 until node.childCount) {
+             val res = findNodeByLabel(node.getChild(i), needle)
+             if (res != null) return res
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V830TapPipelineTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V830TapPipelineTest.kt
+new file mode 100644
+index 00000000..af4711c3
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V830TapPipelineTest.kt
+@@ -0,0 +1,47 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM regression tests for OpenJarvis v8.3.0 end-to-end tap pipeline:
++ * 1. All tap/click action aliases map onto valid executable actions (never "none").
++ * 2. Reliable gesture duration (>= 75ms) to avoid dropped taps on Xiaomi/MIUI/Samsung.
++ * 3. Ordinal and fuzzy matching helpers resolve story/row elements cleanly.
++ */
++class V830TapPipelineTest {
++
++    @Test
++    fun normalizeActionName_mapsAllTapAndClickAliasesToExecutableActions() {
++        assertEquals("tap_xy", UnifiedAgentBrain.normalizeActionName("tap_xy"))
++        assertEquals("tap_xy", UnifiedAgentBrain.normalizeActionName("click_xy"))
++        assertEquals("tap_xy", UnifiedAgentBrain.normalizeActionName("tap_at"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("tap_label"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("click"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("select"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("press"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("tap_text"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("open_item"))
++        assertEquals("tap_label", UnifiedAgentBrain.normalizeActionName("touch"))
++        assertTrue("tap_xy" in UnifiedAgentBrain.VALID_ACTIONS)
++    }
++
++    @Test
++    fun tapGestureDuration_isAtLeast75MsForOemReliability() {
++        assertTrue(JarvisAccessibilityService.TAP_GESTURE_DURATION_MS >= 75L)
++        assertTrue(JarvisAccessibilityService.TAP_GESTURE_START_DELAY_MS >= 0L)
++        assertTrue(JarvisAccessibilityService.TAP_RESULT_WAIT_MS >= 200L)
++    }
++
++    @Test
++    fun ordinalAndFuzzyHelpers_matchVisibleStoryAndChatItems() {
++        val items = listOf(
++            UnifiedAgentBrain.ScreenItem("Your story", 140, 320),
++            UnifiedAgentBrain.ScreenItem("tchalamet", 380, 320),
++            UnifiedAgentBrain.ScreenItem("Holkimanyus", 400, 620)
++        )
++        assertEquals("tchalamet", UnifiedAgentBrain.resolveOrdinalElement("second story", items)?.label)
++        assertEquals("Holkimanyus", UnifiedAgentBrain.fuzzyMatchVisibleItem("holky manyus", items)?.label)
++    }
++}
+-- 
+2.39.5
+

@@ -10,6 +10,10 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.CountDownLatch
+import android.view.accessibility.AccessibilityWindowInfo
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.os.Bundle
@@ -74,6 +78,9 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "JarvisAccessibility"
+        const val TAP_GESTURE_DURATION_MS = 90L
+        const val TAP_GESTURE_START_DELAY_MS = 10L
+        const val TAP_RESULT_WAIT_MS = 350L
 
         @Volatile
         var instance: JarvisAccessibilityService? = null
@@ -770,16 +777,103 @@ class JarvisAccessibilityService : AccessibilityService() {
         return false
     }
 
+    @Volatile
+    var lastTapDiagnostic: String = ""
+
+    fun hasGestureCapability(): Boolean {
+        return try {
+            val info = serviceInfo ?: return true
+            (info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
+     * Prefers the largest visible foreground TYPE_APPLICATION window over bare
+     * rootInActiveWindow (which can point to the system bar, keyboard, or an overlay).
+     */
+    fun getForegroundAppRoot(): AccessibilityNodeInfo? {
+        try {
+            val winList = windows
+            if (!winList.isNullOrEmpty()) {
+                var bestRoot: AccessibilityNodeInfo? = null
+                var bestArea = -1L
+                for (w in winList) {
+                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    val r = w.root ?: continue
+                    val pkg = r.packageName?.toString().orEmpty()
+                    if (pkg == packageName) continue
+                    val rect = Rect()
+                    w.getBoundsInScreen(rect)
+                    val area = rect.width().toLong() * rect.height().toLong()
+                    if (w.isActive || area > bestArea) {
+                        bestRoot = r
+                        bestArea = area
+                        if (w.isActive && area > 100_000L) break
+                    }
+                }
+                if (bestRoot != null) return bestRoot
+            }
+        } catch (_: Throwable) {
+        }
+        return rootInActiveWindow
+    }
+
     fun tapAtCoordinates(x: Float, y: Float): Boolean {
+        lastTapDiagnostic = ""
+        if (!hasGestureCapability()) {
+            lastTapDiagnostic = "Tap blocked: gestures off"
+            Log.w(TAG, lastTapDiagnostic)
+            return false
+        }
         val (sw, sh) = getScreenDimensions()
-        val cx = x.coerceIn(1f, (sw - 1).coerceAtLeast(1).toFloat())
-        val cy = y.coerceIn(1f, (sh - 1).coerceAtLeast(1).toFloat())
+        val cx = x.coerceIn(1f, (sw - 2).coerceAtLeast(1).toFloat())
+        val cy = y.coerceIn(1f, (sh - 2).coerceAtLeast(1).toFloat())
         val path = Path().apply { moveTo(cx, cy) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+        val stroke = GestureDescription.StrokeDescription(path, TAP_GESTURE_START_DELAY_MS, TAP_GESTURE_DURATION_MS)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        val dispatched = dispatchGesture(gesture, null, null)
-        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched")
-        return dispatched
+
+        val onMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+        if (onMain) {
+            val dispatched = dispatchGesture(gesture, null, null)
+            if (!dispatched) {
+                lastTapDiagnostic = "Tap rejected at ${cx.toInt()},${cy.toInt()}"
+            }
+            Log.i(TAG, "tapAtCoordinates(main) ($cx, $cy) dispatched=$dispatched")
+            return dispatched
+        }
+
+        val latch = CountDownLatch(1)
+        var completed = false
+        var cancelled = false
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                completed = true
+                latch.countDown()
+            }
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                cancelled = true
+                latch.countDown()
+            }
+        }
+        val dispatched = dispatchGesture(gesture, callback, null)
+        if (!dispatched) {
+            lastTapDiagnostic = "Tap rejected at ${cx.toInt()},${cy.toInt()}"
+            Log.w(TAG, lastTapDiagnostic)
+            return false
+        }
+        try {
+            latch.await(TAP_RESULT_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        if (cancelled) {
+            lastTapDiagnostic = "Tap cancelled at ${cx.toInt()},${cy.toInt()}"
+            Log.w(TAG, lastTapDiagnostic)
+            return false
+        }
+        Log.i(TAG, "tapAtCoordinates ($cx, $cy) dispatched=$dispatched completed=$completed")
+        return true
     }
 
     fun clickNodeOrParent(node: AccessibilityNodeInfo?): Boolean {
@@ -1741,7 +1835,7 @@ class JarvisAccessibilityService : AccessibilityService() {
      * to any visible non-empty EditText (works even when the keyboard was dismissed!).
      */
     fun findActiveInputNode(): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val root = getForegroundAppRoot() ?: return null
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (focused != null && focused.isEditable && focused.isVisibleToUser) return focused
         var nonEmptyFallback: AccessibilityNodeInfo? = null
@@ -1870,8 +1964,50 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Captures clickable/focusable nodes with text, contentDescription, hintText,
      * viewIdResourceName, or non-trivial icon/story containers across ALL apps.
      */
+    /**
+     * Returns structured visible interactive screen items with exact @x,y pixel centers
+     * so resolveOrdinalElement(...) and fuzzyMatchVisibleItem(...) run on live UI trees.
+     */
+    fun captureScreenItems(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): List<UnifiedAgentBrain.ScreenItem> {
+        val root = getForegroundAppRoot() ?: return emptyList()
+        val items = mutableListOf<UnifiedAgentBrain.ScreenItem>()
+        val seen = HashSet<String>()
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null || items.size >= maxItems) return
+            if (n.isVisibleToUser) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 16 && r.height() > 16) {
+                    val txt = n.text?.toString()?.trim().orEmpty()
+                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) n.hintText?.toString()?.trim().orEmpty() else ""
+                    val rawLabel = txt.ifBlank { desc }.ifBlank { hint }.take(32).replace("\n", " ")
+                    val interactive = n.isClickable || n.isFocusable || n.isEditable
+                    if (interactive && rawLabel.isNotBlank()) {
+                        val key = "${rawLabel.lowercase(Locale.ROOT)}@${r.centerX() / 20},${r.centerY() / 20}"
+                        if (seen.add(key)) {
+                            items.add(UnifiedAgentBrain.ScreenItem(rawLabel, r.centerX(), r.centerY(), n.isClickable))
+                        }
+                    } else if (interactive) {
+                        val vid = n.viewIdResourceName
+                        val shortId = vid?.substringAfterLast("/")?.take(18).orEmpty()
+                        if (shortId.isNotBlank()) {
+                            val key = "$shortId@${r.centerX() / 20},${r.centerY() / 20}"
+                            if (seen.add(key)) {
+                                items.add(UnifiedAgentBrain.ScreenItem(shortId, r.centerX(), r.centerY(), n.isClickable))
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i))
+        }
+        walk(root)
+        return items
+    }
+
     fun captureCompactScreenElements(maxItems: Int = UnifiedAgentBrain.MAX_INDEXED_NODES): String {
-        val root = rootInActiveWindow ?: return ""
+        val root = getForegroundAppRoot() ?: return ""
         val items = mutableListOf<String>()
         val seen = HashSet<String>()
         fun walk(n: AccessibilityNodeInfo?) {
