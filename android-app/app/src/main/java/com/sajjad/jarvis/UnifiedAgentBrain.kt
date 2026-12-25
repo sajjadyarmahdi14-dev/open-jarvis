@@ -144,14 +144,14 @@ object UnifiedAgentBrain {
      */
     fun parsePlaySongQuery(rawText: String): String? {
         val norm = rawText.trim()
-            .replace(Regex("^(?i)(?:hey\s+|hi\s+|ok\s+)?jarvis[,:\s]+"), "")
-            .replace(Regex("^(?:هی\s+|سلام\s+)?جارویس[،,:\s]+"), "")
-            .replace(Regex("[.!?،؟]+$"), "")
+            .replace(Regex("""(?i)^(?:hey\s+|hi\s+|ok\s+)?jarvis[,:\s]+"""), "")
+            .replace(Regex("""^(?:هی\s+|سلام\s+)?جارویس[،,:\s]+"""), "")
+            .replace(Regex("""[.!?،؟]+$"""), "")
             .trim()
         if (norm.isBlank()) return null
 
-        val faMatch = Regex("^(?:آهنگ|موزیک|ترانه)\s+(.+?)\s*(?:رو\s*)?(?:پخش کن|بزار|بگذار|پلی کن)$").find(norm)
-            ?: Regex("^(?:پخش|پلی کن)\s+(?:آهنگ|موزیک|ترانه)\s+(.+)$").find(norm)
+        val faMatch = Regex("""^(?:آهنگ|موزیک|ترانه)\s+(.+?)\s*(?:رو\s*)?(?:پخش کن|بزار|بگذار|پلی کن)$""").find(norm)
+            ?: Regex("""^(?:پخش|پلی کن)\s+(?:آهنگ|موزیک|ترانه)\s+(.+)$""").find(norm)
         if (faMatch != null) {
             val q = faMatch.groupValues[1].trim()
             return if (q.length >= 2) q else null
@@ -161,8 +161,8 @@ object UnifiedAgentBrain {
         if (!low.startsWith("play ")) return null
         var rest = norm.substring(5).trim()
         rest = rest
-            .replace(Regex("^(?i)(?:the\s+)?(?:song|track|music|single)\s+"), "")
-            .replace(Regex("^(?i)a\s+song\s+(?:called\s+)?"), "")
+            .replace(Regex("""(?i)^(?:the\s+)?(?:song|track|music|single)\s+"""), "")
+            .replace(Regex("""(?i)^a\s+song\s+(?:called\s+)?"""), "")
             .trim()
         return if (rest.length >= 2) rest else null
     }
