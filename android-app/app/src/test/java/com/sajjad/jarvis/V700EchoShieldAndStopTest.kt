@@ -56,7 +56,7 @@ class V700EchoShieldAndStopTest {
     @Test
     fun defaults_hideStickerPilotAndSetSnappySilenceThresholds() {
         assertFalse(StickerPilotOverlay.isVisibleEnabled)
-        assertEquals(650L, BargeInController.POST_TTS_ECHO_COOLDOWN_MS)
+        assertEquals(300L, BargeInController.POST_TTS_ECHO_COOLDOWN_MS)
         assertEquals(1400L, NativeSpeechRecognizerManager.DEFAULT_COMPLETE_SILENCE_MS)
         assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
         assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
