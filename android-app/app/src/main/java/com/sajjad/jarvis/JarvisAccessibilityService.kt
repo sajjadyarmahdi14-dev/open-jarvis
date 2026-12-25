@@ -326,6 +326,11 @@ class JarvisAccessibilityService : AccessibilityService() {
                 val pkg = event.packageName?.toString().orEmpty()
                 val cls = event.className?.toString().orEmpty()
                 if (pkg.isNotBlank() && pkg != packageName) {
+                    if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                        lastWindowPackage = pkg
+                        lastWindowId = event.windowId
+                        lastWindowChangedAtMs = System.currentTimeMillis()
+                    }
                     val sampleText = event.text?.joinToString(" ") { it?.toString().orEmpty() }.orEmpty()
                     AlwaysOnScreenContext.recordSnapshot(
                         packageName = pkg,
@@ -779,6 +784,15 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     @Volatile
     var lastTapDiagnostic: String = ""
+
+    @Volatile
+    var lastWindowPackage: String = ""
+
+    @Volatile
+    var lastWindowId: Int = -1
+
+    @Volatile
+    var lastWindowChangedAtMs: Long = 0L
 
     fun hasGestureCapability(): Boolean {
         return try {
@@ -2031,6 +2045,46 @@ class JarvisAccessibilityService : AccessibilityService() {
             if (System.currentTimeMillis() >= deadline) return false
             kotlinx.coroutines.delay(pollIntervalMs.coerceAtLeast(50L))
         }
+    }
+
+    fun doubleTapAtCoordinates(x: Float, y: Float): Boolean {
+        val first = tapAtCoordinates(x, y)
+        try { Thread.sleep(90L) } catch (_: InterruptedException) {}
+        val second = tapAtCoordinates(x, y)
+        return first || second
+    }
+
+    /**
+     * Finds an explicit Like/Heart/پسندیدن node while strictly rejecting navigation tabs
+     * (Explore, Search, Home, Profile, Reels, etc.).
+     */
+    fun findSafeLikeNode(): AccessibilityNodeInfo? {
+        for (root in getAllAppRoots()) {
+            fun walk(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                if (n == null) return null
+                if (n.isVisibleToUser && (n.isClickable || n.isFocusable)) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.width() > 16 && r.height() > 16) {
+                        val txt = n.text?.toString()?.trim().orEmpty()
+                        val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                        val vid = n.viewIdResourceName?.trim().orEmpty()
+                        val combined = "$txt $desc".trim()
+                        if (UnifiedAgentBrain.isSafeLikeCandidate(combined, vid)) {
+                            return n
+                        }
+                    }
+                }
+                for (i in 0 until n.childCount) {
+                    val hit = walk(n.getChild(i))
+                    if (hit != null) return hit
+                }
+                return null
+            }
+            val found = walk(root)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun performGlobalBack(): Boolean {

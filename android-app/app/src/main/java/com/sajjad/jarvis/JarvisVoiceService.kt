@@ -3760,6 +3760,48 @@ class JarvisVoiceService : Service() {
         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
 
+        // v8.7.0 Zero-token "play <song>" music playback fast-path: NEVER fall through to fuzzy AppLauncher!
+        val playSongQuery = UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
+        if (playSongQuery != null) {
+            val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
+            val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+                putExtra(android.app.SearchManager.QUERY, playSongQuery)
+                putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started = try {
+                if (!preferredMusicApp.isNullOrBlank()) {
+                    val resolvedPkg = AppLauncher.resolveAppWithScore(applicationContext, preferredMusicApp, packageName).first?.packageName
+                    if (!resolvedPkg.isNullOrBlank()) mediaIntent.setPackage(resolvedPkg)
+                }
+                startActivity(mediaIntent)
+                true
+            } catch (_: Throwable) {
+                try {
+                    mediaIntent.setPackage(null)
+                    startActivity(mediaIntent)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            val ack = if (started) {
+                if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
+            } else {
+                if (isFa) "برنامه پخش موسیقی برای $playSongQuery پیدا نشد." else "Couldn't launch a music player for $playSongQuery."
+            }
+            recordStandaloneSpoken(ack)
+            DynamicIslandOverlay.show(
+                applicationContext,
+                if (started) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.ERROR,
+                ack,
+                isFa
+            )
+            broadcastUiUpdate(assistantReply = ack, isAppend = false, wakeStatus = "speaking")
+            enqueueSpeech(ack, languageHint = if (isFa) "fa" else "en")
+            return
+        }
+
         // v8.2.0 Zero-token standalone "send it" / "بفرست" fast-path: submit immediately without LLM round-trip
         if (UnifiedAgentBrain.isStandaloneSendCommand(resolvedClean)) {
             activeTurnJob?.cancel()

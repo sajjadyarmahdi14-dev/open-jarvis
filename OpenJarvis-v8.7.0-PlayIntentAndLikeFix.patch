@@ -1,0 +1,348 @@
+From 21f9d4ffa08daddc59c321370e34563579af8445 Mon Sep 17 00:00:00 2001
+From: OpenJarvis Developer <developer@openjarvis.local>
+Date: Fri, 25 Dec 2026 12:23:11 +0000
+Subject: [PATCH] fix(v8.7.0): route 'play <song>' to MEDIA_PLAY_FROM_SEARCH,
+ safe Like/double-tap guard, rich window-event screen signature
+
+---
+ android-app/app/build.gradle.kts              |   4 +-
+ .../jarvis/JarvisAccessibilityService.kt      |  54 ++++++++++
+ .../com/sajjad/jarvis/JarvisVoiceService.kt   |  42 ++++++++
+ .../com/sajjad/jarvis/UnifiedAgentBrain.kt    | 100 +++++++++++++++++-
+ .../jarvis/V870PlayIntentAndLikeTest.kt       |  59 +++++++++++
+ 5 files changed, 256 insertions(+), 3 deletions(-)
+ create mode 100644 android-app/app/src/test/java/com/sajjad/jarvis/V870PlayIntentAndLikeTest.kt
+
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 9b2b117e..58e2ce24 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 84
+-        versionName = "8.6.0"
++        versionCode = 85
++        versionName = "8.7.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index 5ac9c144..a725f765 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -326,6 +326,11 @@ class JarvisAccessibilityService : AccessibilityService() {
+                 val pkg = event.packageName?.toString().orEmpty()
+                 val cls = event.className?.toString().orEmpty()
+                 if (pkg.isNotBlank() && pkg != packageName) {
++                    if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
++                        lastWindowPackage = pkg
++                        lastWindowId = event.windowId
++                        lastWindowChangedAtMs = System.currentTimeMillis()
++                    }
+                     val sampleText = event.text?.joinToString(" ") { it?.toString().orEmpty() }.orEmpty()
+                     AlwaysOnScreenContext.recordSnapshot(
+                         packageName = pkg,
+@@ -780,6 +785,15 @@ class JarvisAccessibilityService : AccessibilityService() {
+     @Volatile
+     var lastTapDiagnostic: String = ""
+ 
++    @Volatile
++    var lastWindowPackage: String = ""
++
++    @Volatile
++    var lastWindowId: Int = -1
++
++    @Volatile
++    var lastWindowChangedAtMs: Long = 0L
++
+     fun hasGestureCapability(): Boolean {
+         return try {
+             val info = serviceInfo ?: return true
+@@ -2033,6 +2047,46 @@ class JarvisAccessibilityService : AccessibilityService() {
+         }
+     }
+ 
++    fun doubleTapAtCoordinates(x: Float, y: Float): Boolean {
++        val first = tapAtCoordinates(x, y)
++        try { Thread.sleep(90L) } catch (_: InterruptedException) {}
++        val second = tapAtCoordinates(x, y)
++        return first || second
++    }
++
++    /**
++     * Finds an explicit Like/Heart/پسندیدن node while strictly rejecting navigation tabs
++     * (Explore, Search, Home, Profile, Reels, etc.).
++     */
++    fun findSafeLikeNode(): AccessibilityNodeInfo? {
++        for (root in getAllAppRoots()) {
++            fun walk(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
++                if (n == null) return null
++                if (n.isVisibleToUser && (n.isClickable || n.isFocusable)) {
++                    val r = Rect()
++                    n.getBoundsInScreen(r)
++                    if (r.width() > 16 && r.height() > 16) {
++                        val txt = n.text?.toString()?.trim().orEmpty()
++                        val desc = n.contentDescription?.toString()?.trim().orEmpty()
++                        val vid = n.viewIdResourceName?.trim().orEmpty()
++                        val combined = "$txt $desc".trim()
++                        if (UnifiedAgentBrain.isSafeLikeCandidate(combined, vid)) {
++                            return n
++                        }
++                    }
++                }
++                for (i in 0 until n.childCount) {
++                    val hit = walk(n.getChild(i))
++                    if (hit != null) return hit
++                }
++                return null
++            }
++            val found = walk(root)
++            if (found != null) return found
++        }
++        return null
++    }
++
+     fun performGlobalBack(): Boolean {
+         return try {
+             performGlobalAction(GLOBAL_ACTION_BACK)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 6e8fa1d9..ad172600 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3760,6 +3760,48 @@ class JarvisVoiceService : Service() {
+         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
+         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
+ 
++        // v8.7.0 Zero-token "play <song>" music playback fast-path: NEVER fall through to fuzzy AppLauncher!
++        val playSongQuery = UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
++        if (playSongQuery != null) {
++            val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
++            val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
++                putExtra(android.app.SearchManager.QUERY, playSongQuery)
++                putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
++                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            }
++            val started = try {
++                if (!preferredMusicApp.isNullOrBlank()) {
++                    val resolvedPkg = AppLauncher.resolveAppWithScore(applicationContext, preferredMusicApp, packageName).first?.packageName
++                    if (!resolvedPkg.isNullOrBlank()) mediaIntent.setPackage(resolvedPkg)
++                }
++                startActivity(mediaIntent)
++                true
++            } catch (_: Throwable) {
++                try {
++                    mediaIntent.setPackage(null)
++                    startActivity(mediaIntent)
++                    true
++                } catch (_: Throwable) {
++                    false
++                }
++            }
++            val ack = if (started) {
++                if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
++            } else {
++                if (isFa) "برنامه پخش موسیقی برای $playSongQuery پیدا نشد." else "Couldn't launch a music player for $playSongQuery."
++            }
++            recordStandaloneSpoken(ack)
++            DynamicIslandOverlay.show(
++                applicationContext,
++                if (started) DynamicIslandOverlay.IslandState.DONE else DynamicIslandOverlay.IslandState.ERROR,
++                ack,
++                isFa
++            )
++            broadcastUiUpdate(assistantReply = ack, isAppend = false, wakeStatus = "speaking")
++            enqueueSpeech(ack, languageHint = if (isFa) "fa" else "en")
++            return
++        }
++
+         // v8.2.0 Zero-token standalone "send it" / "بفرست" fast-path: submit immediately without LLM round-trip
+         if (UnifiedAgentBrain.isStandaloneSendCommand(resolvedClean)) {
+             activeTurnJob?.cancel()
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 813c3973..63bf045b 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -130,6 +130,73 @@ object UnifiedAgentBrain {
+         return !fallbackAlreadyTried && duplicateHits >= 1
+     }
+ 
++    val LIKE_KEYWORDS = listOf("like", "heart", "favorite", "favourite", "پسندیدن", "لایک")
++    val NAV_TAB_EXCLUSIONS = listOf(
++        "explore", "search", "home", "profile", "reels", "shorts",
++        "inbox", "messages", "notifications", "shop", "discover",
++        "جستجو", "کاوش", "خانه", "پروفایل"
++    )
++
++    /**
++     * Pure-JVM music playback query extractor (v8.7.0).
++     * Extracts song query from "jarvis play dreams", "play the song dreams", "آهنگ dreams پخش کن", etc.
++     * Returns null for non-playback commands or bare "play".
++     */
++    fun parsePlaySongQuery(rawText: String): String? {
++        val norm = rawText.trim()
++            .replace(Regex("^(?i)(?:hey\s+|hi\s+|ok\s+)?jarvis[,:\s]+"), "")
++            .replace(Regex("^(?:هی\s+|سلام\s+)?جارویس[،,:\s]+"), "")
++            .replace(Regex("[.!?،؟]+$"), "")
++            .trim()
++        if (norm.isBlank()) return null
++
++        val faMatch = Regex("^(?:آهنگ|موزیک|ترانه)\s+(.+?)\s*(?:رو\s*)?(?:پخش کن|بزار|بگذار|پلی کن)$").find(norm)
++            ?: Regex("^(?:پخش|پلی کن)\s+(?:آهنگ|موزیک|ترانه)\s+(.+)$").find(norm)
++        if (faMatch != null) {
++            val q = faMatch.groupValues[1].trim()
++            return if (q.length >= 2) q else null
++        }
++
++        val low = norm.lowercase(Locale.ROOT)
++        if (!low.startsWith("play ")) return null
++        var rest = norm.substring(5).trim()
++        rest = rest
++            .replace(Regex("^(?i)(?:the\s+)?(?:song|track|music|single)\s+"), "")
++            .replace(Regex("^(?i)a\s+song\s+(?:called\s+)?"), "")
++            .trim()
++        return if (rest.length >= 2) rest else null
++    }
++
++    fun goalWantsLike(goal: String): Boolean {
++        val g = goal.trim().lowercase(Locale.ROOT)
++        if (g.isEmpty()) return false
++        return g == "like" || g.contains("like this") || g.contains("like the video") ||
++            g.contains("like video") || g.contains("like reel") || g.contains("like post") ||
++            g.contains("heart this") || g.contains("لایک") || g.contains("بپسند")
++    }
++
++    fun isSafeLikeCandidate(label: String, viewId: String = ""): Boolean {
++        val combined = "${label.trim()} ${viewId.trim()}".lowercase(Locale.ROOT)
++        if (combined.isBlank()) return false
++        if (NAV_TAB_EXCLUSIONS.any { combined.contains(it) }) return false
++        return LIKE_KEYWORDS.any { combined.contains(it) }
++    }
++
++    fun computeMediaDoubleTapPoint(screenWidth: Int, screenHeight: Int): Pair<Float, Float> {
++        val sw = screenWidth.coerceAtLeast(100)
++        val sh = screenHeight.coerceAtLeast(100)
++        return (sw / 2f) to (sh * 0.45f)
++    }
++
++    fun buildRichScreenSignature(
++        packageName: String,
++        windowId: Int,
++        elementCount: Int,
++        compactTree: String
++    ): String {
++        return "${packageName.trim()}|w=$windowId|n=$elementCount|h=${compactTree.hashCode()}"
++    }
++
+     fun shouldSkipUnchangedScreenLlmCall(
+         currentScreenSig: String,
+         lastFailedScreenSig: String,
+@@ -1623,7 +1690,38 @@ object UnifiedAgentBrain {
+             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
+             lastPackage = latestEntry?.packageName.orEmpty()
+             lastNodeCount = nodeCount
+-            val currentLoopScreenSig = compressScreenTree(screenJson).hashCode().toString()
++            val accForSig = JarvisAccessibilityService.instance
++            val currentLoopScreenSig = buildRichScreenSignature(
++                packageName = lastPackage.ifBlank { accForSig?.lastWindowPackage.orEmpty() },
++                windowId = accForSig?.lastWindowId ?: -1,
++                elementCount = nodeCount,
++                compactTree = compressScreenTree(screenJson)
++            )
++
++            // v8.7.0 Zero-token safe "like" handler: explicit Like node (never nav tabs), else center double-tap
++            if (goalWantsLike(activeGoal) && accForSig != null) {
++                val likeNode = accForSig.findSafeLikeNode()
++                val liked = if (likeNode != null) {
++                    val lRect = Rect()
++                    likeNode.getBoundsInScreen(lRect)
++                    if (lRect.width() > 0 && lRect.height() > 0) {
++                        GhostCursorOverlay.showTap(context, lRect.centerX().toFloat(), lRect.centerY().toFloat(), useAccessibilityOverlay = true)
++                        accForSig.tapAtCoordinates(lRect.centerX().toFloat(), lRect.centerY().toFloat())
++                    } else {
++                        accForSig.clickNodeOrParent(likeNode)
++                    }
++                } else {
++                    val (sw, sh) = accForSig.getScreenDimensions()
++                    val (cx, cy) = computeMediaDoubleTapPoint(sw, sh)
++                    GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
++                    accForSig.doubleTapAtCoordinates(cx, cy)
++                }
++                if (liked) {
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
++                    onProgress("", currentStep + 1, true)
++                    return AgentDecision(reply = "", action = "tap_label", label = "Like", done = true)
++                }
++            }
+ 
+             // v8.4.0 Zero-token universal modal/upsell dismiss check
+             val accPopup = JarvisAccessibilityService.instance
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V870PlayIntentAndLikeTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V870PlayIntentAndLikeTest.kt
+new file mode 100644
+index 00000000..96ab7c78
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V870PlayIntentAndLikeTest.kt
+@@ -0,0 +1,59 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM regression tests for OpenJarvis v8.7.0:
++ * 1. "play <song>" / "jarvis play the song dreams" routes to music playback, NEVER AppLauncher.
++ * 2. "like the video" / "لایک" matches real Like buttons and rejects nav tabs (Explore/Search/Home/Profile).
++ * 3. Rich screen signature includes package, windowId, and element count so Reels -> Explore is never flagged unchanged.
++ */
++class V870PlayIntentAndLikeTest {
++
++    @Test
++    fun parsePlaySongQuery_extractsSongTitleAndNeverTriggersOnAppOpen() {
++        assertEquals("dreams", UnifiedAgentBrain.parsePlaySongQuery("jarvis play dreams"))
++        assertEquals("dreams", UnifiedAgentBrain.parsePlaySongQuery("jarvis play the song dreams"))
++        assertEquals("dreams", UnifiedAgentBrain.parsePlaySongQuery("Hey Jarvis, play song dreams"))
++        assertEquals("Bohemian Rhapsody", UnifiedAgentBrain.parsePlaySongQuery("play track Bohemian Rhapsody"))
++        assertEquals("dreams", UnifiedAgentBrain.parsePlaySongQuery("آهنگ dreams پخش کن"))
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("open threads"))
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("play"))
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("send it"))
++    }
++
++    @Test
++    fun safeLikeCandidate_acceptsLikeButtonsAndRejectsNavigationTabs() {
++        assertTrue(UnifiedAgentBrain.goalWantsLike("like the video"))
++        assertTrue(UnifiedAgentBrain.goalWantsLike("like"))
++        assertTrue(UnifiedAgentBrain.goalWantsLike("لایکش کن"))
++        assertFalse(UnifiedAgentBrain.goalWantsLike("open explore"))
++
++        assertTrue(UnifiedAgentBrain.isSafeLikeCandidate("Like", "com.instagram.android:id/row_feed_button_like"))
++        assertTrue(UnifiedAgentBrain.isSafeLikeCandidate("Heart"))
++        assertTrue(UnifiedAgentBrain.isSafeLikeCandidate("پسندیدن"))
++        assertFalse(UnifiedAgentBrain.isSafeLikeCandidate("Explore", "com.instagram.android:id/search_tab"))
++        assertFalse(UnifiedAgentBrain.isSafeLikeCandidate("Search"))
++        assertFalse(UnifiedAgentBrain.isSafeLikeCandidate("Home"))
++        assertFalse(UnifiedAgentBrain.isSafeLikeCandidate("Profile"))
++        assertFalse(UnifiedAgentBrain.isSafeLikeCandidate("Reels"))
++
++        val (cx, cy) = UnifiedAgentBrain.computeMediaDoubleTapPoint(1080, 2400)
++        assertEquals(540f, cx, 0.5f)
++        assertEquals(1080f, cy, 0.5f)
++    }
++
++    @Test
++    fun buildRichScreenSignature_detectsWindowAndElementTransitions() {
++        val reelsSig = UnifiedAgentBrain.buildRichScreenSignature("com.instagram.android", 10, 18, "treeA")
++        val exploreSig = UnifiedAgentBrain.buildRichScreenSignature("com.instagram.android", 12, 24, "treeA")
++        val sameSig = UnifiedAgentBrain.buildRichScreenSignature("com.instagram.android", 10, 18, "treeA")
++        assertNotEquals(reelsSig, exploreSig)
++        assertEquals(reelsSig, sameSig)
++    }
++}
+-- 
+2.39.5
+

@@ -130,6 +130,73 @@ object UnifiedAgentBrain {
         return !fallbackAlreadyTried && duplicateHits >= 1
     }
 
+    val LIKE_KEYWORDS = listOf("like", "heart", "favorite", "favourite", "پسندیدن", "لایک")
+    val NAV_TAB_EXCLUSIONS = listOf(
+        "explore", "search", "home", "profile", "reels", "shorts",
+        "inbox", "messages", "notifications", "shop", "discover",
+        "جستجو", "کاوش", "خانه", "پروفایل"
+    )
+
+    /**
+     * Pure-JVM music playback query extractor (v8.7.0).
+     * Extracts song query from "jarvis play dreams", "play the song dreams", "آهنگ dreams پخش کن", etc.
+     * Returns null for non-playback commands or bare "play".
+     */
+    fun parsePlaySongQuery(rawText: String): String? {
+        val norm = rawText.trim()
+            .replace(Regex("^(?i)(?:hey\s+|hi\s+|ok\s+)?jarvis[,:\s]+"), "")
+            .replace(Regex("^(?:هی\s+|سلام\s+)?جارویس[،,:\s]+"), "")
+            .replace(Regex("[.!?،؟]+$"), "")
+            .trim()
+        if (norm.isBlank()) return null
+
+        val faMatch = Regex("^(?:آهنگ|موزیک|ترانه)\s+(.+?)\s*(?:رو\s*)?(?:پخش کن|بزار|بگذار|پلی کن)$").find(norm)
+            ?: Regex("^(?:پخش|پلی کن)\s+(?:آهنگ|موزیک|ترانه)\s+(.+)$").find(norm)
+        if (faMatch != null) {
+            val q = faMatch.groupValues[1].trim()
+            return if (q.length >= 2) q else null
+        }
+
+        val low = norm.lowercase(Locale.ROOT)
+        if (!low.startsWith("play ")) return null
+        var rest = norm.substring(5).trim()
+        rest = rest
+            .replace(Regex("^(?i)(?:the\s+)?(?:song|track|music|single)\s+"), "")
+            .replace(Regex("^(?i)a\s+song\s+(?:called\s+)?"), "")
+            .trim()
+        return if (rest.length >= 2) rest else null
+    }
+
+    fun goalWantsLike(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        return g == "like" || g.contains("like this") || g.contains("like the video") ||
+            g.contains("like video") || g.contains("like reel") || g.contains("like post") ||
+            g.contains("heart this") || g.contains("لایک") || g.contains("بپسند")
+    }
+
+    fun isSafeLikeCandidate(label: String, viewId: String = ""): Boolean {
+        val combined = "${label.trim()} ${viewId.trim()}".lowercase(Locale.ROOT)
+        if (combined.isBlank()) return false
+        if (NAV_TAB_EXCLUSIONS.any { combined.contains(it) }) return false
+        return LIKE_KEYWORDS.any { combined.contains(it) }
+    }
+
+    fun computeMediaDoubleTapPoint(screenWidth: Int, screenHeight: Int): Pair<Float, Float> {
+        val sw = screenWidth.coerceAtLeast(100)
+        val sh = screenHeight.coerceAtLeast(100)
+        return (sw / 2f) to (sh * 0.45f)
+    }
+
+    fun buildRichScreenSignature(
+        packageName: String,
+        windowId: Int,
+        elementCount: Int,
+        compactTree: String
+    ): String {
+        return "${packageName.trim()}|w=$windowId|n=$elementCount|h=${compactTree.hashCode()}"
+    }
+
     fun shouldSkipUnchangedScreenLlmCall(
         currentScreenSig: String,
         lastFailedScreenSig: String,
@@ -1623,7 +1690,38 @@ object UnifiedAgentBrain {
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
             lastPackage = latestEntry?.packageName.orEmpty()
             lastNodeCount = nodeCount
-            val currentLoopScreenSig = compressScreenTree(screenJson).hashCode().toString()
+            val accForSig = JarvisAccessibilityService.instance
+            val currentLoopScreenSig = buildRichScreenSignature(
+                packageName = lastPackage.ifBlank { accForSig?.lastWindowPackage.orEmpty() },
+                windowId = accForSig?.lastWindowId ?: -1,
+                elementCount = nodeCount,
+                compactTree = compressScreenTree(screenJson)
+            )
+
+            // v8.7.0 Zero-token safe "like" handler: explicit Like node (never nav tabs), else center double-tap
+            if (goalWantsLike(activeGoal) && accForSig != null) {
+                val likeNode = accForSig.findSafeLikeNode()
+                val liked = if (likeNode != null) {
+                    val lRect = Rect()
+                    likeNode.getBoundsInScreen(lRect)
+                    if (lRect.width() > 0 && lRect.height() > 0) {
+                        GhostCursorOverlay.showTap(context, lRect.centerX().toFloat(), lRect.centerY().toFloat(), useAccessibilityOverlay = true)
+                        accForSig.tapAtCoordinates(lRect.centerX().toFloat(), lRect.centerY().toFloat())
+                    } else {
+                        accForSig.clickNodeOrParent(likeNode)
+                    }
+                } else {
+                    val (sw, sh) = accForSig.getScreenDimensions()
+                    val (cx, cy) = computeMediaDoubleTapPoint(sw, sh)
+                    GhostCursorOverlay.showTap(context, cx, cy, useAccessibilityOverlay = true)
+                    accForSig.doubleTapAtCoordinates(cx, cy)
+                }
+                if (liked) {
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
+                    onProgress("", currentStep + 1, true)
+                    return AgentDecision(reply = "", action = "tap_label", label = "Like", done = true)
+                }
+            }
 
             // v8.4.0 Zero-token universal modal/upsell dismiss check
             val accPopup = JarvisAccessibilityService.instance
