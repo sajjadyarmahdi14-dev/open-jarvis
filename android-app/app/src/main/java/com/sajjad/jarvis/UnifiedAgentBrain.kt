@@ -33,6 +33,11 @@ object UnifiedAgentBrain {
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
     const val MAX_STEPS = 0
     val abortRequested = java.util.concurrent.atomic.AtomicBoolean(false)
+    val duplicateGuardResetCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun resetDuplicateGuardState() {
+        duplicateGuardResetCounter.incrementAndGet()
+    }
     const val MAX_CONSECUTIVE_STALLS = 3
     const val AGENT_MAX_OUTPUT_TOKENS = 384
     const val MAX_INDEXED_NODES = 42
@@ -1574,6 +1579,7 @@ object UnifiedAgentBrain {
         var duplicateFallbackTried = false
         var lastPopupDismissSig = ""
         var pendingAppLoadWait = false
+        resetDuplicateGuardState()
 
         // 0-token pre-step: if goal is "open <app> and <rest>", launch <app> immediately first
         val lead = splitLeadingAppLaunchGoal(goal)
@@ -2078,12 +2084,14 @@ object UnifiedAgentBrain {
         val sw = screenWidth.coerceAtLeast(100)
         val sh = screenHeight.coerceAtLeast(100)
         val cy = ((inputTop + inputBottom) / 2f).coerceIn(1f, (sh - 1).toFloat())
-        val margin = (sw * 0.08f).coerceIn(36f, 110f)
+        val defaultRightX = sw * 0.915f
+        val defaultLeftX = sw * 0.085f
         val cx = if (isRtl) {
-            (inputLeft - margin * 0.5f).coerceIn(margin * 0.4f, sw * 0.25f)
+            val beside = inputLeft - (sw * 0.055f)
+            if (beside > sw * 0.04f) beside.coerceIn(sw * 0.04f, sw * 0.15f) else defaultLeftX
         } else {
-            val beside = inputRight + margin * 0.65f
-            if (beside < sw - 12f) beside else (sw - margin)
+            val beside = inputRight + (sw * 0.055f)
+            if (beside in (sw * 0.85f)..(sw * 0.96f)) beside else defaultRightX
         }.coerceIn(1f, (sw - 1).toFloat())
         return cx to cy
     }
@@ -2179,8 +2187,8 @@ object UnifiedAgentBrain {
             .replace(Regex("""[.!?،؟]+$"""), "")
             .trim()
         return norm in setOf(
-            "send", "send it", "press send", "hit send", "tap send", "submit", "submit it",
-            "بفرست", "بفرستش", "ارسال", "ارسال کن", "دکمه ارسال"
+            "send", "send it", "send now", "send message", "press send", "hit send", "tap send", "submit", "submit it",
+            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال"
         )
     }
 
@@ -2295,19 +2303,32 @@ object UnifiedAgentBrain {
             return verifySubmitSucceeded(preText, postText, preSig, postSig)
         }
 
-        // Strategy A: IME Enter (API 30+)
+        // Strategy A: Labeled Send node (ACTION_CLICK then real coordinate gesture)
+        val labeledHit = acc.findSubmitNodeBounds(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS)
+        if (labeledHit != null) {
+            val (node, rect) = labeledHit
+            if (acc.clickNodeOrParent(node) && checkVerified()) return true
+            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
+        }
+
+        // Strategy B: Same-row Send icon beside compose box (ACTION_CLICK then gesture)
+        val iconHit = acc.findSameRowSendIconBounds(inputRect)
+        if (iconHit != null) {
+            val (node, rect) = iconHit
+            if (acc.clickNodeOrParent(node) && checkVerified()) return true
+            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
+        }
+
+        // Strategy C: Row-aligned right-edge gesture directly at inputRect.centerY()
+        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = false) && checkVerified()) return true
+
+        // Strategy D: IME Enter (API 30+)
         if (acc.performPressEnter() && checkVerified()) return true
 
-        // Strategy B: Node matching text / contentDescription / viewIdResourceName OR same-row icon
-        if (acc.findAndClickSubmitNode(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS, inputRect) && checkVerified()) return true
+        // Strategy E: Row-aligned left-edge tap once for RTL layouts
+        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = true) && checkVerified()) return true
 
-        // Strategy C1: Row-aligned right-edge tap directly at inputRect.centerY()
-        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = false) && checkVerified()) return true
-
-        // Strategy C2: Row-aligned left-edge tap once for RTL layouts
-        if (acc.tapBottomRightActionArea(0.92f, inputRect, isRtl = true) && checkVerified()) return true
-
-        // Strategy D: Final settle re-check
+        // Final settle re-check
         return checkVerified()
     }
 

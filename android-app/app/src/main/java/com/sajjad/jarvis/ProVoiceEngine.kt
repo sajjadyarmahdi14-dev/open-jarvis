@@ -67,7 +67,7 @@ class ProVoiceEngine(
         const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 8000L
         const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 650L
         const val ACTIVE_CONV_MAX_DURATION_MS = 12000L
-        const val POST_SPEECH_COOLDOWN_MS = 160L
+        const val POST_SPEECH_COOLDOWN_MS = 100L
         const val ACTIVE_CONV_WINDOW_MS = 8000L // 8s active conversation window
 
         const val HARD_STALE_TTL_MS = 20000L
@@ -383,12 +383,15 @@ class ProVoiceEngine(
         fun isFuzzyWakeWord(token: String): Boolean {
             val clean = token.trim().lowercase(Locale.ROOT).replace(Regex("[^a-zA-Z\\u0600-\\u06FF]"), "")
             if (clean.length < 3) return false
+            if (clean in setOf("jarvis", "jarviss", "jarviz", "jervis", "jarv", "jarvs", "travis", "harvis", "جارویس", "جارویز", "جرویس", "جاروئیس", "چارویس")) return true
             if (levenshtein(clean, "jarvis") <= 2) return true
             if (levenshtein(clean, "jervis") <= 2) return true
             if (levenshtein(clean, "garvis") <= 2) return true
             if (levenshtein(clean, "travis") <= 2) return true
+            if (levenshtein(clean, "harvis") <= 2) return true
             if (levenshtein(clean, "جارویس") <= 1) return true
             if (levenshtein(clean, "جرویس") <= 1) return true
+            if (levenshtein(clean, "جاروئیس") <= 1) return true
             if (levenshtein(clean, "چارویس") <= 1) return true
             return false
         }
@@ -471,9 +474,9 @@ class ProVoiceEngine(
 
         fun computeVadOnsetThreshold(dynamicNoiseFloor: Double, isMusicActive: Boolean): Double {
             return if (isMusicActive) {
-                maxOf(dynamicNoiseFloor * 1.48 + 110.0, 240.0)
+                maxOf(dynamicNoiseFloor * 1.35 + 80.0, 185.0)
             } else {
-                maxOf(dynamicNoiseFloor * 1.28 + 55.0, 105.0)
+                maxOf(dynamicNoiseFloor * 1.18 + 38.0, 78.0)
             }
         }
 
@@ -482,8 +485,8 @@ class ProVoiceEngine(
         private val LEADING_WAKE_PREFIXES = listOf(
             "hey jarvis", "hi jarvis", "ok jarvis", "okay jarvis", "hello jarvis", "dear jarvis",
             "هی جارویس", "سلام جارویس", "ای جارویس", "آقای جارویس",
-            "jarvis", "jervis", "javis", "garvis", "charvis", "jarvish", "jarviz", "jarvez", "travis",
-            "جارویس", "جرویس", "چارویس", "چرویس", "جارویز", "جرویز", "جاروویس", "جاربیس", "دارویس", "یارویس", "جارو بیس", "چاویس", "سرویس"
+            "jarvis", "jarviss", "jervis", "javis", "jarv", "jarvs", "garvis", "charvis", "harvis", "jarvish", "jarviz", "jarvez", "travis",
+            "جارویس", "جرویس", "جاروئیس", "چارویس", "چرویس", "جارویز", "جرویز", "جاروویس", "جاربیس", "دارویس", "یارویس", "جارو بیس", "چاویس", "سرویس"
         )
         private val GREETING_ONLY_PREFIXES = setOf("hey", "hi", "ok", "okay", "hello", "dear", "هی", "سلام", "ای")
 

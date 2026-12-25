@@ -62,7 +62,7 @@ class BargeInController(
 
         const val MIN_CONSECUTIVE_SPEECH_FRAMES = 3
 
-        const val POST_TTS_ECHO_COOLDOWN_MS = 650L
+        const val POST_TTS_ECHO_COOLDOWN_MS = 300L
         const val SELF_ECHO_WINDOW_MS = 4_000L
 
         private val STOP_INTERRUPT_PATTERNS = listOf(

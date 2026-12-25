@@ -1415,7 +1415,7 @@ class JarvisVoiceService : Service() {
                     val preRoll = ShortRingBuffer(preRollSamples)
                     val utteranceStream = ByteArrayOutputStream()
 
-                    var ambientNoiseFloor = 180.0
+                    var ambientNoiseFloor = 120.0
                     var lastSpeechTimestamp = 0L
                     var utteranceStartTime = 0L
                     var consecutiveZeroReads = 0
@@ -1490,7 +1490,7 @@ class JarvisVoiceService : Service() {
                         }
 
                         // Speech Trigger: Speech is ONLY detected when current_rms > (ambient_noise_floor * 1.8)
-                        val isSpeechDetected = currentRms > (ambientNoiseFloor * 1.8)
+                        val isSpeechDetected = currentRms > (ambientNoiseFloor * 1.45)
 
                         if (!isUtteranceActive) {
                             if (isSpeechDetected) {
@@ -1516,7 +1516,7 @@ class JarvisVoiceService : Service() {
                                 } else {
                                     ambientNoiseFloor = ambientNoiseFloor * 0.99 + currentRms * 0.01
                                 }
-                                ambientNoiseFloor = ambientNoiseFloor.coerceIn(30.0, 3000.0)
+                                ambientNoiseFloor = ambientNoiseFloor.coerceIn(30.0, 2000.0)
                                 preRoll.write(readBuffer, readCount)
                             }
                         } else {
@@ -3765,6 +3765,7 @@ class JarvisVoiceService : Service() {
                 isCommandInFlight.set(true)
                 isProcessing = true
                 try {
+                    UnifiedAgentBrain.resetDuplicateGuardState()
                     val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance)
                     val msg = if (sent) {
                         if (isFa) "ارسال شد." else "Sent."

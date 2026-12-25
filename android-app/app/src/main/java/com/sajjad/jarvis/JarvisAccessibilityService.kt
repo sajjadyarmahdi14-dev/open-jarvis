@@ -1864,25 +1864,43 @@ class JarvisAccessibilityService : AccessibilityService() {
      * matching text, contentDescription, viewIdResourceName, OR a small clickable icon sitting
      * in the same horizontal row directly beside the active input box (even with no label!).
      */
+    fun findSubmitNodeBounds(
+        labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
+        viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
+    ): Pair<AccessibilityNodeInfo, Rect>? {
+        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
+        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return null
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        return target to rect
+    }
+
+    fun findSameRowSendIconBounds(inputRectHint: Rect? = null): Pair<AccessibilityNodeInfo, Rect>? {
+        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
+        val inputRect = inputRectHint ?: getActiveInputBounds() ?: return null
+        val target = findSameRowSendIcon(root, inputRect) ?: return null
+        val rect = Rect()
+        target.getBoundsInScreen(rect)
+        return target to rect
+    }
+
     fun findAndClickSubmitNode(
         labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
         viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS,
         inputRectHint: Rect? = null
     ): Boolean {
-        val root = rootInActiveWindow ?: return false
+        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return false
         val inputRect = inputRectHint ?: getActiveInputBounds()
         val target: AccessibilityNodeInfo = (
             findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
                 ?: (if (inputRect != null) findSameRowSendIcon(root, inputRect) else null)
         ) ?: return false
-        if (clickNodeOrParent(target)) return true
         val rect = Rect()
         target.getBoundsInScreen(rect)
-        return if (rect.width() > 0 && rect.height() > 0) {
-            tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
-        } else {
-            false
+        if (rect.width() > 0 && rect.height() > 0) {
+            if (tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())) return true
         }
+        return clickNodeOrParent(target)
     }
 
     private fun findSameRowSendIcon(root: AccessibilityNodeInfo, inputRect: Rect): AccessibilityNodeInfo? {

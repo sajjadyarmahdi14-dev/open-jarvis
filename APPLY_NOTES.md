@@ -1,18 +1,26 @@
-# OpenJarvis v8.4.0 — Smart Wait, Popup Dismiss & Camera Verify
+# OpenJarvis v8.5.0 — Send Button & Wake-Word Sensitivity Fix
 
-- **Branch:** `feat/v8.4.0-smart-wait-popup-and-camera-verify`
-- **Base commit:** `8d89b53f` (v8.3.0)
-- **Head commit:** `9c4c6b8a`
-- **Version:** `versionCode = 82`, `versionName = "8.4.0"`
+- **Branch:** `fix/v8.5.0-send-button-and-wake-sensitivity`
+- **Base commit:** `9c4c6b8a` (v8.4.0)
+- **Head commit:** `9f54f2e2`
+- **Version:** `versionCode = 83`, `versionName = "8.5.0"`
 
-## Summary of Fixes
-1. **Zero-Token App Load / Splash Wait (`waitForAppContentReady`):** Polls foreground `TYPE_APPLICATION` window locally every `250ms` up to `2500ms` until `>= 3` meaningful labeled/interactive items appear (stopping early on `abortRequested`), preventing wasted LLM calls & `429` errors on black splash screens and grey skeletons.
-2. **Universal Popup/Upsell Dismiss + Smarter Duplicate Guard:** Detects EN/FA dismiss controls (`close`, `dismiss`, `not now`, `no thanks`, `skip`, `maybe later`, `بستن`, `رد کردن`, `بعداً`, `نه ممنون`), taps with `StrokeDescription(..., willContinue = false)` (`90ms`), waits `400ms`, and automatically tries `GLOBAL_ACTION_BACK` once if still visible. Duplicate guard now allows 1 `GLOBAL_ACTION_BACK` fallback before returning `"Already tried that — stopping."`.
-3. **Real Camera Shutter Verification (`takePhotoAndVerify`):** Records `MediaStore.Images.Media` `_ID` & `DATE_ADDED` before tapping shutter, waits `1050ms`, retries once on shutter center if unconfirmed, and reports `"Couldn't confirm photo was saved"` instead of faking success.
-4. **429 Quota Protection:** Skips redundant LLM calls when the compressed screen snapshot is byte-identical to the previous failed step while preserving `DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"`.
+## Root Causes Fixed
+1. **Send Button (`findAndClickSubmitNode` / `computeSendButtonPoint` / `submitAndVerify`):**
+   - `findAndClickSubmitNode` used bare `rootInActiveWindow` instead of `getForegroundAppRoot()` and returned `true` immediately after `ACTION_CLICK` without falling back to a real coordinate gesture.
+   - `computeSendButtonPoint` now clamps LTR taps strictly inside `[0.85 * sw, 0.96 * sw]` (default `0.915 * sw`) and RTL inside `[0.04 * sw, 0.15 * sw]` (default `0.085 * sw`) at `inputRect.centerY()`.
+   - `submitAndVerify` now runs: labeled Send node (`ACTION_CLICK` → gesture) → same-row Send icon (`ACTION_CLICK` → gesture) → right-edge gesture → `ACTION_IME_ENTER` → RTL left-edge gesture.
+   - Expanded `isStandaloneSendCommand` with `"send now"`, `"send message"`, `"ارسالش کن"`, and added `resetDuplicateGuardState()` on every fresh command so `"send it"` is never blocked by `"Already tried that — stopping."`.
+2. **Wake-Word Deafness (`ProVoiceEngine.kt`, `JarvisVoiceService.kt`, `BargeInController.kt`):**
+   - Lowered `ambientNoiseFloor` (`180.0` → `120.0`) and RMS multiplier (`1.8` → `1.45`) in `JarvisVoiceService.kt`.
+   - Lowered `computeVadOnsetThreshold` to `maxOf(floor * 1.18 + 38.0, 78.0)` (quiet) and `maxOf(floor * 1.35 + 80.0, 185.0)` (music).
+   - Trimmed `POST_SPEECH_COOLDOWN_MS` (`160L` → `100L`) and `POST_TTS_ECHO_COOLDOWN_MS` (`650L` → `300L`).
+   - Added `"jarviss"`, `"jarv"`, `"jarvs"`, `"harvis"`, `"جاروئیس"` to fuzzy wake matching and leading wake prefixes.
+3. **Screen-Off / Locked Execution (Verified Intact):**
+   - `AndroidManifest.xml` declares `foregroundServiceType="microphone|mediaPlayback|mediaProjection"`, `JarvisVoiceService` starts with `FOREGROUND_SERVICE_TYPE_MICROPHONE` and bounded 10m `PARTIAL_WAKE_LOCK`, `ProVoiceEngine` verifies `AudioRecord` 500ms after `SCREEN_OFF` with `ZeroPcmWatchdog` recovery, and `ActionDispatcher` keeps non-screen commands running cleanly without waking the screen.
 
 ## Apply Patch
 ```bash
-git checkout 8d89b53f
-git apply OpenJarvis-v8.4.0-SmartWaitPopupCamera.patch
+git checkout 9c4c6b8a
+git apply OpenJarvis-v8.5.0-SendAndWakeFix.patch
 ```
