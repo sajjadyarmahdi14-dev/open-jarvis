@@ -1358,18 +1358,20 @@ class ProVoiceEngine(
                         null
                     }
 
+                    // v8.6.0: Prefer VOICE_RECOGNITION over MIC in STANDBY/ACTIVE_CONVERSATION so Xiaomi HyperOS
+                    // does not aggressively squash or zero the mic stream on SCREEN_OFF / background.
                     if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
                         rec?.release()
                         rec = try {
                             AudioRecord(
-                                MediaRecorder.AudioSource.MIC,
+                                MediaRecorder.AudioSource.VOICE_RECOGNITION,
                                 SAMPLE_RATE,
                                 AudioFormat.CHANNEL_IN_MONO,
                                 AudioFormat.ENCODING_PCM_16BIT,
                                 bufferSize
                             )
                         } catch (e: Exception) {
-                            Log.w(TAG, "AudioRecord MIC failed: ${e.message}, falling back to VOICE_RECOGNITION")
+                            Log.w(TAG, "AudioRecord VOICE_RECOGNITION failed: ${e.message}, falling back to MIC")
                             null
                         }
                     }
@@ -1377,7 +1379,7 @@ class ProVoiceEngine(
                     if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
                         rec?.release()
                         rec = AudioRecord(
-                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            MediaRecorder.AudioSource.MIC,
                             SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT,
@@ -1398,6 +1400,17 @@ class ProVoiceEngine(
                     record.startRecording()
                     isSwitchingAudioSource.set(false)
                     Log.i(TAG, "AudioRecord continuous capture active (src=${record.audioSource}, aec=$wantSpeakingSource, session=${record.audioSessionId})")
+                    JarvisDiagnostics.logMic(
+                        engine = "ProVoice",
+                        src = record.audioSource,
+                        state = currentState.name,
+                        rms = 0.0,
+                        floor = 0.0,
+                        thr = 0.0,
+                        screenOn = !isScreenOffState,
+                        locked = PocketAudioHelper.isLockedOrScreenOff(context),
+                        zeroPcm = false
+                    )
 
                     val readBuffer = ShortArray(CHUNK_SAMPLES)
                     preRollBuffer.clear()
@@ -1754,8 +1767,12 @@ class ProVoiceEngine(
             val durSec = maxOf(0.0, (wavBytes.size - 44) / (SAMPLE_RATE * 2.0))
             val durStr = String.format(Locale.US, "%.1fs", durSec)
             val serverUrl = getServerUrl()
+            val sttStartMs = SystemClock.elapsedRealtime()
             val sttRes = transcribeAudio(serverUrl, wavBytes)
+            val sttLatencyMs = (SystemClock.elapsedRealtime() - sttStartMs).coerceAtLeast(0L)
             val transcript = sttRes.text.trim()
+            val wakeDiagMatched = transcript.isNotBlank() && (isConvMode || isDirectTap || parseWakeAndCommand(transcript).isWake)
+            JarvisDiagnostics.logWake(heard = transcript, matched = wakeDiagMatched, latencyMs = sttLatencyMs, err = sttRes.error.orEmpty())
             val isFa = transcript.any { it in '\u0600'..'\u06FF' }
 
             if (transcript.isBlank()) {

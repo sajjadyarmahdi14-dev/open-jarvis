@@ -3724,9 +3724,11 @@ class JarvisVoiceService : Service() {
         val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
         val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
         if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
+            JarvisDiagnostics.log("WAKE", "dropped reason=${if (speakingNow) "speaking" else "cooldown"} msSince=$msSinceSpoken cmd="${clean.take(24)}"")
             return
         }
         if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
+            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd="${clean.take(24)}"")
             return
         }
 
@@ -3765,8 +3767,11 @@ class JarvisVoiceService : Service() {
                 isCommandInFlight.set(true)
                 isProcessing = true
                 try {
+                    val t0 = System.currentTimeMillis()
                     UnifiedAgentBrain.resetDuplicateGuardState()
-                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance)
+                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance, cmdHint = resolvedClean)
+                    val dt = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    JarvisDiagnostics.logTiming(wakeToSttMs = 0L, sttToActionMs = dt, totalMs = dt)
                     val msg = if (sent) {
                         if (isFa) "ارسال شد." else "Sent."
                     } else {

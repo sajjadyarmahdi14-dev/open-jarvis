@@ -1864,24 +1864,50 @@ class JarvisAccessibilityService : AccessibilityService() {
      * matching text, contentDescription, viewIdResourceName, OR a small clickable icon sitting
      * in the same horizontal row directly beside the active input box (even with no label!).
      */
+    fun getAllAppRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        getForegroundAppRoot()?.let { roots.add(it) }
+        try {
+            val winList = windows
+            if (!winList.isNullOrEmpty()) {
+                for (w in winList) {
+                    val r = w.root ?: continue
+                    val pkg = r.packageName?.toString().orEmpty()
+                    if (pkg == packageName) continue
+                    if (roots.none { it == r }) roots.add(r)
+                }
+            }
+        } catch (_: Throwable) {}
+        rootInActiveWindow?.let { r -> if (roots.none { it == r }) roots.add(r) }
+        return roots
+    }
+
     fun findSubmitNodeBounds(
         labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
         viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
     ): Pair<AccessibilityNodeInfo, Rect>? {
-        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
-        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return null
-        val rect = Rect()
-        target.getBoundsInScreen(rect)
-        return target to rect
+        for (root in getAllAppRoots()) {
+            val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
+            if (target != null) {
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                return target to rect
+            }
+        }
+        return null
     }
 
     fun findSameRowSendIconBounds(inputRectHint: Rect? = null): Pair<AccessibilityNodeInfo, Rect>? {
-        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
         val inputRect = inputRectHint ?: getActiveInputBounds() ?: return null
-        val target = findSameRowSendIcon(root, inputRect) ?: return null
-        val rect = Rect()
-        target.getBoundsInScreen(rect)
-        return target to rect
+        for (root in getAllAppRoots()) {
+            val target = findSameRowSendIcon(root, inputRect)
+            if (target != null) {
+                val rect = Rect()
+                target.getBoundsInScreen(rect)
+                return target to rect
+            }
+        }
+        return null
     }
 
     fun findAndClickSubmitNode(

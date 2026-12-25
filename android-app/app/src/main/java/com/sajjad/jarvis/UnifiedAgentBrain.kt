@@ -2289,12 +2289,21 @@ object UnifiedAgentBrain {
     suspend fun submitAndVerify(
         context: Context,
         acc: JarvisAccessibilityService?,
-        preTextHint: String = ""
+        preTextHint: String = "",
+        cmdHint: String = ""
     ): Boolean {
-        if (acc == null) return false
+        if (acc == null) {
+            JarvisDiagnostics.logSend(cmdHint, "none", 0, "miss", "miss", "no_acc", "skip", false)
+            return false
+        }
         val inputRect = acc.getActiveInputBounds()
+        val inputStr = if (inputRect != null) "${inputRect.left},${inputRect.top},${inputRect.right},${inputRect.bottom}" else "null"
         val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
         val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
+        var nodeInfo = "miss"
+        var iconInfo = "miss"
+        var gestureInfo = "none"
+        var imeInfo = "skip"
 
         suspend fun checkVerified(): Boolean {
             delay(320L)
@@ -2303,33 +2312,79 @@ object UnifiedAgentBrain {
             return verifySubmitSucceeded(preText, postText, preSig, postSig)
         }
 
+        fun emitDiag(verified: Boolean) {
+            JarvisDiagnostics.logSend(cmdHint, inputStr, preText.length, nodeInfo, iconInfo, gestureInfo, imeInfo, verified)
+        }
+
         // Strategy A: Labeled Send node (ACTION_CLICK then real coordinate gesture)
         val labeledHit = acc.findSubmitNodeBounds(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS)
         if (labeledHit != null) {
             val (node, rect) = labeledHit
-            if (acc.clickNodeOrParent(node) && checkVerified()) return true
-            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
+            val vid = node.viewIdResourceName?.substringAfterLast("/").orEmpty()
+            val desc = node.contentDescription?.toString()?.take(20).orEmpty()
+            nodeInfo = "found(id=$vid,desc=$desc)"
+            if (acc.clickNodeOrParent(node) && checkVerified()) {
+                gestureInfo = "action_click->ok"
+                emitDiag(true)
+                return true
+            }
+            if (rect.width() > 0 && rect.height() > 0) {
+                val gOk = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+                gestureInfo = "${rect.centerX()},${rect.centerY()}->${if (gOk) "ok" else "false"}"
+                if (gOk && checkVerified()) {
+                    emitDiag(true)
+                    return true
+                }
+            }
         }
 
         // Strategy B: Same-row Send icon beside compose box (ACTION_CLICK then gesture)
         val iconHit = acc.findSameRowSendIconBounds(inputRect)
         if (iconHit != null) {
             val (node, rect) = iconHit
-            if (acc.clickNodeOrParent(node) && checkVerified()) return true
-            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
+            iconInfo = "found(${rect.left},${rect.top},${rect.right},${rect.bottom})"
+            if (acc.clickNodeOrParent(node) && checkVerified()) {
+                gestureInfo = "icon_click->ok"
+                emitDiag(true)
+                return true
+            }
+            if (rect.width() > 0 && rect.height() > 0) {
+                val gOk = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+                gestureInfo = "${rect.centerX()},${rect.centerY()}->${if (gOk) "ok" else "false"}"
+                if (gOk && checkVerified()) {
+                    emitDiag(true)
+                    return true
+                }
+            }
         }
 
         // Strategy C: Row-aligned right-edge gesture directly at inputRect.centerY()
-        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = false) && checkVerified()) return true
+        val rOk = acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = false)
+        gestureInfo = "edge_ltr->${if (rOk) "ok" else "false"}"
+        if (rOk && checkVerified()) {
+            emitDiag(true)
+            return true
+        }
 
         // Strategy D: IME Enter (API 30+)
-        if (acc.performPressEnter() && checkVerified()) return true
+        val imeOk = acc.performPressEnter()
+        imeInfo = if (imeOk) "ok" else "false"
+        if (imeOk && checkVerified()) {
+            emitDiag(true)
+            return true
+        }
 
         // Strategy E: Row-aligned left-edge tap once for RTL layouts
-        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = true) && checkVerified()) return true
+        val lOk = acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = true)
+        gestureInfo = "edge_rtl->${if (lOk) "ok" else "false"}"
+        if (lOk && checkVerified()) {
+            emitDiag(true)
+            return true
+        }
 
-        // Final settle re-check
-        return checkVerified()
+        val finalOk = checkVerified()
+        emitDiag(finalOk)
+        return finalOk
     }
 
     /**

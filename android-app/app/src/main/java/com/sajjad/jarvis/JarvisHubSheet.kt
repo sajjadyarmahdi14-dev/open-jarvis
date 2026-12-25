@@ -489,6 +489,22 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                         openHubSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
                     }
                 }
+
+                // 7. On-Device Diagnostics (v8.6.0 — zero cloud, redacted keys)
+                HubSectionCard("Diagnostics") {
+                    Button(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("OpenJarvis Diagnostics", JarvisDiagnostics.dump()))
+                            android.widget.Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.fillMaxWidth().height(36.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Copy Diagnostics (${JarvisDiagnostics.size()})", color = Color(0xFF7DD3FC), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         },
         confirmButton = {
