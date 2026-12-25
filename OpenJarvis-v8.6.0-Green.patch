@@ -1,0 +1,578 @@
+From 7506bd3d539f7ee2bbf9f7af03d4fce00babde54 Mon Sep 17 00:00:00 2001
+From: OpenJarvis Developer <developer@openjarvis.local>
+Date: Fri, 25 Dec 2026 09:43:25 +0000
+Subject: [PATCH 1/2] feat(v8.6.0): prefer VOICE_RECOGNITION audio source,
+ multi-window Send roots, JarvisDiagnostics ring buffer & Copy Diagnostics
+ button
+
+---
+ android-app/app/build.gradle.kts              |   4 +-
+ .../jarvis/JarvisAccessibilityService.kt      |  46 ++++++--
+ .../com/sajjad/jarvis/JarvisDiagnostics.kt    | 111 ++++++++++++++++++
+ .../java/com/sajjad/jarvis/JarvisHubSheet.kt  |  16 +++
+ .../com/sajjad/jarvis/JarvisVoiceService.kt   |   7 +-
+ .../java/com/sajjad/jarvis/ProVoiceEngine.kt  |  23 +++-
+ .../com/sajjad/jarvis/UnifiedAgentBrain.kt    |  77 ++++++++++--
+ .../jarvis/V860DeepAuditAndDiagnosticsTest.kt |  57 +++++++++
+ 8 files changed, 314 insertions(+), 27 deletions(-)
+ create mode 100644 android-app/app/src/main/java/com/sajjad/jarvis/JarvisDiagnostics.kt
+ create mode 100644 android-app/app/src/test/java/com/sajjad/jarvis/V860DeepAuditAndDiagnosticsTest.kt
+
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 4ba48f31..9b2b117e 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 83
+-        versionName = "8.5.0"
++        versionCode = 84
++        versionName = "8.6.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+index 6b5c1f0f..5ac9c144 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisAccessibilityService.kt
+@@ -1864,24 +1864,50 @@ class JarvisAccessibilityService : AccessibilityService() {
+      * matching text, contentDescription, viewIdResourceName, OR a small clickable icon sitting
+      * in the same horizontal row directly beside the active input box (even with no label!).
+      */
++    fun getAllAppRoots(): List<AccessibilityNodeInfo> {
++        val roots = mutableListOf<AccessibilityNodeInfo>()
++        getForegroundAppRoot()?.let { roots.add(it) }
++        try {
++            val winList = windows
++            if (!winList.isNullOrEmpty()) {
++                for (w in winList) {
++                    val r = w.root ?: continue
++                    val pkg = r.packageName?.toString().orEmpty()
++                    if (pkg == packageName) continue
++                    if (roots.none { it == r }) roots.add(r)
++                }
++            }
++        } catch (_: Throwable) {}
++        rootInActiveWindow?.let { r -> if (roots.none { it == r }) roots.add(r) }
++        return roots
++    }
++
+     fun findSubmitNodeBounds(
+         labelKeywords: List<String> = UnifiedAgentBrain.SUBMIT_LABEL_KEYWORDS,
+         viewIdKeywords: List<String> = UnifiedAgentBrain.SUBMIT_VIEW_ID_KEYWORDS
+     ): Pair<AccessibilityNodeInfo, Rect>? {
+-        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
+-        val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords) ?: return null
+-        val rect = Rect()
+-        target.getBoundsInScreen(rect)
+-        return target to rect
++        for (root in getAllAppRoots()) {
++            val target = findSubmitNodeRecursive(root, labelKeywords, viewIdKeywords)
++            if (target != null) {
++                val rect = Rect()
++                target.getBoundsInScreen(rect)
++                return target to rect
++            }
++        }
++        return null
+     }
+ 
+     fun findSameRowSendIconBounds(inputRectHint: Rect? = null): Pair<AccessibilityNodeInfo, Rect>? {
+-        val root = getForegroundAppRoot() ?: rootInActiveWindow ?: return null
+         val inputRect = inputRectHint ?: getActiveInputBounds() ?: return null
+-        val target = findSameRowSendIcon(root, inputRect) ?: return null
+-        val rect = Rect()
+-        target.getBoundsInScreen(rect)
+-        return target to rect
++        for (root in getAllAppRoots()) {
++            val target = findSameRowSendIcon(root, inputRect)
++            if (target != null) {
++                val rect = Rect()
++                target.getBoundsInScreen(rect)
++                return target to rect
++            }
++        }
++        return null
+     }
+ 
+     fun findAndClickSubmitNode(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisDiagnostics.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisDiagnostics.kt
+new file mode 100644
+index 00000000..3f1577fe
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisDiagnostics.kt
+@@ -0,0 +1,111 @@
++package com.sajjad.jarvis
++
++import java.text.SimpleDateFormat
++import java.util.ArrayDeque
++import java.util.Date
++import java.util.Locale
++
++/**
++ * Zero-bloat, zero-cloud in-memory diagnostic ring buffer (v8.6.0).
++ * Captures exact real-device truth for [MIC], [WAKE], [SEND], and [TIME]
++ * with automatic API-key redaction (AIza..., sk-..., gsk_...).
++ */
++object JarvisDiagnostics {
++    const val MAX_ENTRIES = 200
++
++    private val lock = Any()
++    private val buffer = ArrayDeque<String>(MAX_ENTRIES)
++    private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
++
++    private val SECRET_PATTERNS = listOf(
++        Regex("""AIza[0-9A-Za-z\-_]{12,}"""),
++        Regex("""sk-[0-9A-Za-z\-_]{12,}"""),
++        Regex("""gsk_[0-9A-Za-z\-_]{12,}"""),
++        Regex("""Bearer\s+[0-9A-Za-z\.\-_]{12,}""", RegexOption.IGNORE_CASE)
++    )
++
++    fun redactSecrets(raw: String): String {
++        var out = raw
++        for (re in SECRET_PATTERNS) {
++            out = out.replace(re) { m ->
++                val v = m.value
++                if (v.startsWith("Bearer ", ignoreCase = true)) "Bearer [REDACTED]"
++                else v.take(4) + "[REDACTED]"
++            }
++        }
++        return out
++    }
++
++    fun log(tag: String, message: String) {
++        val ts = synchronized(timeFmt) { timeFmt.format(Date()) }
++        val clean = redactSecrets(message.replace("\n", " ").trim())
++        val line = "[$ts] [$tag] $clean"
++        synchronized(lock) {
++            if (buffer.size >= MAX_ENTRIES) {
++                buffer.removeFirst()
++            }
++            buffer.addLast(line)
++        }
++    }
++
++    fun logMic(
++        engine: String,
++        src: Int,
++        state: String,
++        rms: Double,
++        floor: Double,
++        thr: Double,
++        screenOn: Boolean,
++        locked: Boolean,
++        zeroPcm: Boolean
++    ) {
++        val msg = String.format(
++            Locale.US,
++            "engine=%s src=%d state=%s rms=%.1f floor=%.1f thr=%.1f screenOn=%b locked=%b zeroPcm=%b",
++            engine, src, state, rms, floor, thr, screenOn, locked, zeroPcm
++        )
++        log("MIC", msg)
++    }
++
++    fun logWake(heard: String, matched: Boolean, latencyMs: Long, err: String = "") {
++        log("WAKE", "heard=\"${heard.take(48)}\" matched=$matched latencyMs=$latencyMs err=${err.take(48)}")
++    }
++
++    fun logSend(
++        cmd: String,
++        inputBounds: String,
++        textLen: Int,
++        nodeInfo: String,
++        iconInfo: String,
++        gestureInfo: String,
++        ime: String,
++        verified: Boolean
++    ) {
++        log(
++            "SEND",
++            "cmd=\"${cmd.take(32)}\" input=$inputBounds textLen=$textLen node=$nodeInfo icon=$iconInfo gesture=$gestureInfo ime=$ime verified=$verified"
++        )
++    }
++
++    fun logTiming(wakeToSttMs: Long, sttToActionMs: Long, totalMs: Long) {
++        log("TIME", "wake->stt=${wakeToSttMs}ms stt->action=${sttToActionMs}ms total=${totalMs}ms")
++    }
++
++    fun dump(): String {
++        synchronized(lock) {
++            if (buffer.isEmpty()) return "OpenJarvis Diagnostics (empty)"
++            return buildString {
++                append("OpenJarvis Diagnostics (${buffer.size}/$MAX_ENTRIES entries)\n")
++                for (entry in buffer) {
++                    append(entry).append('\n')
++                }
++            }.trimEnd()
++        }
++    }
++
++    fun size(): Int = synchronized(lock) { buffer.size }
++
++    fun clear() {
++        synchronized(lock) { buffer.clear() }
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index 66c7e8b9..e90fadfb 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -489,6 +489,22 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                         openHubSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                     }
+                 }
++
++                // 7. On-Device Diagnostics (v8.6.0 — zero cloud, redacted keys)
++                HubSectionCard("Diagnostics") {
++                    Button(
++                        onClick = {
++                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
++                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("OpenJarvis Diagnostics", JarvisDiagnostics.dump()))
++                            android.widget.Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
++                        },
++                        modifier = Modifier.fillMaxWidth().height(36.dp),
++                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
++                        shape = RoundedCornerShape(8.dp)
++                    ) {
++                        Text("Copy Diagnostics (${JarvisDiagnostics.size()})", color = Color(0xFF7DD3FC), fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
++                    }
++                }
+             }
+         },
+         confirmButton = {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index e2511584..02fa9fab 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3724,9 +3724,11 @@ class JarvisVoiceService : Service() {
+         val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
+         val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
+         if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
++            JarvisDiagnostics.log("WAKE", "dropped reason=${if (speakingNow) "speaking" else "cooldown"} msSince=$msSinceSpoken cmd="${clean.take(24)}"")
+             return
+         }
+         if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
++            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd="${clean.take(24)}"")
+             return
+         }
+ 
+@@ -3765,8 +3767,11 @@ class JarvisVoiceService : Service() {
+                 isCommandInFlight.set(true)
+                 isProcessing = true
+                 try {
++                    val t0 = System.currentTimeMillis()
+                     UnifiedAgentBrain.resetDuplicateGuardState()
+-                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance)
++                    val sent = UnifiedAgentBrain.submitAndVerify(applicationContext, JarvisAccessibilityService.instance, cmdHint = resolvedClean)
++                    val dt = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
++                    JarvisDiagnostics.logTiming(wakeToSttMs = 0L, sttToActionMs = dt, totalMs = dt)
+                     val msg = if (sent) {
+                         if (isFa) "ارسال شد." else "Sent."
+                     } else {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
+index 57fe920d..d4f9d6e5 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
+@@ -1358,18 +1358,20 @@ class ProVoiceEngine(
+                         null
+                     }
+ 
++                    // v8.6.0: Prefer VOICE_RECOGNITION over MIC in STANDBY/ACTIVE_CONVERSATION so Xiaomi HyperOS
++                    // does not aggressively squash or zero the mic stream on SCREEN_OFF / background.
+                     if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                         rec?.release()
+                         rec = try {
+                             AudioRecord(
+-                                MediaRecorder.AudioSource.MIC,
++                                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                                 SAMPLE_RATE,
+                                 AudioFormat.CHANNEL_IN_MONO,
+                                 AudioFormat.ENCODING_PCM_16BIT,
+                                 bufferSize
+                             )
+                         } catch (e: Exception) {
+-                            Log.w(TAG, "AudioRecord MIC failed: ${e.message}, falling back to VOICE_RECOGNITION")
++                            Log.w(TAG, "AudioRecord VOICE_RECOGNITION failed: ${e.message}, falling back to MIC")
+                             null
+                         }
+                     }
+@@ -1377,7 +1379,7 @@ class ProVoiceEngine(
+                     if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                         rec?.release()
+                         rec = AudioRecord(
+-                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
++                            MediaRecorder.AudioSource.MIC,
+                             SAMPLE_RATE,
+                             AudioFormat.CHANNEL_IN_MONO,
+                             AudioFormat.ENCODING_PCM_16BIT,
+@@ -1398,6 +1400,17 @@ class ProVoiceEngine(
+                     record.startRecording()
+                     isSwitchingAudioSource.set(false)
+                     Log.i(TAG, "AudioRecord continuous capture active (src=${record.audioSource}, aec=$wantSpeakingSource, session=${record.audioSessionId})")
++                    JarvisDiagnostics.logMic(
++                        engine = "ProVoice",
++                        src = record.audioSource,
++                        state = currentState.name,
++                        rms = 0.0,
++                        floor = 0.0,
++                        thr = 0.0,
++                        screenOn = !isScreenOffState,
++                        locked = PocketAudioHelper.isLockedOrScreenOff(context),
++                        zeroPcm = false
++                    )
+ 
+                     val readBuffer = ShortArray(CHUNK_SAMPLES)
+                     preRollBuffer.clear()
+@@ -1754,8 +1767,12 @@ class ProVoiceEngine(
+             val durSec = maxOf(0.0, (wavBytes.size - 44) / (SAMPLE_RATE * 2.0))
+             val durStr = String.format(Locale.US, "%.1fs", durSec)
+             val serverUrl = getServerUrl()
++            val sttStartMs = SystemClock.elapsedRealtime()
+             val sttRes = transcribeAudio(serverUrl, wavBytes)
++            val sttLatencyMs = (SystemClock.elapsedRealtime() - sttStartMs).coerceAtLeast(0L)
+             val transcript = sttRes.text.trim()
++            val wakeDiagMatched = transcript.isNotBlank() && (isConvMode || isDirectTap || parseWakeAndCommand(transcript).isWake)
++            JarvisDiagnostics.logWake(heard = transcript, matched = wakeDiagMatched, latencyMs = sttLatencyMs, err = sttRes.error.orEmpty())
+             val isFa = transcript.any { it in '\u0600'..'\u06FF' }
+ 
+             if (transcript.isBlank()) {
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index bb67baed..813c3973 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -2289,12 +2289,21 @@ object UnifiedAgentBrain {
+     suspend fun submitAndVerify(
+         context: Context,
+         acc: JarvisAccessibilityService?,
+-        preTextHint: String = ""
++        preTextHint: String = "",
++        cmdHint: String = ""
+     ): Boolean {
+-        if (acc == null) return false
++        if (acc == null) {
++            JarvisDiagnostics.logSend(cmdHint, "none", 0, "miss", "miss", "no_acc", "skip", false)
++            return false
++        }
+         val inputRect = acc.getActiveInputBounds()
++        val inputStr = if (inputRect != null) "${inputRect.left},${inputRect.top},${inputRect.right},${inputRect.bottom}" else "null"
+         val preText = preTextHint.ifBlank { getFocusedOrSearchFieldText(acc) }
+         val preSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
++        var nodeInfo = "miss"
++        var iconInfo = "miss"
++        var gestureInfo = "none"
++        var imeInfo = "skip"
+ 
+         suspend fun checkVerified(): Boolean {
+             delay(320L)
+@@ -2303,33 +2312,79 @@ object UnifiedAgentBrain {
+             return verifySubmitSucceeded(preText, postText, preSig, postSig)
+         }
+ 
++        fun emitDiag(verified: Boolean) {
++            JarvisDiagnostics.logSend(cmdHint, inputStr, preText.length, nodeInfo, iconInfo, gestureInfo, imeInfo, verified)
++        }
++
+         // Strategy A: Labeled Send node (ACTION_CLICK then real coordinate gesture)
+         val labeledHit = acc.findSubmitNodeBounds(SUBMIT_LABEL_KEYWORDS, SUBMIT_VIEW_ID_KEYWORDS)
+         if (labeledHit != null) {
+             val (node, rect) = labeledHit
+-            if (acc.clickNodeOrParent(node) && checkVerified()) return true
+-            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
++            val vid = node.viewIdResourceName?.substringAfterLast("/").orEmpty()
++            val desc = node.contentDescription?.toString()?.take(20).orEmpty()
++            nodeInfo = "found(id=$vid,desc=$desc)"
++            if (acc.clickNodeOrParent(node) && checkVerified()) {
++                gestureInfo = "action_click->ok"
++                emitDiag(true)
++                return true
++            }
++            if (rect.width() > 0 && rect.height() > 0) {
++                val gOk = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
++                gestureInfo = "${rect.centerX()},${rect.centerY()}->${if (gOk) "ok" else "false"}"
++                if (gOk && checkVerified()) {
++                    emitDiag(true)
++                    return true
++                }
++            }
+         }
+ 
+         // Strategy B: Same-row Send icon beside compose box (ACTION_CLICK then gesture)
+         val iconHit = acc.findSameRowSendIconBounds(inputRect)
+         if (iconHit != null) {
+             val (node, rect) = iconHit
+-            if (acc.clickNodeOrParent(node) && checkVerified()) return true
+-            if (rect.width() > 0 && rect.height() > 0 && acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat()) && checkVerified()) return true
++            iconInfo = "found(${rect.left},${rect.top},${rect.right},${rect.bottom})"
++            if (acc.clickNodeOrParent(node) && checkVerified()) {
++                gestureInfo = "icon_click->ok"
++                emitDiag(true)
++                return true
++            }
++            if (rect.width() > 0 && rect.height() > 0) {
++                val gOk = acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
++                gestureInfo = "${rect.centerX()},${rect.centerY()}->${if (gOk) "ok" else "false"}"
++                if (gOk && checkVerified()) {
++                    emitDiag(true)
++                    return true
++                }
++            }
+         }
+ 
+         // Strategy C: Row-aligned right-edge gesture directly at inputRect.centerY()
+-        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = false) && checkVerified()) return true
++        val rOk = acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = false)
++        gestureInfo = "edge_ltr->${if (rOk) "ok" else "false"}"
++        if (rOk && checkVerified()) {
++            emitDiag(true)
++            return true
++        }
+ 
+         // Strategy D: IME Enter (API 30+)
+-        if (acc.performPressEnter() && checkVerified()) return true
++        val imeOk = acc.performPressEnter()
++        imeInfo = if (imeOk) "ok" else "false"
++        if (imeOk && checkVerified()) {
++            emitDiag(true)
++            return true
++        }
+ 
+         // Strategy E: Row-aligned left-edge tap once for RTL layouts
+-        if (acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = true) && checkVerified()) return true
++        val lOk = acc.tapBottomRightActionArea(0.915f, inputRect, isRtl = true)
++        gestureInfo = "edge_rtl->${if (lOk) "ok" else "false"}"
++        if (lOk && checkVerified()) {
++            emitDiag(true)
++            return true
++        }
+ 
+-        // Final settle re-check
+-        return checkVerified()
++        val finalOk = checkVerified()
++        emitDiag(finalOk)
++        return finalOk
+     }
+ 
+     /**
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V860DeepAuditAndDiagnosticsTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V860DeepAuditAndDiagnosticsTest.kt
+new file mode 100644
+index 00000000..8f338371
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V860DeepAuditAndDiagnosticsTest.kt
+@@ -0,0 +1,57 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM regression tests for OpenJarvis v8.6.0:
++ * 1. JarvisDiagnostics ring buffer cap (200 entries), formatting, and secret redaction.
++ * 2. [MIC], [WAKE], [SEND], and [TIME] structured lines never leak API keys.
++ */
++class V860DeepAuditAndDiagnosticsTest {
++
++    @Test
++    fun diagnostics_redactsAllKnownApiKeyFormats() {
++        val raw = "err key1=AIzaSyA1234567890abcdef key2=sk-proj1234567890xyz key3=gsk_1234567890abcdef hdr=Bearer eyJhbGciOiJIUzI1NiJ9.abc"
++        val redacted = JarvisDiagnostics.redactSecrets(raw)
++        assertFalse(redacted.contains("AIzaSyA1234567890abcdef"))
++        assertFalse(redacted.contains("sk-proj1234567890xyz"))
++        assertFalse(redacted.contains("gsk_1234567890abcdef"))
++        assertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9.abc"))
++        assertTrue(redacted.contains("[REDACTED]"))
++    }
++
++    @Test
++    fun diagnostics_enforcesRingBufferCapOf200() {
++        JarvisDiagnostics.clear()
++        for (i in 1..250) {
++            JarvisDiagnostics.log("TEST", "entry-$i")
++        }
++        assertEquals(JarvisDiagnostics.MAX_ENTRIES, JarvisDiagnostics.size())
++        val dump = JarvisDiagnostics.dump()
++        assertFalse(dump.contains("entry-1\n"))
++        assertTrue(dump.contains("entry-51"))
++        assertTrue(dump.contains("entry-250"))
++        JarvisDiagnostics.clear()
++    }
++
++    @Test
++    fun diagnostics_formatsStructuredMicWakeSendAndTimeLines() {
++        JarvisDiagnostics.clear()
++        JarvisDiagnostics.logMic("ProVoice", 6, "STANDBY", 142.5, 95.0, 150.1, screenOn = false, locked = true, zeroPcm = false)
++        JarvisDiagnostics.logWake("jarvis send it", matched = true, latencyMs = 312L)
++        JarvisDiagnostics.logSend("send it", "180,2180,900,2300", 12, "found(id=btn_send,desc=Send)", "miss", "988,2240->ok", "skip", true)
++        JarvisDiagnostics.logTiming(wakeToSttMs = 312L, sttToActionMs = 145L, totalMs = 457L)
++
++        val dump = JarvisDiagnostics.dump()
++        assertTrue(dump.contains("[MIC] engine=ProVoice src=6 state=STANDBY"))
++        assertTrue(dump.contains("screenOn=false locked=true zeroPcm=false"))
++        assertTrue(dump.contains("[WAKE] heard=\"jarvis send it\" matched=true latencyMs=312"))
++        assertTrue(dump.contains("[SEND] cmd=\"send it\" input=180,2180,900,2300 textLen=12"))
++        assertTrue(dump.contains("verified=true"))
++        assertTrue(dump.contains("[TIME] wake->stt=312ms stt->action=145ms total=457ms"))
++        JarvisDiagnostics.clear()
++    }
++}
+-- 
+2.39.5
+
+
+From 61376076e879936c7aee1e20adf937a3530e4e9c Mon Sep 17 00:00:00 2001
+From: OpenJarvis Developer <developer@openjarvis.local>
+Date: Fri, 25 Dec 2026 10:06:57 +0000
+Subject: [PATCH 2/2] fix(v8.6.0): add Toast import in JarvisHubSheet and fix
+ inner quotes in JarvisVoiceService JarvisDiagnostics.log
+
+---
+ .../app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt    | 3 ++-
+ .../src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt    | 5 +++--
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index e90fadfb..202c4ab8 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -5,6 +5,7 @@ import android.content.Context
+ import android.content.Intent
+ import android.content.pm.PackageManager
+ import android.net.Uri
++import android.widget.Toast
+ import android.os.Build
+ import android.provider.Settings
+ import androidx.compose.foundation.background
+@@ -496,7 +497,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                         onClick = {
+                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                             cm?.setPrimaryClip(android.content.ClipData.newPlainText("OpenJarvis Diagnostics", JarvisDiagnostics.dump()))
+-                            android.widget.Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
++                            Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
+                         },
+                         modifier = Modifier.fillMaxWidth().height(36.dp),
+                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index 02fa9fab..6e8fa1d9 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3724,11 +3724,12 @@ class JarvisVoiceService : Service() {
+         val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
+         val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
+         if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
+-            JarvisDiagnostics.log("WAKE", "dropped reason=${if (speakingNow) "speaking" else "cooldown"} msSince=$msSinceSpoken cmd="${clean.take(24)}"")
++            val dropReason = if (speakingNow) "speaking" else "cooldown"
++            JarvisDiagnostics.log("WAKE", "dropped reason=$dropReason msSince=$msSinceSpoken cmd='${clean.take(24)}'")
+             return
+         }
+         if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
+-            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd="${clean.take(24)}"")
++            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd='${clean.take(24)}'")
+             return
+         }
+ 
+-- 
+2.39.5
+

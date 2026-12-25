@@ -3724,11 +3724,12 @@ class JarvisVoiceService : Service() {
         val msSinceSpoken = System.currentTimeMillis() - lastStandaloneSpokenAtMs
         val speakingNow = isTtsSpeaking || isLocalFallbackTtsSpeaking
         if (speakingNow || msSinceSpoken < BargeInController.POST_TTS_ECHO_COOLDOWN_MS) {
-            JarvisDiagnostics.log("WAKE", "dropped reason=${if (speakingNow) "speaking" else "cooldown"} msSince=$msSinceSpoken cmd="${clean.take(24)}"")
+            val dropReason = if (speakingNow) "speaking" else "cooldown"
+            JarvisDiagnostics.log("WAKE", "dropped reason=$dropReason msSince=$msSinceSpoken cmd='${clean.take(24)}'")
             return
         }
         if (BargeInController.isLikelySelfEcho(clean, lastStandaloneSpokenText, msSinceSpoken)) {
-            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd="${clean.take(24)}"")
+            JarvisDiagnostics.log("WAKE", "dropped reason=self_echo msSince=$msSinceSpoken cmd='${clean.take(24)}'")
             return
         }
 

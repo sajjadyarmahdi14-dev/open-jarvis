@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.background
@@ -496,7 +497,7 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                         onClick = {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
                             cm?.setPrimaryClip(android.content.ClipData.newPlainText("OpenJarvis Diagnostics", JarvisDiagnostics.dump()))
-                            android.widget.Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Diagnostics copied (${JarvisDiagnostics.size()} entries)", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.fillMaxWidth().height(36.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
