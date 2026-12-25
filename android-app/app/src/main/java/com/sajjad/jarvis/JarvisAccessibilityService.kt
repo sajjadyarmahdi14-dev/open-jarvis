@@ -831,7 +831,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         val cx = x.coerceIn(1f, (sw - 2).coerceAtLeast(1).toFloat())
         val cy = y.coerceIn(1f, (sh - 2).coerceAtLeast(1).toFloat())
         val path = Path().apply { moveTo(cx, cy) }
-        val stroke = GestureDescription.StrokeDescription(path, TAP_GESTURE_START_DELAY_MS, TAP_GESTURE_DURATION_MS)
+        val stroke = GestureDescription.StrokeDescription(path, TAP_GESTURE_START_DELAY_MS, TAP_GESTURE_DURATION_MS, false)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
 
         val onMain = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
@@ -1964,6 +1964,96 @@ class JarvisAccessibilityService : AccessibilityService() {
      * Captures clickable/focusable nodes with text, contentDescription, hintText,
      * viewIdResourceName, or non-trivial icon/story containers across ALL apps.
      */
+
+    /**
+     * Zero-token cold-start / splash wait: polls the foreground TYPE_APPLICATION window
+     * locally every [pollIntervalMs] up to [maxWaitMs] until real interactive content appears.
+     */
+    suspend fun waitForAppContentReady(
+        maxWaitMs: Long = UnifiedAgentBrain.APP_LOAD_WAIT_MAX_MS,
+        pollIntervalMs: Long = UnifiedAgentBrain.APP_LOAD_POLL_INTERVAL_MS,
+        expectedPackage: String = "",
+        shouldAbort: () -> Boolean = { false }
+    ): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs.coerceAtLeast(0L)
+        while (true) {
+            if (shouldAbort()) return false
+            val root = getForegroundAppRoot()
+            val pkg = root?.packageName?.toString().orEmpty()
+            val items = captureScreenItems(UnifiedAgentBrain.MAX_INDEXED_NODES)
+            if (UnifiedAgentBrain.isScreenContentReady(items, pkg, expectedPackage)) {
+                return true
+            }
+            if (System.currentTimeMillis() >= deadline) return false
+            kotlinx.coroutines.delay(pollIntervalMs.coerceAtLeast(50L))
+        }
+    }
+
+    fun performGlobalBack(): Boolean {
+        return try {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Finds a visible modal/upsell dismiss button (Close, Not now, Skip, No thanks, بستن, رد کردن, etc.).
+     */
+    fun findDismissPopupNode(): AccessibilityNodeInfo? {
+        val root = getForegroundAppRoot() ?: return null
+        fun walk(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (n == null) return null
+            if (n.isVisibleToUser && (n.isClickable || n.isFocusable)) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 16 && r.height() > 16) {
+                    val txt = n.text?.toString()?.trim().orEmpty()
+                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                    val vid = n.viewIdResourceName?.trim().orEmpty()
+                    if (UnifiedAgentBrain.isPopupDismissNode(txt, desc, vid)) {
+                        return n
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) {
+                val hit = walk(n.getChild(i))
+                if (hit != null) return hit
+            }
+            return null
+        }
+        return walk(root)
+    }
+
+    /**
+     * Finds a visible Camera shutter button by contentDescription, text, or viewIdResourceName.
+     */
+    fun findCameraShutterNode(): AccessibilityNodeInfo? {
+        val root = getForegroundAppRoot() ?: return null
+        fun walk(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (n == null) return null
+            if (n.isVisibleToUser) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.width() > 24 && r.height() > 24) {
+                    val txt = n.text?.toString()?.trim().orEmpty()
+                    val desc = n.contentDescription?.toString()?.trim().orEmpty()
+                    val vid = n.viewIdResourceName?.trim().orEmpty()
+                    val combined = "$txt $desc".trim()
+                    if (UnifiedAgentBrain.isCameraShutterLabel(combined, vid)) {
+                        return n
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) {
+                val hit = walk(n.getChild(i))
+                if (hit != null) return hit
+            }
+            return null
+        }
+        return walk(root)
+    }
+
     /**
      * Returns structured visible interactive screen items with exact @x,y pixel centers
      * so resolveOrdinalElement(...) and fuzzyMatchVisibleItem(...) run on live UI trees.

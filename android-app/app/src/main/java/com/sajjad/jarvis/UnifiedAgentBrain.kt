@@ -40,6 +40,100 @@ object UnifiedAgentBrain {
     const val MAX_HISTORY_LINES = 3
     const val MIN_LLM_CALL_GAP_MS = 1500L
     const val COMPOUND_SETTLE_DELAY_MS = 420L
+    const val APP_LOAD_WAIT_MAX_MS = 2500L
+    const val APP_LOAD_POLL_INTERVAL_MS = 250L
+    const val POPUP_DISMISS_SETTLE_MS = 400L
+    const val CAMERA_CAPTURE_WAIT_MS = 1050L
+
+    val POPUP_DISMISS_LABELS = listOf(
+        "close", "dismiss", "not now", "no thanks", "skip", "maybe later",
+        "بستن", "رد کردن", "بعداً", "بعدا", "نه ممنون"
+    )
+    val POPUP_DISMISS_ID_HINTS = listOf(
+        "btn_close", "close_button", "dismiss_button", "cancel_button", "btn_dismiss", "close_btn", "skip_button"
+    )
+    val CAMERA_SHUTTER_KEYWORDS = listOf(
+        "shutter", "capture", "take_photo", "take photo", "take picture",
+        "photo_button", "btn_shutter", "camera_button", "capture_button", "عکس", "دوربین"
+    )
+    private val LOADING_PLACEHOLDER_LABELS = setOf(
+        "loading", "loading...", "please wait", "در حال بارگذاری", "صبر کنید"
+    )
+
+    fun isScreenContentReady(
+        items: List<ScreenItem>,
+        currentPackage: String = "",
+        expectedPackage: String = ""
+    ): Boolean {
+        if (items.isEmpty()) return false
+        if (expectedPackage.isNotBlank() && currentPackage.isNotBlank() &&
+            !currentPackage.equals(expectedPackage, ignoreCase = true)
+        ) {
+            return false
+        }
+        val meaningful = items.count { item ->
+            val lbl = item.label.trim().lowercase(Locale.ROOT)
+            lbl.length >= 2 && lbl !in LOADING_PLACEHOLDER_LABELS
+        }
+        return meaningful >= 3
+    }
+
+    fun isPopupDismissNode(text: String, contentDesc: String, viewId: String = ""): Boolean {
+        val t = text.trim().lowercase(Locale.ROOT)
+        val d = contentDesc.trim().lowercase(Locale.ROOT)
+        val vid = viewId.trim().lowercase(Locale.ROOT)
+        if (POPUP_DISMISS_LABELS.any { kw ->
+                (t.isNotEmpty() && t.length <= 24 && (t == kw || t.startsWith("$kw ") || t.contains(" $kw"))) ||
+                    (d.isNotEmpty() && d.length <= 24 && (d == kw || d.startsWith("$kw ") || d.contains(" $kw")))
+            }
+        ) {
+            return true
+        }
+        return vid.isNotEmpty() && POPUP_DISMISS_ID_HINTS.any { vid.contains(it) }
+    }
+
+    fun findDismissPopupItem(items: List<ScreenItem>): ScreenItem? {
+        return items.firstOrNull { isPopupDismissNode(it.label, "", it.label) }
+    }
+
+    fun isCameraShutterLabel(rawLabel: String, viewId: String = ""): Boolean {
+        val combined = "${rawLabel.trim()} ${viewId.trim()}".lowercase(Locale.ROOT)
+        if (combined.isBlank()) return false
+        return CAMERA_SHUTTER_KEYWORDS.any { combined.contains(it) }
+    }
+
+    fun goalWantsPhotoCapture(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        return g.contains("take a photo") || g.contains("take photo") ||
+            g.contains("take a picture") || g.contains("capture photo") ||
+            g.contains("snap a photo") || g.contains("عکس بگیر") ||
+            g.contains("عکس بنداز") || g == "photo"
+    }
+
+    fun isCaptureConfirmed(
+        beforeId: Long,
+        afterId: Long,
+        beforeSec: Long,
+        afterSec: Long
+    ): Boolean {
+        if (afterId > 0L && afterId != beforeId) return true
+        return afterId > 0L && beforeSec > 0L && afterSec >= beforeSec
+    }
+
+    fun shouldAllowDuplicateFallback(duplicateHits: Int, fallbackAlreadyTried: Boolean): Boolean {
+        return !fallbackAlreadyTried && duplicateHits >= 1
+    }
+
+    fun shouldSkipUnchangedScreenLlmCall(
+        currentScreenSig: String,
+        lastFailedScreenSig: String,
+        consecutiveFailures: Int
+    ): Boolean {
+        return currentScreenSig.isNotBlank() &&
+            currentScreenSig == lastFailedScreenSig &&
+            consecutiveFailures >= 1
+    }
 
     private val CAMERA_PKG_HINTS = listOf(
         "camera", "miui.camera", "sec.android.app.camera", "googlecamera", "opencamera"
@@ -1305,10 +1399,72 @@ object UnifiedAgentBrain {
                 true
             }
             "switch_camera" -> switchCameraWithGhostCursor(context, acc)
-            "take_photo" -> if (acc != null) ChainedMacroEngine.tapCameraShutter(context, acc) else false
+            "take_photo" -> takePhotoAndVerify(context, acc).first
             "draw_shape" -> acc?.performDrawShape(decision.label.ifBlank { "circle" }) ?: false
             else -> false
         }
+    }
+
+    private fun queryLatestMediaImage(context: Context): Pair<Long, Long> {
+        return try {
+            val uri = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val proj = arrayOf(
+                android.provider.MediaStore.Images.Media._ID,
+                android.provider.MediaStore.Images.Media.DATE_ADDED
+            )
+            context.contentResolver.query(
+                uri,
+                proj,
+                null,
+                null,
+                "${android.provider.MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val dateAdded = cursor.getLong(1)
+                    id to dateAdded
+                } else {
+                    -1L to 0L
+                }
+            } ?: (-1L to 0L)
+        } catch (_: Throwable) {
+            -1L to 0L
+        }
+    }
+
+    fun takePhotoAndVerify(context: Context, acc: JarvisAccessibilityService?): Pair<Boolean, String> {
+        if (acc == null) return false to "Accessibility off"
+        val beforeCaptureTimeSec = System.currentTimeMillis() / 1000L
+        val (beforeId, _) = queryLatestMediaImage(context)
+        val shutter = acc.findCameraShutterNode()
+        val rect = Rect()
+        if (shutter != null) {
+            shutter.getBoundsInScreen(rect)
+            if (rect.width() > 0 && rect.height() > 0) {
+                GhostCursorOverlay.showTap(context, rect.centerX().toFloat(), rect.centerY().toFloat(), useAccessibilityOverlay = true)
+                acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+            } else {
+                shutter.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }
+        } else {
+            ChainedMacroEngine.tapCameraShutter(context, acc)
+        }
+        try { Thread.sleep(CAMERA_CAPTURE_WAIT_MS) } catch (_: InterruptedException) {}
+        val (afterId1, afterSec1) = queryLatestMediaImage(context)
+        if (isCaptureConfirmed(beforeId, afterId1, beforeCaptureTimeSec, afterSec1)) {
+            return true to "Photo saved"
+        }
+        // Retry once with direct coordinate tap on shutter center (never fake success!)
+        if (rect.width() > 0 && rect.height() > 0) {
+            acc.tapAtCoordinates(rect.centerX().toFloat(), rect.centerY().toFloat())
+            try { Thread.sleep(CAMERA_CAPTURE_WAIT_MS) } catch (_: InterruptedException) {}
+            val (afterId2, afterSec2) = queryLatestMediaImage(context)
+            if (isCaptureConfirmed(beforeId, afterId2, beforeCaptureTimeSec, afterSec2)) {
+                return true to "Photo saved"
+            }
+        }
+        acc.lastTapDiagnostic = "Couldn't confirm photo was saved"
+        return false to "Couldn't confirm photo was saved"
     }
 
     private fun switchCameraWithGhostCursor(context: Context, acc: JarvisAccessibilityService?): Boolean {
@@ -1414,6 +1570,10 @@ object UnifiedAgentBrain {
         var step = 0
         var activeGoal = goal
         var lastLlmCallStartMs = 0L
+        var lastFailedScreenSig = ""
+        var duplicateFallbackTried = false
+        var lastPopupDismissSig = ""
+        var pendingAppLoadWait = false
 
         // 0-token pre-step: if goal is "open <app> and <rest>", launch <app> immediately first
         val lead = splitLeadingAppLaunchGoal(goal)
@@ -1429,7 +1589,11 @@ object UnifiedAgentBrain {
                 history.add("0:open_app $leadApp ok")
                 activeGoal = restGoal
                 onProgress("Opening $leadApp...", 0, false)
-                delay(STEP_SETTLE_DELAY_MS)
+                JarvisAccessibilityService.instance?.waitForAppContentReady(
+                    maxWaitMs = APP_LOAD_WAIT_MAX_MS,
+                    pollIntervalMs = APP_LOAD_POLL_INTERVAL_MS,
+                    shouldAbort = { abortRequested.get() }
+                )
             }
         }
 
@@ -1440,11 +1604,57 @@ object UnifiedAgentBrain {
             }
             val currentStep = step
             step++
+            if (pendingAppLoadWait) {
+                pendingAppLoadWait = false
+                JarvisAccessibilityService.instance?.waitForAppContentReady(
+                    maxWaitMs = APP_LOAD_WAIT_MAX_MS,
+                    pollIntervalMs = APP_LOAD_POLL_INTERVAL_MS,
+                    shouldAbort = { abortRequested.get() }
+                )
+            }
             val screenJson = readRedactedScreenJson(context)
             val latestEntry = AlwaysOnScreenContext.getLatest()
             val nodeCount = latestEntry?.redactedSummary?.lines()?.count { it.isNotBlank() } ?: 0
             lastPackage = latestEntry?.packageName.orEmpty()
             lastNodeCount = nodeCount
+            val currentLoopScreenSig = compressScreenTree(screenJson).hashCode().toString()
+
+            // v8.4.0 Zero-token universal modal/upsell dismiss check
+            val accPopup = JarvisAccessibilityService.instance
+            if (accPopup != null && !isRichContextMenuVisible(screenJson)) {
+                val popupNode = accPopup.findDismissPopupNode()
+                val popupSig = "$lastPackage|$currentLoopScreenSig"
+                if (popupNode != null && popupSig != lastPopupDismissSig) {
+                    lastPopupDismissSig = popupSig
+                    val pRect = Rect()
+                    popupNode.getBoundsInScreen(pRect)
+                    if (pRect.width() > 0 && pRect.height() > 0) {
+                        GhostCursorOverlay.showTap(context, pRect.centerX().toFloat(), pRect.centerY().toFloat(), useAccessibilityOverlay = true)
+                        accPopup.tapAtCoordinates(pRect.centerX().toFloat(), pRect.centerY().toFloat())
+                    } else {
+                        popupNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    }
+                    delay(POPUP_DISMISS_SETTLE_MS)
+                    val afterTapSig = compressScreenTree(readRedactedScreenJson(context)).hashCode().toString()
+                    if (afterTapSig == currentLoopScreenSig) {
+                        // Stubborn popup didn't close on tap: try GLOBAL_ACTION_BACK once!
+                        accPopup.performGlobalBack()
+                        delay(POPUP_DISMISS_SETTLE_MS)
+                        history.add("${currentStep + 1}:popup_dismiss tap+back (0-tok)")
+                    } else {
+                        history.add("${currentStep + 1}:popup_dismiss tap ok (0-tok)")
+                    }
+                    continue
+                }
+            }
+
+            // v8.4.0 429 quota protection: never re-query LLM on a byte-identical stuck/loading screen
+            if (shouldSkipUnchangedScreenLlmCall(currentLoopScreenSig, lastFailedScreenSig, consecutiveFailures)) {
+                val stuckMsg = "Screen didn't change — stopping."
+                DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stuckMsg)
+                onProgress(stuckMsg, currentStep + 1, false)
+                return AgentDecision(reply = stuckMsg, action = "none", done = false)
+            }
 
             // v6.9.1 Zero-token universal Reply menu guard: if goal wants to reply and a Reply button is already open, tap it immediately
             val goalLowGuard = activeGoal.lowercase(Locale.ROOT)
@@ -1666,7 +1876,14 @@ object UnifiedAgentBrain {
                 duplicateActionHits++
                 if (screenSig == lastScreenSignature || duplicateActionHits >= 2) {
                     history.add("${currentStep + 1}:DUPLICATE_BLOCKED ${decision.action}")
-                    if (duplicateActionHits >= MAX_CONSECUTIVE_STALLS) {
+                    if (shouldAllowDuplicateFallback(duplicateActionHits, duplicateFallbackTried)) {
+                        duplicateFallbackTried = true
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying back...")
+                        JarvisAccessibilityService.instance?.performGlobalBack()
+                        delay(POPUP_DISMISS_SETTLE_MS)
+                        continue
+                    }
+                    if (duplicateActionHits >= MAX_CONSECUTIVE_STALLS || duplicateFallbackTried) {
                         val dupMsg = "Already tried that — stopping."
                         DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, dupMsg)
                         return decision.copy(reply = dupMsg, done = false)
@@ -1677,6 +1894,7 @@ object UnifiedAgentBrain {
                 }
             } else {
                 duplicateActionHits = 0
+                duplicateFallbackTried = false
             }
 
             if (safeReply.isNotBlank() && !shouldCompleteSilently(decision.action, activeGoal)) {
@@ -1704,13 +1922,24 @@ object UnifiedAgentBrain {
                 return AgentDecision(reply = "Stopped.", action = "none", done = true)
             }
 
+            if (ok && (decision.action == "open_app" || decision.action == "open_camera")) {
+                pendingAppLoadWait = true
+            }
             if (ok) {
                 lastFailureSig = ""
+                lastFailedScreenSig = ""
                 consecutiveFailures = 0
             } else {
                 val failSig = "${decision.action}|${decision.label}|${decision.direction}"
                 consecutiveFailures = if (failSig == lastFailureSig) consecutiveFailures + 1 else 1
                 lastFailureSig = failSig
+                lastFailedScreenSig = screenSig
+                if (decision.action == "take_photo") {
+                    val photoErr = "Couldn't confirm photo was saved"
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, photoErr)
+                    onProgress(photoErr, currentStep + 1, false)
+                    return decision.copy(reply = photoErr, done = false)
+                }
                 val tapDiag = JarvisAccessibilityService.instance?.lastTapDiagnostic.orEmpty()
                 val errMsg = if (tapDiag.isNotBlank()) tapDiag else "Couldn't ${decision.action.replace('_', ' ')}."
                 if (consecutiveFailures >= MAX_CONSECUTIVE_STALLS) {

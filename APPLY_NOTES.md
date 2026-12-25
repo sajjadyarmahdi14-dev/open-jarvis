@@ -1,20 +1,18 @@
-# OpenJarvis v8.3.0 — End-to-End Tap Pipeline Fix
+# OpenJarvis v8.4.0 — Smart Wait, Popup Dismiss & Camera Verify
 
-- **Branch:** `fix/v8.3.0-end-to-end-tap-pipeline`
-- **Base commit:** `9aae6bdc` (v8.2.1 Green)
-- **Head commit:** `8d89b53f`
-- **Version:** `versionCode = 81`, `versionName = "8.3.0"`
+- **Branch:** `feat/v8.4.0-smart-wait-popup-and-camera-verify`
+- **Base commit:** `8d89b53f` (v8.3.0)
+- **Head commit:** `9c4c6b8a`
+- **Version:** `versionCode = 82`, `versionName = "8.4.0"`
 
-## Root Causes Fixed
-1. `tap_xy`, `click_xy`, `tap_at`, `select`, `press`, `tap_text`, `open_item`, `touch` were missing from `VALID_ACTIONS` / `normalizeActionName(...)` in `UnifiedAgentBrain.kt`, silently mapping to `"none"`.
-2. `executeDecision` `"tap"` branch returned `false` whenever `decision.x <= 0 && decision.y <= 0`, dropping label-only taps.
-3. `resolveOrdinalElement(...)` and `fuzzyMatchVisibleItem(...)` had zero live callers (dead code).
-4. `tapAtCoordinates(...)` used a `40ms` stroke (dropped on Xiaomi/MIUI/HyperOS/Samsung), lacked a `CAPABILITY_CAN_PERFORM_GESTURES` check, and never waited for `GestureResultCallback`.
-5. `captureCompactScreenElements(...)` and `findActiveInputNode()` relied on bare `rootInActiveWindow` instead of preferring foreground `TYPE_APPLICATION` windows.
-6. `findAndTapLabelNode(...)` only ran `ACTION_CLICK` when it returned `true` (trap on Instagram/Telegram/Compose containers), never fell back to ordinal/fuzzy matching, and `findNodeByLabel` missed `hintText` and `viewIdResourceName`.
+## Summary of Fixes
+1. **Zero-Token App Load / Splash Wait (`waitForAppContentReady`):** Polls foreground `TYPE_APPLICATION` window locally every `250ms` up to `2500ms` until `>= 3` meaningful labeled/interactive items appear (stopping early on `abortRequested`), preventing wasted LLM calls & `429` errors on black splash screens and grey skeletons.
+2. **Universal Popup/Upsell Dismiss + Smarter Duplicate Guard:** Detects EN/FA dismiss controls (`close`, `dismiss`, `not now`, `no thanks`, `skip`, `maybe later`, `بستن`, `رد کردن`, `بعداً`, `نه ممنون`), taps with `StrokeDescription(..., willContinue = false)` (`90ms`), waits `400ms`, and automatically tries `GLOBAL_ACTION_BACK` once if still visible. Duplicate guard now allows 1 `GLOBAL_ACTION_BACK` fallback before returning `"Already tried that — stopping."`.
+3. **Real Camera Shutter Verification (`takePhotoAndVerify`):** Records `MediaStore.Images.Media` `_ID` & `DATE_ADDED` before tapping shutter, waits `1050ms`, retries once on shutter center if unconfirmed, and reports `"Couldn't confirm photo was saved"` instead of faking success.
+4. **429 Quota Protection:** Skips redundant LLM calls when the compressed screen snapshot is byte-identical to the previous failed step while preserving `DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"`.
 
 ## Apply Patch
 ```bash
-git checkout 9aae6bdc
-git apply OpenJarvis-v8.3.0-TapPipelineFix.patch
+git checkout 8d89b53f
+git apply OpenJarvis-v8.4.0-SmartWaitPopupCamera.patch
 ```
