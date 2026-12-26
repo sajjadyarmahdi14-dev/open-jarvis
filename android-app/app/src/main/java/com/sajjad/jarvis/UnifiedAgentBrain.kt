@@ -27,7 +27,7 @@ object UnifiedAgentBrain {
     val VALID_ACTIONS = setOf(
         "none", "tap", "tap_xy", "tap_label", "long_press", "double_tap", "swipe", "scroll",
         "drag", "type", "press_enter", "open_app", "open_camera", "switch_camera",
-        "take_photo", "back", "home", "recents", "highlight", "draw_shape", "wait", "done"
+        "take_photo", "back", "home", "recents", "highlight", "draw_shape", "tap_sequence", "wait", "done"
     )
 
     /** 0 = no artificial step cap; runs until done, stopped, network loss, or stall guard triggers. */
@@ -813,16 +813,76 @@ object UnifiedAgentBrain {
         RegexOption.IGNORE_CASE
     )
 
+    data class TapStep(
+        val x: Int,
+        val y: Int,
+        val delayMs: Long = 160L
+    )
+
     /**
-     * Converts normalized 0.0..1.0 coordinates to absolute screen pixels while leaving pixel coords intact.
+     * Computes the exact downscaled screenshot dimensions produced by VisionEngine (MAX_VISION_DIMENSION = 480).
      */
-    fun normalizeCoord(rawValue: Double, screenMaxPx: Int): Int {
+    fun computeVisionSourceSize(
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        maxVisionDim: Int = VisionEngine.MAX_VISION_DIMENSION
+    ): Pair<Int, Int> {
+        val maxDim = maxOf(screenWidthPx, screenHeightPx)
+        if (maxDim <= 0 || maxDim <= maxVisionDim) return screenWidthPx to screenHeightPx
+        val scale = maxVisionDim.toDouble() / maxDim.toDouble()
+        return Math.round(screenWidthPx * scale).toInt() to Math.round(screenHeightPx * scale).toInt()
+    }
+
+    /**
+     * v9.1.0 Multi-space coordinate scaler:
+     * Handles 0..1 normalized floats, 0..1000 normalized coords (Gemini/Vision standard),
+     * resized screenshot pixel space (e.g. 216x480 from VisionEngine), and real physical pixels.
+     */
+    fun normalizeCoord(
+        rawValue: Double,
+        screenMaxPx: Int,
+        coordSpace: String = "",
+        sourceMaxPx: Int = 0
+    ): Int {
         if (rawValue.isNaN() || rawValue.isInfinite() || rawValue <= 0.0) return 0
-        return if (rawValue <= 1.0 && screenMaxPx > 0) {
-            Math.round(rawValue * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
-        } else {
-            Math.round(rawValue).toInt().coerceAtLeast(0)
+        if (screenMaxPx <= 0) return Math.round(rawValue).toInt().coerceAtLeast(0)
+        val space = coordSpace.trim().lowercase(Locale.ROOT)
+        return when {
+            rawValue <= 1.0 -> Math.round(rawValue * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
+            space == "norm1000" || space == "0..1000" || space == "normalized_1000" ->
+                Math.round((rawValue / 1000.0) * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
+            space == "image_px" && sourceMaxPx > 0 && sourceMaxPx < screenMaxPx ->
+                Math.round((rawValue / sourceMaxPx.toDouble()) * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
+            space.isEmpty() && sourceMaxPx > 0 && sourceMaxPx < screenMaxPx && rawValue <= sourceMaxPx ->
+                Math.round((rawValue / sourceMaxPx.toDouble()) * screenMaxPx).toInt().coerceIn(0, screenMaxPx)
+            else -> Math.round(rawValue).toInt().coerceIn(0, screenMaxPx)
         }
+    }
+
+    /**
+     * Parses bounded multi-tap `tap_sequence` / `steps` JSON array for fast single-turn execution
+     * (e.g., playing a melody on a piano or tapping a short sequence of UI buttons).
+     */
+    fun parseTapSequence(
+        json: JSONObject,
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        coordSpace: String = "",
+        sourceWidthPx: Int = 0,
+        sourceHeightPx: Int = 0
+    ): List<TapStep> {
+        val arr = json.optJSONArray("tap_sequence") ?: json.optJSONArray("steps") ?: return emptyList()
+        val out = mutableListOf<TapStep>()
+        val limit = minOf(arr.length(), 24)
+        for (i in 0 until limit) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val tx = normalizeCoord(obj.optDouble("x", 0.0), screenWidthPx, coordSpace, sourceWidthPx)
+            val ty = normalizeCoord(obj.optDouble("y", 0.0), screenHeightPx, coordSpace, sourceHeightPx)
+            if (tx <= 0 && ty <= 0) continue
+            val delayRaw = obj.optLong("delay_ms", obj.optLong("delayMs", 160L))
+            out.add(TapStep(tx, ty, delayRaw.coerceIn(60L, 1200L)))
+        }
+        return out
     }
 
     private val NULL_PLACEHOLDERS = setOf("null", "none", "undefined", "nan", "n/a", "nil")
@@ -1024,7 +1084,8 @@ object UnifiedAgentBrain {
         val y2: Int = 0,
         val text: String = "",
         val label: String = "",
-        val direction: String = ""
+        val direction: String = "",
+        val tapSequence: List<TapStep> = emptyList()
     )
 
     enum class ZeroLlmKind {
@@ -1067,7 +1128,9 @@ object UnifiedAgentBrain {
     fun parseResponse(
         raw: String,
         screenWidthPx: Int = DEFAULT_SCREEN_WIDTH_PX,
-        screenHeightPx: Int = DEFAULT_SCREEN_HEIGHT_PX
+        screenHeightPx: Int = DEFAULT_SCREEN_HEIGHT_PX,
+        sourceWidthPx: Int = 0,
+        sourceHeightPx: Int = 0
     ): AgentDecision {
         val stripped = DirectLlmClient.stripThinkingTags(raw).trim()
         // Strip markdown fences anywhere in the response (even when wrapped in prose)
@@ -1091,14 +1154,17 @@ object UnifiedAgentBrain {
                 val textVal = safeJsonString(json, "text")
                 val parsedReply = sanitizeDisplayAndSpeechText(safeJsonString(json, "reply"))
                 val reply = parsedReply.ifBlank { describeActionStatus(safeAction, rawLabel, textVal, rawDir) }
-                val xVal = normalizeCoord(json.optDouble("x", 0.0), screenWidthPx)
-                val yVal = normalizeCoord(json.optDouble("y", 0.0), screenHeightPx)
-                val x2Val = normalizeCoord(json.optDouble("x2", 0.0), screenWidthPx)
-                val y2Val = normalizeCoord(json.optDouble("y2", 0.0), screenHeightPx)
-                val defaultDone = safeAction == "none"
+                val coordSpace = safeJsonString(json, "coord_space", "coordSpace", "space")
+                val xVal = normalizeCoord(json.optDouble("x", 0.0), screenWidthPx, coordSpace, sourceWidthPx)
+                val yVal = normalizeCoord(json.optDouble("y", 0.0), screenHeightPx, coordSpace, sourceHeightPx)
+                val x2Val = normalizeCoord(json.optDouble("x2", 0.0), screenWidthPx, coordSpace, sourceWidthPx)
+                val y2Val = normalizeCoord(json.optDouble("y2", 0.0), screenHeightPx, coordSpace, sourceHeightPx)
+                val seq = parseTapSequence(json, screenWidthPx, screenHeightPx, coordSpace, sourceWidthPx, sourceHeightPx)
+                val resolvedAction = if (seq.isNotEmpty() && safeAction in setOf("none", "tap", "tap_xy", "tap_sequence")) "tap_sequence" else safeAction
+                val defaultDone = resolvedAction == "none"
                 AgentDecision(
                     reply = reply,
-                    action = safeAction,
+                    action = resolvedAction,
                     done = json.optBoolean("done", defaultDone),
                     x = xVal,
                     y = yVal,
@@ -1106,7 +1172,8 @@ object UnifiedAgentBrain {
                     y2 = y2Val,
                     text = textVal,
                     label = rawLabel,
-                    direction = rawDir
+                    direction = rawDir,
+                    tapSequence = seq
                 )
             }.getOrNull()
             if (parsed != null) return parsed
@@ -1409,6 +1476,16 @@ object UnifiedAgentBrain {
                 GhostCursorOverlay.showTap(context, decision.x.toFloat(), decision.y.toFloat(), useAccessibilityOverlay = true)
                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
             }
+            "tap_sequence" -> {
+                if (decision.tapSequence.isEmpty()) return false
+                var okAny = false
+                for (tStep in decision.tapSequence) {
+                    if (abortRequested.get()) break
+                    if (acc.tapAtCoordinates(tStep.x.toFloat(), tStep.y.toFloat())) okAny = true
+                    delay(tStep.delayMs.coerceIn(60L, 1200L))
+                }
+                okAny
+            }
             "tap" -> {
                 if (acc == null) return false
                 if (decision.x > 0 && decision.y > 0) {
@@ -1649,8 +1726,8 @@ object UnifiedAgentBrain {
     ): String = buildString {
         val pkg = currentPackage.ifBlank { lastPackage }
         val appName = friendlyAppLabel(pkg)
-        append("Android UI agent. ONE JSON action. STAY in CURRENT app. Only switch mode/tab when asked. UI items have @x,y; pass x,y for icons/stories/ordinals. Check screen FIRST: if text already in field, submit; if goal done, done:true. Routine UI actions return reply:\"\" (no narration). Only reply for sent msg/email/post, memory, Q&A, disambiguation, or errors. NEVER return done:true after typing if goal says send/reply/search/post until input box clears or screen changes.\n")
-        append("""JSON:{"reply":"","action":"tap|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"x":0,"y":0,"text":"","label":"","dir":""}""")
+        append("Android UI agent. ONE JSON action. STAY in CURRENT app. Roles: PLANNER breaks multi-step goals down; VISION taps exact 0..1000 coords (coord_space:\"norm1000\") or tap_sequence for melodies/multi-taps; VOICE speaks short confirmations. UI items have @x,y. Check screen FIRST: if text already in field, submit; if goal done, done:true. NEVER return done:true after only open_app on multi-step goals, and NEVER stop after typing on send/reply/say/tell goals until submitted.\n")
+        append("""JSON:{"reply":"","action":"tap|tap_sequence|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"coord_space":"norm1000","x":0,"y":0,"tap_sequence":[],"text":"","label":"","dir":""}""")
         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
         if (maxSteps > 0) {
             append("Step: ${stepIndex + 1}/$maxSteps\n")
@@ -1985,10 +2062,15 @@ object UnifiedAgentBrain {
             val resultOkText = finalRes.text
 
             val dm = context.resources.displayMetrics
+            val realW = dm.widthPixels.coerceAtLeast(1)
+            val realH = dm.heightPixels.coerceAtLeast(1)
+            val srcSize = if (!screenshotB64.isNullOrBlank()) computeVisionSourceSize(realW, realH) else (0 to 0)
             val decision = parseResponse(
                 raw = resultOkText,
-                screenWidthPx = dm.widthPixels.coerceAtLeast(1),
-                screenHeightPx = dm.heightPixels.coerceAtLeast(1)
+                screenWidthPx = realW,
+                screenHeightPx = realH,
+                sourceWidthPx = srcSize.first,
+                sourceHeightPx = srcSize.second
             )
             lastDecision = decision
             val rawSafeReply = sanitizeDisplayAndSpeechText(decision.reply)
@@ -2137,7 +2219,7 @@ object UnifiedAgentBrain {
             }
 
             // v8.0.0 Never fake "Sent! Done!" if text is still sitting unsent in the compose box
-            if (decision.action == "type" && ok && goalWantsVerifiedSubmit(activeGoal)) {
+            if (decision.action == "type" && ok && (goalWantsVerifiedSubmit(activeGoal) || goalImpliesSend(activeGoal))) {
                 val verified = submitAndVerify(context, JarvisAccessibilityService.instance, decision.text)
                 if (verified) {
                     val sentMsg = "Sent!"
@@ -2152,6 +2234,13 @@ object UnifiedAgentBrain {
             }
 
             if (decision.done) {
+                val onlyOpenedApp = (decision.action == "open_app" || decision.action == "open_camera") ||
+                    (history.isNotEmpty() && history.all { it.contains(":open_app") || it.contains(":open_camera") })
+                if (isMultiStepGoal(activeGoal) && onlyOpenedApp) {
+                    history.add("${currentStep + 1}:refused_premature_done_after_open_app")
+                    delay(STEP_SETTLE_DELAY_MS)
+                    continue
+                }
                 if (shouldCompleteSilently(decision.action, activeGoal)) {
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, "")
                     onProgress("", step + 1, true)
@@ -2458,6 +2547,32 @@ object UnifiedAgentBrain {
         return listOf(
             "send", "reply", "search", "post", "submit", "enter", "comment",
             "بفرست", "ارسال", "پاسخ", "ریپلای", "سرچ", "جستجو", "پست", "ثبت"
+        ).any { g.contains(it) }
+    }
+
+    /**
+     * v9.1.0 Deterministic implied-send detector (0 cloud tokens):
+     * True for goals that imply sending a message after typing (e.g. "say hello", "reply and say hi",
+     * "tell Ali ...", "بگو سلام", "پیام بده") — False for plain "type hello in notes".
+     */
+    fun goalImpliesSend(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        return listOf(
+            "say ", "tell ", "reply", "send", "message ", "text ",
+            "بگو", "جواب بده", "ریپلای", "بفرست", "ارسال", "پیام بده"
+        ).any { g.contains(it) }
+    }
+
+    /**
+     * v9.1.0 Multi-step goal guard: prevents stopping prematurely with done:true after only open_app.
+     */
+    fun isMultiStepGoal(goal: String): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        return listOf(
+            " and ", " then ", " و ", " بعد ", "go to", "first group",
+            "say ", "reply", "send", "play ", "برو ", "بگو ", "اولین "
         ).any { g.contains(it) }
     }
 

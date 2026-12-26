@@ -472,9 +472,36 @@ class ProVoiceEngine(
             return out
         }
 
+        const val WATCHDOG_STALE_FRAME_MS = 6_000L
+        const val WATCHDOG_STUCK_STATE_MS = 18_000L
+
+        enum class WatchdogAction { OK, REBUILD_AUDIO, RECOVER_TO_STANDBY }
+
+        /**
+         * Pure-JVM always-awake mic liveness evaluator (v9.1.0).
+         */
+        fun evaluateLivenessWatchdog(
+            nowMs: Long,
+            lastAudioFrameAtMs: Long,
+            stateEnteredAtMs: Long,
+            isIdleState: Boolean,
+            isMuted: Boolean,
+            isRecording: Boolean
+        ): WatchdogAction {
+            if (isMuted) return WatchdogAction.OK
+            if (!isIdleState && stateEnteredAtMs > 0L && nowMs - stateEnteredAtMs > WATCHDOG_STUCK_STATE_MS) {
+                return WatchdogAction.RECOVER_TO_STANDBY
+            }
+            if (!isRecording) return WatchdogAction.REBUILD_AUDIO
+            if (lastAudioFrameAtMs > 0L && nowMs - lastAudioFrameAtMs > WATCHDOG_STALE_FRAME_MS) {
+                return WatchdogAction.REBUILD_AUDIO
+            }
+            return WatchdogAction.OK
+        }
+
         fun computeVadOnsetThreshold(dynamicNoiseFloor: Double, isMusicActive: Boolean): Double {
             return if (isMusicActive) {
-                maxOf(dynamicNoiseFloor * 1.35 + 80.0, 185.0)
+                maxOf(dynamicNoiseFloor * 1.25 + 60.0, 150.0)
             } else {
                 maxOf(dynamicNoiseFloor * 1.18 + 38.0, 78.0)
             }
@@ -1038,6 +1065,8 @@ class ProVoiceEngine(
 
     private var recordJob: Job? = null
     private var watchdogJob: Job? = null
+    @Volatile private var lastAudioFrameAtMs: Long = 0L
+    @Volatile private var stateEnteredAtMs: Long = System.currentTimeMillis()
     private var cooldownJob: Job? = null
     private var screenOffVerifyJob: Job? = null
     @Volatile private var suppressNextActiveConv: Boolean = false
@@ -1313,6 +1342,7 @@ class ProVoiceEngine(
     private fun updateState(newState: EngineState) {
         if (currentState == newState) return
         currentState = newState
+        stateEnteredAtMs = System.currentTimeMillis()
         if (newState != EngineState.SPEAKING) {
             detachSpeakingEchoCanceler()
         }
@@ -1433,6 +1463,7 @@ class ProVoiceEngine(
                         }
 
                         val readCount = record.read(readBuffer, 0, CHUNK_SAMPLES)
+                        if (readCount > 0) lastAudioFrameAtMs = System.currentTimeMillis()
                         if (readCount <= 0) {
                             consecutiveZeroReads++
                             if (consecutiveZeroReads > 30) {
@@ -1876,10 +1907,32 @@ class ProVoiceEngine(
                 try {
                     val record = audioRecord
                     if (!isMuted && isRunning && !isSwitchingAudioSource.get()) {
-                        if (record == null || record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                            Log.w(TAG, "Watchdog: AudioRecord not recording! Recycling and restarting...")
-                            releaseAudioRecord()
-                            startAudioLoop()
+                        val isRecording = record != null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                        val isIdle = currentState == EngineState.STANDBY || currentState == EngineState.ACTIVE_CONVERSATION
+                        val now = System.currentTimeMillis()
+                        when (evaluateLivenessWatchdog(now, lastAudioFrameAtMs, stateEnteredAtMs, isIdle, isMuted, isRecording)) {
+                            WatchdogAction.RECOVER_TO_STANDBY -> {
+                                Log.w(TAG, "Watchdog: stuck in $currentState > ${WATCHDOG_STUCK_STATE_MS}ms -> recovering to STANDBY")
+                                JarvisDiagnostics.log("WATCHDOG", "Recovered stuck state $currentState to STANDBY")
+                                activeConversationUntil = 0L
+                                isDirectTapToTalk = false
+                                isUtteranceInProgress.set(false)
+                                utteranceStream.reset()
+                                vadStateMachine.reset()
+                                updateState(EngineState.STANDBY)
+                                if (!isRecording || (lastAudioFrameAtMs > 0L && now - lastAudioFrameAtMs > WATCHDOG_STALE_FRAME_MS)) {
+                                    releaseAudioRecord()
+                                    startAudioLoop()
+                                }
+                            }
+                            WatchdogAction.REBUILD_AUDIO -> {
+                                Log.w(TAG, "Watchdog: AudioRecord not recording or stale frame -> recycling and restarting")
+                                JarvisDiagnostics.log("WATCHDOG", "Rebuilding AudioRecord (recording=$isRecording)")
+                                lastAudioFrameAtMs = now
+                                releaseAudioRecord()
+                                startAudioLoop()
+                            }
+                            WatchdogAction.OK -> Unit
                         }
                     }
                 } catch (e: Exception) {
