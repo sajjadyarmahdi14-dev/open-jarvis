@@ -80,6 +80,15 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
     var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
     var hubStatusBanner by remember { mutableStateOf<String?>(null) }
 
+    // 4-Role AI Pipeline state (v9.0.0 — optional per-role overrides inheriting primary)
+    var showRolePipeline by remember { mutableStateOf(false) }
+    var expandedRoleId by remember { mutableStateOf<String?>(null) }
+    var roleSlots by remember { mutableStateOf(AgentRoleConfig.loadAllSlots(context)) }
+    val primaryCfgForUi = remember {
+        val cfg = ServerConfig.loadDirectLlmConfig(context)
+        RoleSlotConfig(cfg.provider, cfg.apiKey, cfg.model, cfg.customBaseUrl)
+    }
+
     // Multi-Key Pool state
     var poolKeys by remember { mutableStateOf(ApiKeyPool.listKeys(context)) }
     var newKeyProvider by remember { mutableStateOf("google_ai") }
@@ -488,6 +497,143 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
                     }
                     HubPermRow("Camera", camOn) {
                         openHubSettings(context, Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                    }
+                }
+
+                // 6b. 4-Role AI Pipeline (v9.0.0 — optional per-role API Key/Provider/Model; inherits Primary when blank)
+                HubSectionCard("4-Role AI Pipeline") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Voice · Planner · Vision · Context",
+                            color = Color(0xFF9EB4CA),
+                            fontSize = 10.sp
+                        )
+                        TextButton(onClick = { showRolePipeline = !showRolePipeline }) {
+                            Text(
+                                text = if (showRolePipeline) "Hide" else "Configure",
+                                color = Color(0xFF00E5FF),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    if (showRolePipeline) {
+                        Text(
+                            text = "Leave API key blank to inherit your Primary key. Add a separate key to isolate 429 quota or pick a specialized model.",
+                            color = Color(0xFF8CA4BE),
+                            fontSize = 9.5.sp
+                        )
+                        AgentRole.values().forEach { role ->
+                            val isExpanded = expandedRoleId == role.id
+                            val currentSlot = roleSlots[role] ?: RoleSlotConfig()
+                            var draftProvider by remember(role.id, currentSlot.provider) { mutableStateOf(currentSlot.provider) }
+                            var draftKey by remember(role.id, currentSlot.apiKey) { mutableStateOf(currentSlot.apiKey) }
+                            var draftModel by remember(role.id, currentSlot.model) { mutableStateOf(currentSlot.model) }
+                            val isCustom = AgentRoleConfig.hasDedicatedSlot(role, roleSlots)
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF0C1A2B), RoundedCornerShape(8.dp))
+                                    .border(1.dp, if (isCustom) Color(0xFF00E5FF) else Color(0xFF1F3854), RoundedCornerShape(8.dp))
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(role.displayName, color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(
+                                            text = AgentRoleConfig.activeSlotSummary(role, roleSlots, primaryCfgForUi),
+                                            color = if (isCustom) Color(0xFF2EE59D) else Color(0xFF8CA4BE),
+                                            fontSize = 9.sp
+                                        )
+                                    }
+                                    TextButton(onClick = { expandedRoleId = if (isExpanded) null else role.id }) {
+                                        Text(
+                                            text = if (isExpanded) "Done" else "Edit",
+                                            color = Color(0xFF7DD3FC),
+                                            fontSize = 10.sp
+                                        )
+                                    }
+                                }
+                                if (isExpanded) {
+                                    OutlinedTextField(
+                                        value = draftProvider,
+                                        onValueChange = { draftProvider = it },
+                                        label = { Text("Provider (blank = Primary)", fontSize = 9.5.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = fieldColors
+                                    )
+                                    OutlinedTextField(
+                                        value = draftKey,
+                                        onValueChange = { draftKey = it },
+                                        label = { Text("API Key (blank = inherit Primary)", fontSize = 9.5.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = fieldColors
+                                    )
+                                    OutlinedTextField(
+                                        value = draftModel,
+                                        onValueChange = { draftModel = it },
+                                        label = { Text("Model override (optional)", fontSize = 9.5.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = fieldColors
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = {
+                                                AgentRoleConfig.saveSlot(
+                                                    context,
+                                                    role,
+                                                    RoleSlotConfig(
+                                                        provider = draftProvider.trim(),
+                                                        apiKey = draftKey.trim(),
+                                                        model = draftModel.trim()
+                                                    )
+                                                )
+                                                roleSlots = AgentRoleConfig.loadAllSlots(context)
+                                                expandedRoleId = null
+                                                Toast.makeText(context, "${role.shortLabel} role saved", Toast.LENGTH_SHORT).show()
+                                            },
+                                            modifier = Modifier.weight(1f).height(32.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text("Save", color = Color(0xFF04101B), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                        Button(
+                                            onClick = {
+                                                AgentRoleConfig.clearSlot(context, role)
+                                                roleSlots = AgentRoleConfig.loadAllSlots(context)
+                                                draftProvider = ""
+                                                draftKey = ""
+                                                draftModel = ""
+                                                expandedRoleId = null
+                                                Toast.makeText(context, "${role.shortLabel} reset to Primary", Toast.LENGTH_SHORT).show()
+                                            },
+                                            modifier = Modifier.weight(1f).height(32.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text("Reset", color = Color(0xFF7DD3FC), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

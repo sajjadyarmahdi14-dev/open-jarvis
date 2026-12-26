@@ -1,0 +1,977 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index e4cb43ed..3c320555 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 86
+-        versionName = "8.8.0"
++        versionCode = 87
++        versionName = "9.0.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/AgentRoleConfig.kt b/android-app/app/src/main/java/com/sajjad/jarvis/AgentRoleConfig.kt
+new file mode 100644
+index 00000000..ea611724
+--- /dev/null
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/AgentRoleConfig.kt
+@@ -0,0 +1,270 @@
++package com.sajjad.jarvis
++
++import android.content.Context
++import org.json.JSONObject
++import java.util.Locale
++
++/**
++ * OpenJarvis v9.0.0 — 4-Role Specialized AI Pipeline configuration.
++ *
++ * Each role can optionally use its own Provider, API Key, Model, and Base URL
++ * for independent rate-limit (429) quotas and model specialization.
++ * Leaving a role's API Key blank seamlessly inherits the primary configuration
++ * (while still preserving any role-specific model override).
++ */
++enum class AgentRole(
++    val id: String,
++    val displayName: String,
++    val shortLabel: String,
++    val description: String
++) {
++    VOICE_STT_TTS(
++        id = "voice_stt_tts",
++        displayName = "Role 1 · Voice Engine",
++        shortLabel = "Voice",
++        description = "Speech-to-text & spoken replies"
++    ),
++    PLANNER(
++        id = "planner",
++        displayName = "Role 2 · Brain / Planner",
++        shortLabel = "Planner",
++        description = "Intent, routing & conversational questions"
++    ),
++    SCREEN_VISION(
++        id = "screen_vision",
++        displayName = "Role 3 · Vision Operator",
++        shortLabel = "Vision",
++        description = "Screenshot + @x,y visual analysis & tapping"
++    ),
++    DEVICE_CONTEXT(
++        id = "device_context",
++        displayName = "Role 4 · Device Context",
++        shortLabel = "Context",
++        description = "Local media index & semantic memory fallback"
++    );
++
++    companion object {
++        fun fromId(raw: String): AgentRole? =
++            values().firstOrNull { it.id.equals(raw.trim(), ignoreCase = true) }
++    }
++}
++
++data class RoleSlotConfig(
++    val provider: String = "",
++    val apiKey: String = "",
++    val model: String = "",
++    val baseUrl: String = ""
++)
++
++object AgentRoleConfig {
++    private const val PREFS_NAME = "openjarvis_role_slots_prefs"
++    private const val KEY_SLOTS_JSON = "role_slots_json"
++
++    @Volatile
++    private var cachedSlots: Map<AgentRole, RoleSlotConfig>? = null
++
++    /**
++     * Pure-JVM helper: masks an API key so raw secrets are never shown in UI or diagnostics.
++     */
++    fun maskApiKey(apiKey: String): String {
++        val clean = apiKey.trim()
++        if (clean.isEmpty()) return ""
++        return if (clean.length > 4) "...${clean.takeLast(4)}" else "****"
++    }
++
++    /**
++     * Pure-JVM helper: trims model name and strips leading "models/" prefix for Gemini/Google providers.
++     */
++    fun normalizeModelForProvider(provider: String, rawModel: String): String {
++        val clean = rawModel.trim()
++        if (clean.isEmpty()) return ""
++        val prov = provider.trim().lowercase(Locale.ROOT)
++        val isGemini = prov.isEmpty() ||
++            prov == DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO ||
++            prov.contains("gemini") ||
++            prov.contains("google")
++        return if (isGemini) clean.removePrefix("models/").removePrefix("MODELS/") else clean
++    }
++
++    /**
++     * Pure-JVM helper: resolves the effective config for [role].
++     * - When the role's custom `apiKey` is non-blank, uses the custom slot (inheriting blank fields from primary).
++     * - When the role's custom `apiKey` is blank, inherits `primaryConfig`'s key/baseUrl while still honoring
++     *   any role-specific `model` (or `provider`) override.
++     */
++    fun resolveRoleConfig(
++        role: AgentRole,
++        slots: Map<AgentRole, RoleSlotConfig>,
++        primaryConfig: RoleSlotConfig
++    ): RoleSlotConfig {
++        val primaryProv = primaryConfig.provider.trim()
++        val primaryClean = RoleSlotConfig(
++            provider = primaryProv,
++            apiKey = primaryConfig.apiKey.trim(),
++            model = normalizeModelForProvider(primaryProv, primaryConfig.model),
++            baseUrl = primaryConfig.baseUrl.trim()
++        )
++        val slot = slots[role] ?: return primaryClean
++        val customKey = slot.apiKey.trim()
++        val customProv = slot.provider.trim()
++        val customModel = slot.model.trim()
++        val customBaseUrl = slot.baseUrl.trim()
++
++        return if (customKey.isNotEmpty()) {
++            val effProv = customProv.ifEmpty { primaryClean.provider }
++            val effModelRaw = customModel.ifEmpty {
++                if (effProv.equals(primaryClean.provider, ignoreCase = true)) primaryClean.model else ""
++            }
++            val effBaseUrl = customBaseUrl.ifEmpty {
++                if (effProv.equals(primaryClean.provider, ignoreCase = true)) primaryClean.baseUrl else ""
++            }
++            RoleSlotConfig(
++                provider = effProv,
++                apiKey = customKey,
++                model = normalizeModelForProvider(effProv, effModelRaw),
++                baseUrl = effBaseUrl
++            )
++        } else {
++            val effProv = customProv.ifEmpty { primaryClean.provider }
++            val effModelRaw = customModel.ifEmpty { primaryClean.model }
++            RoleSlotConfig(
++                provider = effProv,
++                apiKey = primaryClean.apiKey,
++                model = normalizeModelForProvider(effProv, effModelRaw),
++                baseUrl = primaryClean.baseUrl
++            )
++        }
++    }
++
++    /**
++     * Pure-JVM helper: true when [role] has its own non-blank API key configured.
++     */
++    fun hasDedicatedSlot(role: AgentRole, slots: Map<AgentRole, RoleSlotConfig>): Boolean {
++        return slots[role]?.apiKey?.trim()?.isNotEmpty() == true
++    }
++
++    /**
++     * Pure-JVM helper: concise display summary for [role] with masked key (never exposes raw keys).
++     */
++    fun activeSlotSummary(
++        role: AgentRole,
++        slots: Map<AgentRole, RoleSlotConfig>,
++        primaryConfig: RoleSlotConfig
++    ): String {
++        val resolved = resolveRoleConfig(role, slots, primaryConfig)
++        val slot = slots[role]
++        val hasCustomKey = hasDedicatedSlot(role, slots)
++        val hasModelOverride = !hasCustomKey && slot?.model?.trim()?.isNotEmpty() == true
++        val provLabel = resolved.provider.ifBlank { "auto" }
++        val modelLabel = resolved.model.ifBlank { "default" }
++        return when {
++            hasCustomKey -> "Custom · $provLabel / $modelLabel (${maskApiKey(resolved.apiKey)})"
++            hasModelOverride -> "Primary + model · $provLabel / $modelLabel"
++            else -> "Primary · $provLabel / $modelLabel"
++        }
++    }
++
++    /**
++     * Converts a resolved [RoleSlotConfig] into a [DirectLlmClient.LlmConfig], preserving runtime options.
++     */
++    fun toLlmConfig(slot: RoleSlotConfig, base: DirectLlmClient.LlmConfig): DirectLlmClient.LlmConfig {
++        val effProv = DirectLlmClient.resolveProvider(slot.provider.ifBlank { base.provider }, slot.apiKey)
++        val effModel = normalizeModelForProvider(
++            effProv,
++            slot.model.ifBlank { DirectLlmClient.defaultModelForProvider(effProv) }
++        )
++        return base.copy(
++            provider = effProv,
++            apiKey = slot.apiKey.trim(),
++            model = effModel,
++            customBaseUrl = slot.baseUrl.ifBlank { base.customBaseUrl }
++        )
++    }
++
++    fun loadAllSlots(context: Context): Map<AgentRole, RoleSlotConfig> {
++        cachedSlots?.let { return it }
++        val loaded = try {
++            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            val raw = prefs.getString(KEY_SLOTS_JSON, null).orEmpty()
++            if (raw.isBlank()) {
++                emptyMap()
++            } else {
++                val obj = JSONObject(raw)
++                val map = mutableMapOf<AgentRole, RoleSlotConfig>()
++                for (role in AgentRole.values()) {
++                    val entry = obj.optJSONObject(role.id) ?: continue
++                    val cfg = RoleSlotConfig(
++                        provider = entry.optString("provider", "").trim(),
++                        apiKey = entry.optString("apiKey", "").trim(),
++                        model = entry.optString("model", "").trim(),
++                        baseUrl = entry.optString("baseUrl", "").trim()
++                    )
++                    if (cfg.provider.isNotEmpty() || cfg.apiKey.isNotEmpty() || cfg.model.isNotEmpty() || cfg.baseUrl.isNotEmpty()) {
++                        map[role] = cfg
++                    }
++                }
++                map
++            }
++        } catch (_: Throwable) {
++            emptyMap()
++        }
++        cachedSlots = loaded
++        return loaded
++    }
++
++    fun saveSlot(context: Context, role: AgentRole, slot: RoleSlotConfig) {
++        val clean = RoleSlotConfig(
++            provider = slot.provider.trim(),
++            apiKey = slot.apiKey.trim(),
++            model = slot.model.trim(),
++            baseUrl = slot.baseUrl.trim()
++        )
++        val next = loadAllSlots(context).toMutableMap()
++        if (clean.provider.isEmpty() && clean.apiKey.isEmpty() && clean.model.isEmpty() && clean.baseUrl.isEmpty()) {
++            next.remove(role)
++        } else {
++            next[role] = clean
++        }
++        persistSlots(context, next)
++    }
++
++    fun clearSlot(context: Context, role: AgentRole) {
++        val next = loadAllSlots(context).toMutableMap()
++        next.remove(role)
++        persistSlots(context, next)
++    }
++
++    fun resolveForContext(
++        context: Context,
++        role: AgentRole,
++        primary: DirectLlmClient.LlmConfig
++    ): DirectLlmClient.LlmConfig {
++        val primarySlot = RoleSlotConfig(
++            provider = primary.provider,
++            apiKey = primary.apiKey,
++            model = primary.model,
++            baseUrl = primary.customBaseUrl
++        )
++        val resolved = resolveRoleConfig(role, loadAllSlots(context), primarySlot)
++        return toLlmConfig(resolved, primary)
++    }
++
++    private fun persistSlots(context: Context, slots: Map<AgentRole, RoleSlotConfig>) {
++        cachedSlots = slots.toMap()
++        try {
++            val root = JSONObject()
++            for ((role, cfg) in slots) {
++                root.put(
++                    role.id,
++                    JSONObject()
++                        .put("provider", cfg.provider)
++                        .put("apiKey", cfg.apiKey)
++                        .put("model", cfg.model)
++                        .put("baseUrl", cfg.baseUrl)
++                )
++            }
++            val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
++            prefs.edit().putString(KEY_SLOTS_JSON, root.toString()).apply()
++        } catch (_: Throwable) {}
++    }
++}
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+index 6c73c1d8..aebbec05 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DeviceAwarenessIndex.kt
+@@ -1,7 +1,10 @@
+ package com.sajjad.jarvis
+ 
++import android.content.ContentUris
+ import android.content.Context
+ import android.content.Intent
++import android.net.Uri
++import android.provider.MediaStore
+ import java.util.Locale
+ import java.util.concurrent.Executors
+ import java.util.concurrent.atomic.AtomicBoolean
+@@ -25,6 +28,17 @@ object DeviceAwarenessIndex {
+         object None : ResolutionResult()
+     }
+ 
++    enum class MediaType { AUDIO, VIDEO }
++
++    data class LocalMediaItem(
++        val id: Long,
++        val title: String,
++        val artist: String = "",
++        val displayName: String = "",
++        val type: MediaType,
++        val contentUriString: String = ""
++    )
++
+     val CATEGORY_KEYWORDS: Map<String, List<String>> = mapOf(
+         "music" to listOf("music", "spotify", "soundcloud", "deezer", "tidal", "audio", "player", "mp3", "radio", "موزیک", "آهنگ", "موسیقی"),
+         "video" to listOf("video", "youtube", "netflix", "vimeo", "twitch", "movie", "vlc", "mxplayer", "ویدیو", "فیلم"),
+@@ -55,9 +69,174 @@ object DeviceAwarenessIndex {
+     var cachedApps: List<AppEntry> = emptyList()
+         private set
+ 
++    @Volatile
++    var cachedMedia: List<LocalMediaItem> = emptyList()
++        private set
++
+     private val refreshInFlight = AtomicBoolean(false)
++    private val mediaScanInFlight = AtomicBoolean(false)
+     private val bgExecutor = Executors.newSingleThreadExecutor()
+ 
++    private val MEDIA_EXT_RE = Regex("""\.(?:mp3|m4a|flac|wav|ogg|aac|mp4|mkv|avi|webm|mov)$""", RegexOption.IGNORE_CASE)
++    private val MEDIA_PUNCT_RE = Regex("""[_\-\.\(\)\[\],:;!?/\\]+""")
++    private val MEDIA_SPACE_RE = Regex("""\s+""")
++
++    private val MEDIA_STOP_WORDS: Set<String> = setOf(
++        "the", "a", "an", "song", "songs", "track", "tracks", "music", "audio",
++        "movie", "movies", "film", "video", "videos", "play", "me", "please", "by",
++        "آهنگ", "موزیک", "موسیقی", "ترانه", "فیلم", "ویدیو", "پخش", "بزار", "بذار", "پلی", "کن", "این", "یک", "یه", "رو", "را"
++    )
++
++    fun normalizeMediaText(raw: String): String {
++        val noExt = raw.trim().lowercase(Locale.ROOT).replace(MEDIA_EXT_RE, "")
++        return noExt
++            .replace(MEDIA_PUNCT_RE, " ")
++            .replace(MEDIA_SPACE_RE, " ")
++            .trim()
++    }
++
++    private fun meaningfulMediaTokens(raw: String): List<String> {
++        val norm = normalizeMediaText(raw)
++        if (norm.isEmpty()) return emptyList()
++        return norm.split(" ").filter { it.length >= 2 && it !in MEDIA_STOP_WORDS }
++    }
++
++    /**
++     * Pure-JVM Role 4 matcher (0 cloud tokens): matches EN/FA media queries against local audio/video items.
++     */
++    fun findBestLocalMediaMatch(
++        query: String,
++        items: List<LocalMediaItem> = cachedMedia,
++        preferType: MediaType? = null
++    ): LocalMediaItem? {
++        if (items.isEmpty()) return null
++        val qTokens = meaningfulMediaTokens(query)
++        val qNorm = qTokens.joinToString(" ")
++        if (qNorm.isEmpty()) return null
++
++        var bestItem: LocalMediaItem? = null
++        var bestScore = 0
++
++        for (item in items) {
++            val titleNorm = normalizeMediaText(item.title)
++            val fileNorm = normalizeMediaText(item.displayName)
++            val artistNorm = normalizeMediaText(item.artist)
++            val combined = "$titleNorm $artistNorm $fileNorm".trim()
++            if (combined.isEmpty()) continue
++
++            val targetTokens = (meaningfulMediaTokens(item.title) + meaningfulMediaTokens(item.artist) + meaningfulMediaTokens(item.displayName)).toSet()
++            var score = when {
++                titleNorm == qNorm || fileNorm == qNorm -> 100
++                titleNorm.contains(qNorm) || fileNorm.contains(qNorm) -> 85
++                qTokens.all { tok -> combined.contains(tok) } -> 75 + (qTokens.size * 3).coerceAtMost(15)
++                else -> {
++                    val hits = qTokens.count { tok -> tok in targetTokens || combined.contains(tok) }
++                    val minNeeded = if (qTokens.size >= 2) (qTokens.size + 1) / 2 else 1
++                    if (hits >= minNeeded && hits > 0) {
++                        40 + (hits * 15) / qTokens.size
++                    } else {
++                        0
++                    }
++                }
++            }
++            if (score <= 0) continue
++            if (preferType != null && item.type == preferType) score += 10
++            if (score > bestScore) {
++                bestScore = score
++                bestItem = item
++            }
++        }
++        return if (bestScore >= 40) bestItem else null
++    }
++
++    fun buildMediaPlaybackUri(item: LocalMediaItem): Uri? {
++        if (item.contentUriString.isNotBlank()) {
++            return try { Uri.parse(item.contentUriString) } catch (_: Throwable) { null }
++        }
++        val base = when (item.type) {
++            MediaType.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
++            MediaType.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
++        }
++        return try { ContentUris.withAppendedId(base, item.id) } catch (_: Throwable) { null }
++    }
++
++    /**
++     * Async 0-token local MediaStore scan for audio & video files (safe if permission missing).
++     */
++    fun scanLocalMedia(context: Context, force: Boolean = false) {
++        if (!force && cachedMedia.isNotEmpty()) return
++        if (!mediaScanInFlight.compareAndSet(false, true)) return
++        val appCtx = context.applicationContext
++        bgExecutor.execute {
++            val found = mutableListOf<LocalMediaItem>()
++            try {
++                val resolver = appCtx.contentResolver
++                val audioProj = arrayOf(
++                    MediaStore.Audio.Media._ID,
++                    MediaStore.Audio.Media.TITLE,
++                    MediaStore.Audio.Media.ARTIST,
++                    MediaStore.Audio.Media.DISPLAY_NAME
++                )
++                resolver.query(
++                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
++                    audioProj,
++                    null,
++                    null,
++                    null
++                )?.use { cursor ->
++                    val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
++                    val titleIdx = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
++                    val artistIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
++                    val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
++                    while (cursor.moveToNext() && found.size < 2500) {
++                        val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
++                        val title = if (titleIdx >= 0) cursor.getString(titleIdx).orEmpty().trim() else ""
++                        val artist = if (artistIdx >= 0) cursor.getString(artistIdx).orEmpty().trim() else ""
++                        val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
++                        val uriStr = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString()
++                        found.add(LocalMediaItem(id, title.ifBlank { disp }, artist, disp, MediaType.AUDIO, uriStr))
++                    }
++                }
++            } catch (_: SecurityException) {
++            } catch (_: Throwable) {}
++
++            try {
++                val resolver = appCtx.contentResolver
++                val videoProj = arrayOf(
++                    MediaStore.Video.Media._ID,
++                    MediaStore.Video.Media.TITLE,
++                    MediaStore.Video.Media.DISPLAY_NAME
++                )
++                resolver.query(
++                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
++                    videoProj,
++                    null,
++                    null,
++                    null
++                )?.use { cursor ->
++                    val idIdx = cursor.getColumnIndex(MediaStore.Video.Media._ID)
++                    val titleIdx = cursor.getColumnIndex(MediaStore.Video.Media.TITLE)
++                    val nameIdx = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
++                    while (cursor.moveToNext() && found.size < 4000) {
++                        val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
++                        val title = if (titleIdx >= 0) cursor.getString(titleIdx).orEmpty().trim() else ""
++                        val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
++                        val uriStr = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString()
++                        found.add(LocalMediaItem(id, title.ifBlank { disp }, "", disp, MediaType.VIDEO, uriStr))
++                    }
++                }
++            } catch (_: SecurityException) {
++            } catch (_: Throwable) {}
++
++            try {
++                cachedMedia = found
++                JarvisDiagnostics.log("MEDIA", "Indexed ${found.size} local media items")
++            } finally {
++                mediaScanInFlight.set(false)
++            }
++        }
++    }
++
+     /**
+      * Pure-JVM category inference for any installed app based on label & packageName.
+      */
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+index 36bd0baf..34f3d5ce 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/DirectLlmClient.kt
+@@ -1027,6 +1027,29 @@ object DirectLlmClient {
+         }
+     }
+ 
++    /**
++     * v9.0.0 Role-aware LLM entry point: resolves the effective role slot config
++     * (falling back to primaryConfig when blank), logs non-secret [ROLE] routing,
++     * and dispatches to completeVisionJson.
++     */
++    fun completeForRole(
++        role: AgentRole,
++        context: android.content.Context,
++        prompt: String,
++        screenshotBase64Jpeg: String?,
++        primaryConfig: LlmConfig,
++        allowTextOnlyFallback: Boolean = true
++    ): LlmResult {
++        val roleCfg = AgentRoleConfig.resolveForContext(context, role, primaryConfig)
++        JarvisDiagnostics.log("ROLE", "role=${role.id} provider=${roleCfg.provider} model=${roleCfg.model}")
++        return completeVisionJson(
++            prompt = prompt,
++            screenshotBase64Jpeg = screenshotBase64Jpeg,
++            config = roleCfg,
++            allowTextOnlyFallback = allowTextOnlyFallback
++        )
++    }
++
+     fun completeVisionJson(
+         prompt: String,
+         screenshotBase64Jpeg: String?,
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+index 202c4ab8..0ceb2e41 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisHubSheet.kt
+@@ -80,6 +80,15 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+     var sfxMuted by remember { mutableStateOf(JarvisSfxEngine.isMuted) }
+     var hubStatusBanner by remember { mutableStateOf<String?>(null) }
+ 
++    // 4-Role AI Pipeline state (v9.0.0 — optional per-role overrides inheriting primary)
++    var showRolePipeline by remember { mutableStateOf(false) }
++    var expandedRoleId by remember { mutableStateOf<String?>(null) }
++    var roleSlots by remember { mutableStateOf(AgentRoleConfig.loadAllSlots(context)) }
++    val primaryCfgForUi = remember {
++        val cfg = ServerConfig.loadDirectLlmConfig(context)
++        RoleSlotConfig(cfg.provider, cfg.apiKey, cfg.model, cfg.customBaseUrl)
++    }
++
+     // Multi-Key Pool state
+     var poolKeys by remember { mutableStateOf(ApiKeyPool.listKeys(context)) }
+     var newKeyProvider by remember { mutableStateOf("google_ai") }
+@@ -491,6 +500,143 @@ fun JarvisHubDialog(onDismiss: () -> Unit) {
+                     }
+                 }
+ 
++                // 6b. 4-Role AI Pipeline (v9.0.0 — optional per-role API Key/Provider/Model; inherits Primary when blank)
++                HubSectionCard("4-Role AI Pipeline") {
++                    Row(
++                        modifier = Modifier.fillMaxWidth(),
++                        horizontalArrangement = Arrangement.SpaceBetween,
++                        verticalAlignment = Alignment.CenterVertically
++                    ) {
++                        Text(
++                            text = "Voice · Planner · Vision · Context",
++                            color = Color(0xFF9EB4CA),
++                            fontSize = 10.sp
++                        )
++                        TextButton(onClick = { showRolePipeline = !showRolePipeline }) {
++                            Text(
++                                text = if (showRolePipeline) "Hide" else "Configure",
++                                color = Color(0xFF00E5FF),
++                                fontSize = 10.5.sp,
++                                fontWeight = FontWeight.SemiBold
++                            )
++                        }
++                    }
++                    if (showRolePipeline) {
++                        Text(
++                            text = "Leave API key blank to inherit your Primary key. Add a separate key to isolate 429 quota or pick a specialized model.",
++                            color = Color(0xFF8CA4BE),
++                            fontSize = 9.5.sp
++                        )
++                        AgentRole.values().forEach { role ->
++                            val isExpanded = expandedRoleId == role.id
++                            val currentSlot = roleSlots[role] ?: RoleSlotConfig()
++                            var draftProvider by remember(role.id, currentSlot.provider) { mutableStateOf(currentSlot.provider) }
++                            var draftKey by remember(role.id, currentSlot.apiKey) { mutableStateOf(currentSlot.apiKey) }
++                            var draftModel by remember(role.id, currentSlot.model) { mutableStateOf(currentSlot.model) }
++                            val isCustom = AgentRoleConfig.hasDedicatedSlot(role, roleSlots)
++
++                            Column(
++                                modifier = Modifier
++                                    .fillMaxWidth()
++                                    .background(Color(0xFF0C1A2B), RoundedCornerShape(8.dp))
++                                    .border(1.dp, if (isCustom) Color(0xFF00E5FF) else Color(0xFF1F3854), RoundedCornerShape(8.dp))
++                                    .padding(8.dp),
++                                verticalArrangement = Arrangement.spacedBy(4.dp)
++                            ) {
++                                Row(
++                                    modifier = Modifier.fillMaxWidth(),
++                                    horizontalArrangement = Arrangement.SpaceBetween,
++                                    verticalAlignment = Alignment.CenterVertically
++                                ) {
++                                    Column(modifier = Modifier.weight(1f)) {
++                                        Text(role.displayName, color = Color.White, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
++                                        Text(
++                                            text = AgentRoleConfig.activeSlotSummary(role, roleSlots, primaryCfgForUi),
++                                            color = if (isCustom) Color(0xFF2EE59D) else Color(0xFF8CA4BE),
++                                            fontSize = 9.sp
++                                        )
++                                    }
++                                    TextButton(onClick = { expandedRoleId = if (isExpanded) null else role.id }) {
++                                        Text(
++                                            text = if (isExpanded) "Done" else "Edit",
++                                            color = Color(0xFF7DD3FC),
++                                            fontSize = 10.sp
++                                        )
++                                    }
++                                }
++                                if (isExpanded) {
++                                    OutlinedTextField(
++                                        value = draftProvider,
++                                        onValueChange = { draftProvider = it },
++                                        label = { Text("Provider (blank = Primary)", fontSize = 9.5.sp) },
++                                        singleLine = true,
++                                        modifier = Modifier.fillMaxWidth(),
++                                        colors = fieldColors
++                                    )
++                                    OutlinedTextField(
++                                        value = draftKey,
++                                        onValueChange = { draftKey = it },
++                                        label = { Text("API Key (blank = inherit Primary)", fontSize = 9.5.sp) },
++                                        singleLine = true,
++                                        modifier = Modifier.fillMaxWidth(),
++                                        colors = fieldColors
++                                    )
++                                    OutlinedTextField(
++                                        value = draftModel,
++                                        onValueChange = { draftModel = it },
++                                        label = { Text("Model override (optional)", fontSize = 9.5.sp) },
++                                        singleLine = true,
++                                        modifier = Modifier.fillMaxWidth(),
++                                        colors = fieldColors
++                                    )
++                                    Row(
++                                        modifier = Modifier.fillMaxWidth(),
++                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
++                                    ) {
++                                        Button(
++                                            onClick = {
++                                                AgentRoleConfig.saveSlot(
++                                                    context,
++                                                    role,
++                                                    RoleSlotConfig(
++                                                        provider = draftProvider.trim(),
++                                                        apiKey = draftKey.trim(),
++                                                        model = draftModel.trim()
++                                                    )
++                                                )
++                                                roleSlots = AgentRoleConfig.loadAllSlots(context)
++                                                expandedRoleId = null
++                                                Toast.makeText(context, "${role.shortLabel} role saved", Toast.LENGTH_SHORT).show()
++                                            },
++                                            modifier = Modifier.weight(1f).height(32.dp),
++                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00E5FF)),
++                                            shape = RoundedCornerShape(6.dp)
++                                        ) {
++                                            Text("Save", color = Color(0xFF04101B), fontSize = 10.sp, fontWeight = FontWeight.Bold)
++                                        }
++                                        Button(
++                                            onClick = {
++                                                AgentRoleConfig.clearSlot(context, role)
++                                                roleSlots = AgentRoleConfig.loadAllSlots(context)
++                                                draftProvider = ""
++                                                draftKey = ""
++                                                draftModel = ""
++                                                expandedRoleId = null
++                                                Toast.makeText(context, "${role.shortLabel} reset to Primary", Toast.LENGTH_SHORT).show()
++                                            },
++                                            modifier = Modifier.weight(1f).height(32.dp),
++                                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E3A5F)),
++                                            shape = RoundedCornerShape(6.dp)
++                                        ) {
++                                            Text("Reset", color = Color(0xFF7DD3FC), fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++
+                 // 7. On-Device Diagnostics (v8.6.0 — zero cloud, redacted keys)
+                 HubSectionCard("Diagnostics") {
+                     Button(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index c3e48e59..f929f96b 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -3771,31 +3771,43 @@ class JarvisVoiceService : Service() {
+             UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
+         }
+         if (playSongQuery != null) {
+-            val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
+-            val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+-                putExtra(android.app.SearchManager.QUERY, playSongQuery)
+-                putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
++            // v9.0.0 Role 4: check 0-token local MediaStore index FIRST before asking/searching online
++            DeviceAwarenessIndex.scanLocalMedia(applicationContext)
++            val lowPlay = resolvedClean.lowercase(Locale.ROOT)
++            val preferType = when {
++                lowPlay.contains("video") || lowPlay.contains("movie") || lowPlay.contains("ویدیو") || lowPlay.contains("فیلم") ->
++                    DeviceAwarenessIndex.MediaType.VIDEO
++                else -> DeviceAwarenessIndex.MediaType.AUDIO
+             }
+-            val started = try {
+-                if (!preferredMusicApp.isNullOrBlank()) {
+-                    val resolvedPkg = AppLauncher.resolveAppWithScore(applicationContext, preferredMusicApp, packageName).first?.packageName
+-                    if (!resolvedPkg.isNullOrBlank()) mediaIntent.setPackage(resolvedPkg)
+-                }
+-                startActivity(mediaIntent)
+-                true
+-            } catch (_: Throwable) {
+-                try {
+-                    mediaIntent.setPackage(null)
+-                    startActivity(mediaIntent)
+-                    true
+-                } catch (_: Throwable) {
++            val localMatch = DeviceAwarenessIndex.findBestLocalMediaMatch(
++                query = playSongQuery,
++                preferType = preferType
++            )
++            val started = if (localMatch != null) {
++                val mediaUri = DeviceAwarenessIndex.buildMediaPlaybackUri(localMatch)
++                val mime = if (localMatch.type == DeviceAwarenessIndex.MediaType.VIDEO) "video/*" else "audio/*"
++                if (mediaUri != null) {
++                    try {
++                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
++                            setDataAndType(mediaUri, mime)
++                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
++                        }
++                        startActivity(viewIntent)
++                        JarvisDiagnostics.log("MEDIA", "Local play hit type=${localMatch.type} title='${localMatch.title}'")
++                        true
++                    } catch (_: Throwable) {
++                        false
++                    }
++                } else {
+                     false
+                 }
++            } else {
++                false
+             }
+-            val ack = if (started) {
+-                if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
++            val ack = if (started && localMatch != null) {
++                if (isFa) "در حال پخش ${localMatch.title} قربان." else "Playing ${localMatch.title}, sir."
+             } else {
++                JarvisDiagnostics.log("MEDIA", "Local miss for '$playSongQuery' — asking user")
+                 UnifiedAgentBrain.buildSongNotFoundQuestion(playSongQuery, isFa)
+             }
+             recordStandaloneSpoken(ack)
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index c8004cfb..109f90bb 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -198,12 +198,29 @@ object UnifiedAgentBrain {
+     fun buildSongNotFoundQuestion(query: String, isFa: Boolean): String {
+         val q = query.trim().take(40)
+         return if (isFa) {
+-            "«$q» روی گوشی پیدا نشد؛ می‌خوای توی YouTube Music یا YouTube جستجوش کنم؟"
++            "«$q» توی موزیک یا ویدیوهای گوشی پیدا نشد. می‌خوای توی YouTube Music، Spotify یا YouTube جستجوش کنم؟"
+         } else {
+-            "I didn't find '$q' locally. Want me to search it on YouTube Music or YouTube?"
++            "I couldn't find '$q' in your local music/videos. Want me to search YouTube Music, Spotify, or YouTube?"
+         }
+     }
+ 
++    /**
++     * v9.0.0 Role 3 Vision-First trigger: engages screenshot + @x,y Vision Operator
++     * on visual/spatial UI questions or tricky icons, or when accessibility nodes are sparse (< 4).
++     */
++    val VISION_FIRST_KEYWORDS: List<String> = listOf(
++        "keyboard", "language", "icon", "button", "color", "colour", "corner",
++        "top", "bottom", "left", "right",
++        "زبان", "کیبورد", "آیکون", "گوشه", "چپ", "راست", "بالا", "پایین", "کجا"
++    )
++
++    fun shouldPreferVisionForGoal(goal: String, elementCount: Int): Boolean {
++        if (elementCount < 4) return true
++        val g = goal.trim().lowercase(Locale.ROOT)
++        if (g.isEmpty()) return false
++        return VISION_FIRST_KEYWORDS.any { g.contains(it) }
++    }
++
+     fun shouldProtectExistingComposeText(existingFieldText: String, goal: String): Boolean {
+         if (existingFieldText.trim().isEmpty()) return false
+         val g = goal.trim().lowercase(Locale.ROOT)
+@@ -1819,8 +1836,9 @@ object UnifiedAgentBrain {
+             val prompt = buildAutonomousStepPrompt(activeGoal, currentStep, maxSteps, history, screenJson, lastPackage)
+             android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
+ 
+-            // Vision-on-demand: skip screenshot when rich text context menu is open (Reply/Copy/Pin/Delete)
+-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
++            // v9.0.0 Vision-First trigger for visual/spatial UI goals & sparse screens (< 4 nodes)
++            val wantsShot = shouldPreferVisionForGoal(activeGoal, nodeCount) ||
++                shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
+             val screenshotB64 = if (wantsShot) {
+                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
+                 if (!b64.isNullOrBlank()) {
+@@ -1838,26 +1856,38 @@ object UnifiedAgentBrain {
+             val humanStatus = if (currentStep == 0) "Checking screen..." else "Working..."
+             DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, humanStatus)
+ 
++            // v9.0.0 4-Role Routing: resolve dedicated PLANNER (text) or SCREEN_VISION (screenshot) slot first
++            val activeRole = if (!screenshotB64.isNullOrBlank()) AgentRole.SCREEN_VISION else AgentRole.PLANNER
++            val roleSlots = AgentRoleConfig.loadAllSlots(context)
++            val roleCfg = AgentRoleConfig.resolveForContext(context, activeRole, baseCfg)
++            val hasDedicatedRoleKey = AgentRoleConfig.hasDedicatedSlot(activeRole, roleSlots)
++            JarvisDiagnostics.log("ROLE", "role=${activeRole.id} provider=${roleCfg.provider} model=${roleCfg.model}")
++
+             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
+             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
+             val ranked = ApiKeyPool.getRankedHealthyKeys()
+-            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
++            val poolCandidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
+                 ranked.map { entry ->
+                     val entryProv = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey)
+-                    val preferredModel = if (entryProv == baseCfg.provider && baseCfg.model.isNotBlank()) {
+-                        baseCfg.model.trim().removePrefix("models/")
++                    val preferredModel = if (entryProv == roleCfg.provider && roleCfg.model.isNotBlank()) {
++                        roleCfg.model.trim().removePrefix("models/")
+                     } else {
+                         DirectLlmClient.defaultModelForProvider(entryProv)
+                     }
+-                    entry to baseCfg.copy(
++                    entry to roleCfg.copy(
+                         provider = entryProv,
+                         apiKey = entry.apiKey.trim(),
+                         model = preferredModel,
+-                        customBaseUrl = entry.baseUrl.ifBlank { baseCfg.customBaseUrl }
++                        customBaseUrl = entry.baseUrl.ifBlank { roleCfg.customBaseUrl }
+                     )
+                 }
+             } else {
+-                listOf(null to baseCfg)
++                listOf(null to roleCfg)
++            }
++            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (hasDedicatedRoleKey) {
++                listOf(null to roleCfg) + poolCandidates
++            } else {
++                poolCandidates
+             }
+ 
+             var result: DirectLlmClient.LlmResult? = null
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V900FourRolePipelineTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V900FourRolePipelineTest.kt
+new file mode 100644
+index 00000000..1810599c
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V900FourRolePipelineTest.kt
+@@ -0,0 +1,113 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class V900FourRolePipelineTest {
++
++    private val primary = RoleSlotConfig(
++        provider = DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO,
++        apiKey = "AIzaPrimaryKey1234",
++        model = "models/gemini-2.5-flash",
++        baseUrl = ""
++    )
++
++    @Test
++    fun resolveRoleConfig_blankSlot_inheritsPrimaryAndStripsGeminiPrefix() {
++        val resolved = AgentRoleConfig.resolveRoleConfig(
++            role = AgentRole.PLANNER,
++            slots = emptyMap(),
++            primaryConfig = primary
++        )
++        assertEquals(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO, resolved.provider)
++        assertEquals("AIzaPrimaryKey1234", resolved.apiKey)
++        assertEquals("gemini-2.5-flash", resolved.model)
++        assertFalse(AgentRoleConfig.hasDedicatedSlot(AgentRole.PLANNER, emptyMap()))
++    }
++
++    @Test
++    fun resolveRoleConfig_customKey_usesDedicatedSlotAndTrims() {
++        val slots = mapOf(
++            AgentRole.SCREEN_VISION to RoleSlotConfig(
++                provider = "  openrouter  ",
++                apiKey = "  sk-or-custom-9876  ",
++                model = "  qwen/qwen2.5-vl-72b-instruct  "
++            )
++        )
++        val resolved = AgentRoleConfig.resolveRoleConfig(AgentRole.SCREEN_VISION, slots, primary)
++        assertEquals("openrouter", resolved.provider)
++        assertEquals("sk-or-custom-9876", resolved.apiKey)
++        assertEquals("qwen/qwen2.5-vl-72b-instruct", resolved.model)
++        assertTrue(AgentRoleConfig.hasDedicatedSlot(AgentRole.SCREEN_VISION, slots))
++    }
++
++    @Test
++    fun resolveRoleConfig_modelOnlyOverride_inheritsPrimaryKeyAndStripsPrefix() {
++        val slots = mapOf(
++            AgentRole.PLANNER to RoleSlotConfig(
++                provider = "",
++                apiKey = "   ",
++                model = "  models/gemini-2.5-flash-lite  "
++            )
++        )
++        val resolved = AgentRoleConfig.resolveRoleConfig(AgentRole.PLANNER, slots, primary)
++        assertEquals("AIzaPrimaryKey1234", resolved.apiKey)
++        assertEquals("gemini-2.5-flash-lite", resolved.model)
++        assertFalse(AgentRoleConfig.hasDedicatedSlot(AgentRole.PLANNER, slots))
++    }
++
++    @Test
++    fun maskApiKey_andActiveSlotSummary_neverExposeRawSecrets() {
++        assertEquals("...1234", AgentRoleConfig.maskApiKey("AIzaPrimaryKey1234"))
++        assertEquals("****", AgentRoleConfig.maskApiKey("abc"))
++        assertEquals("", AgentRoleConfig.maskApiKey("   "))
++
++        val slots = mapOf(
++            AgentRole.SCREEN_VISION to RoleSlotConfig(
++                provider = "google_ai_studio",
++                apiKey = "AIzaSecretVisionKey9999",
++                model = "models/gemini-2.5-flash"
++            )
++        )
++        val summary = AgentRoleConfig.activeSlotSummary(AgentRole.SCREEN_VISION, slots, primary)
++        assertTrue(summary.contains("Custom"))
++        assertTrue(summary.contains("...9999"))
++        assertFalse(summary.contains("AIzaSecretVisionKey9999"))
++    }
++
++    @Test
++    fun findBestLocalMediaMatch_matchesEnglishAndPersianAndReturnsNullWhenAbsent() {
++        val items = listOf(
++            DeviceAwarenessIndex.LocalMediaItem(1L, "Dreams", "Fleetwood Mac", "dreams.mp3", DeviceAwarenessIndex.MediaType.AUDIO, "content://media/external/audio/media/1"),
++            DeviceAwarenessIndex.LocalMediaItem(2L, "شب بارانی", "همایون شجریان", "shabe_barani.mp3", DeviceAwarenessIndex.MediaType.AUDIO, "content://media/external/audio/media/2"),
++            DeviceAwarenessIndex.LocalMediaItem(3L, "Interstellar", "", "Interstellar.2014.mkv", DeviceAwarenessIndex.MediaType.VIDEO, "content://media/external/video/media/3")
++        )
++
++        val enHit = DeviceAwarenessIndex.findBestLocalMediaMatch("play the song dreams", items, DeviceAwarenessIndex.MediaType.AUDIO)
++        assertNotNull(enHit)
++        assertEquals(1L, enHit?.id)
++
++        val faHit = DeviceAwarenessIndex.findBestLocalMediaMatch("آهنگ شب بارانی رو پخش کن", items, DeviceAwarenessIndex.MediaType.AUDIO)
++        assertNotNull(faHit)
++        assertEquals(2L, faHit?.id)
++
++        val vidHit = DeviceAwarenessIndex.findBestLocalMediaMatch("movie interstellar", items, DeviceAwarenessIndex.MediaType.VIDEO)
++        assertNotNull(vidHit)
++        assertEquals(3L, vidHit?.id)
++
++        assertNull(DeviceAwarenessIndex.findBestLocalMediaMatch("nonexistent symphony xyz", items, DeviceAwarenessIndex.MediaType.AUDIO))
++    }
++
++    @Test
++    fun shouldPreferVisionForGoal_triggersOnVisualSpatialAndSparseScreens() {
++        assertTrue(UnifiedAgentBrain.shouldPreferVisionForGoal("switch keyboard language", elementCount = 20))
++        assertTrue(UnifiedAgentBrain.shouldPreferVisionForGoal("tap the blue icon on the top right", elementCount = 15))
++        assertTrue(UnifiedAgentBrain.shouldPreferVisionForGoal("زبان کیبورد رو عوض کن", elementCount = 18))
++        assertTrue(UnifiedAgentBrain.shouldPreferVisionForGoal("open telegram", elementCount = 2))
++        assertFalse(UnifiedAgentBrain.shouldPreferVisionForGoal("open telegram", elementCount = 18))
++    }
++}

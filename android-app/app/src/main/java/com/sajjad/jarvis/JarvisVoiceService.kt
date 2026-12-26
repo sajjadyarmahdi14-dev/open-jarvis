@@ -3771,31 +3771,43 @@ class JarvisVoiceService : Service() {
             UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
         }
         if (playSongQuery != null) {
-            val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
-            val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
-                putExtra(android.app.SearchManager.QUERY, playSongQuery)
-                putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // v9.0.0 Role 4: check 0-token local MediaStore index FIRST before asking/searching online
+            DeviceAwarenessIndex.scanLocalMedia(applicationContext)
+            val lowPlay = resolvedClean.lowercase(Locale.ROOT)
+            val preferType = when {
+                lowPlay.contains("video") || lowPlay.contains("movie") || lowPlay.contains("ویدیو") || lowPlay.contains("فیلم") ->
+                    DeviceAwarenessIndex.MediaType.VIDEO
+                else -> DeviceAwarenessIndex.MediaType.AUDIO
             }
-            val started = try {
-                if (!preferredMusicApp.isNullOrBlank()) {
-                    val resolvedPkg = AppLauncher.resolveAppWithScore(applicationContext, preferredMusicApp, packageName).first?.packageName
-                    if (!resolvedPkg.isNullOrBlank()) mediaIntent.setPackage(resolvedPkg)
-                }
-                startActivity(mediaIntent)
-                true
-            } catch (_: Throwable) {
-                try {
-                    mediaIntent.setPackage(null)
-                    startActivity(mediaIntent)
-                    true
-                } catch (_: Throwable) {
+            val localMatch = DeviceAwarenessIndex.findBestLocalMediaMatch(
+                query = playSongQuery,
+                preferType = preferType
+            )
+            val started = if (localMatch != null) {
+                val mediaUri = DeviceAwarenessIndex.buildMediaPlaybackUri(localMatch)
+                val mime = if (localMatch.type == DeviceAwarenessIndex.MediaType.VIDEO) "video/*" else "audio/*"
+                if (mediaUri != null) {
+                    try {
+                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(mediaUri, mime)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(viewIntent)
+                        JarvisDiagnostics.log("MEDIA", "Local play hit type=${localMatch.type} title='${localMatch.title}'")
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                } else {
                     false
                 }
-            }
-            val ack = if (started) {
-                if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
             } else {
+                false
+            }
+            val ack = if (started && localMatch != null) {
+                if (isFa) "در حال پخش ${localMatch.title} قربان." else "Playing ${localMatch.title}, sir."
+            } else {
+                JarvisDiagnostics.log("MEDIA", "Local miss for '$playSongQuery' — asking user")
                 UnifiedAgentBrain.buildSongNotFoundQuestion(playSongQuery, isFa)
             }
             recordStandaloneSpoken(ack)

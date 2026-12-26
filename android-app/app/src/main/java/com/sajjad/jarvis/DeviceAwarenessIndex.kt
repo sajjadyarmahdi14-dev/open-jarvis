@@ -1,7 +1,10 @@
 package com.sajjad.jarvis
 
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.MediaStore
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -24,6 +27,17 @@ object DeviceAwarenessIndex {
         data class Ambiguous(val category: String, val options: List<AppEntry>) : ResolutionResult()
         object None : ResolutionResult()
     }
+
+    enum class MediaType { AUDIO, VIDEO }
+
+    data class LocalMediaItem(
+        val id: Long,
+        val title: String,
+        val artist: String = "",
+        val displayName: String = "",
+        val type: MediaType,
+        val contentUriString: String = ""
+    )
 
     val CATEGORY_KEYWORDS: Map<String, List<String>> = mapOf(
         "music" to listOf("music", "spotify", "soundcloud", "deezer", "tidal", "audio", "player", "mp3", "radio", "موزیک", "آهنگ", "موسیقی"),
@@ -55,8 +69,173 @@ object DeviceAwarenessIndex {
     var cachedApps: List<AppEntry> = emptyList()
         private set
 
+    @Volatile
+    var cachedMedia: List<LocalMediaItem> = emptyList()
+        private set
+
     private val refreshInFlight = AtomicBoolean(false)
+    private val mediaScanInFlight = AtomicBoolean(false)
     private val bgExecutor = Executors.newSingleThreadExecutor()
+
+    private val MEDIA_EXT_RE = Regex("""\.(?:mp3|m4a|flac|wav|ogg|aac|mp4|mkv|avi|webm|mov)$""", RegexOption.IGNORE_CASE)
+    private val MEDIA_PUNCT_RE = Regex("""[_\-\.\(\)\[\],:;!?/\\]+""")
+    private val MEDIA_SPACE_RE = Regex("""\s+""")
+
+    private val MEDIA_STOP_WORDS: Set<String> = setOf(
+        "the", "a", "an", "song", "songs", "track", "tracks", "music", "audio",
+        "movie", "movies", "film", "video", "videos", "play", "me", "please", "by",
+        "آهنگ", "موزیک", "موسیقی", "ترانه", "فیلم", "ویدیو", "پخش", "بزار", "بذار", "پلی", "کن", "این", "یک", "یه", "رو", "را"
+    )
+
+    fun normalizeMediaText(raw: String): String {
+        val noExt = raw.trim().lowercase(Locale.ROOT).replace(MEDIA_EXT_RE, "")
+        return noExt
+            .replace(MEDIA_PUNCT_RE, " ")
+            .replace(MEDIA_SPACE_RE, " ")
+            .trim()
+    }
+
+    private fun meaningfulMediaTokens(raw: String): List<String> {
+        val norm = normalizeMediaText(raw)
+        if (norm.isEmpty()) return emptyList()
+        return norm.split(" ").filter { it.length >= 2 && it !in MEDIA_STOP_WORDS }
+    }
+
+    /**
+     * Pure-JVM Role 4 matcher (0 cloud tokens): matches EN/FA media queries against local audio/video items.
+     */
+    fun findBestLocalMediaMatch(
+        query: String,
+        items: List<LocalMediaItem> = cachedMedia,
+        preferType: MediaType? = null
+    ): LocalMediaItem? {
+        if (items.isEmpty()) return null
+        val qTokens = meaningfulMediaTokens(query)
+        val qNorm = qTokens.joinToString(" ")
+        if (qNorm.isEmpty()) return null
+
+        var bestItem: LocalMediaItem? = null
+        var bestScore = 0
+
+        for (item in items) {
+            val titleNorm = normalizeMediaText(item.title)
+            val fileNorm = normalizeMediaText(item.displayName)
+            val artistNorm = normalizeMediaText(item.artist)
+            val combined = "$titleNorm $artistNorm $fileNorm".trim()
+            if (combined.isEmpty()) continue
+
+            val targetTokens = (meaningfulMediaTokens(item.title) + meaningfulMediaTokens(item.artist) + meaningfulMediaTokens(item.displayName)).toSet()
+            var score = when {
+                titleNorm == qNorm || fileNorm == qNorm -> 100
+                titleNorm.contains(qNorm) || fileNorm.contains(qNorm) -> 85
+                qTokens.all { tok -> combined.contains(tok) } -> 75 + (qTokens.size * 3).coerceAtMost(15)
+                else -> {
+                    val hits = qTokens.count { tok -> tok in targetTokens || combined.contains(tok) }
+                    val minNeeded = if (qTokens.size >= 2) (qTokens.size + 1) / 2 else 1
+                    if (hits >= minNeeded && hits > 0) {
+                        40 + (hits * 15) / qTokens.size
+                    } else {
+                        0
+                    }
+                }
+            }
+            if (score <= 0) continue
+            if (preferType != null && item.type == preferType) score += 10
+            if (score > bestScore) {
+                bestScore = score
+                bestItem = item
+            }
+        }
+        return if (bestScore >= 40) bestItem else null
+    }
+
+    fun buildMediaPlaybackUri(item: LocalMediaItem): Uri? {
+        if (item.contentUriString.isNotBlank()) {
+            return try { Uri.parse(item.contentUriString) } catch (_: Throwable) { null }
+        }
+        val base = when (item.type) {
+            MediaType.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            MediaType.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+        return try { ContentUris.withAppendedId(base, item.id) } catch (_: Throwable) { null }
+    }
+
+    /**
+     * Async 0-token local MediaStore scan for audio & video files (safe if permission missing).
+     */
+    fun scanLocalMedia(context: Context, force: Boolean = false) {
+        if (!force && cachedMedia.isNotEmpty()) return
+        if (!mediaScanInFlight.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        bgExecutor.execute {
+            val found = mutableListOf<LocalMediaItem>()
+            try {
+                val resolver = appCtx.contentResolver
+                val audioProj = arrayOf(
+                    MediaStore.Audio.Media._ID,
+                    MediaStore.Audio.Media.TITLE,
+                    MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.DISPLAY_NAME
+                )
+                resolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                    audioProj,
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                    val titleIdx = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                    val artistIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    while (cursor.moveToNext() && found.size < 2500) {
+                        val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                        val title = if (titleIdx >= 0) cursor.getString(titleIdx).orEmpty().trim() else ""
+                        val artist = if (artistIdx >= 0) cursor.getString(artistIdx).orEmpty().trim() else ""
+                        val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
+                        val uriStr = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString()
+                        found.add(LocalMediaItem(id, title.ifBlank { disp }, artist, disp, MediaType.AUDIO, uriStr))
+                    }
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Throwable) {}
+
+            try {
+                val resolver = appCtx.contentResolver
+                val videoProj = arrayOf(
+                    MediaStore.Video.Media._ID,
+                    MediaStore.Video.Media.TITLE,
+                    MediaStore.Video.Media.DISPLAY_NAME
+                )
+                resolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    videoProj,
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.Video.Media._ID)
+                    val titleIdx = cursor.getColumnIndex(MediaStore.Video.Media.TITLE)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                    while (cursor.moveToNext() && found.size < 4000) {
+                        val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                        val title = if (titleIdx >= 0) cursor.getString(titleIdx).orEmpty().trim() else ""
+                        val disp = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty().trim() else ""
+                        val uriStr = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id).toString()
+                        found.add(LocalMediaItem(id, title.ifBlank { disp }, "", disp, MediaType.VIDEO, uriStr))
+                    }
+                }
+            } catch (_: SecurityException) {
+            } catch (_: Throwable) {}
+
+            try {
+                cachedMedia = found
+                JarvisDiagnostics.log("MEDIA", "Indexed ${found.size} local media items")
+            } finally {
+                mediaScanInFlight.set(false)
+            }
+        }
+    }
 
     /**
      * Pure-JVM category inference for any installed app based on label & packageName.

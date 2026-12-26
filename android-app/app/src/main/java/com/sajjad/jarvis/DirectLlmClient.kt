@@ -1027,6 +1027,29 @@ object DirectLlmClient {
         }
     }
 
+    /**
+     * v9.0.0 Role-aware LLM entry point: resolves the effective role slot config
+     * (falling back to primaryConfig when blank), logs non-secret [ROLE] routing,
+     * and dispatches to completeVisionJson.
+     */
+    fun completeForRole(
+        role: AgentRole,
+        context: android.content.Context,
+        prompt: String,
+        screenshotBase64Jpeg: String?,
+        primaryConfig: LlmConfig,
+        allowTextOnlyFallback: Boolean = true
+    ): LlmResult {
+        val roleCfg = AgentRoleConfig.resolveForContext(context, role, primaryConfig)
+        JarvisDiagnostics.log("ROLE", "role=${role.id} provider=${roleCfg.provider} model=${roleCfg.model}")
+        return completeVisionJson(
+            prompt = prompt,
+            screenshotBase64Jpeg = screenshotBase64Jpeg,
+            config = roleCfg,
+            allowTextOnlyFallback = allowTextOnlyFallback
+        )
+    }
+
     fun completeVisionJson(
         prompt: String,
         screenshotBase64Jpeg: String?,

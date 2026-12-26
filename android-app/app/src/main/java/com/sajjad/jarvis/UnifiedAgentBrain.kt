@@ -198,10 +198,27 @@ object UnifiedAgentBrain {
     fun buildSongNotFoundQuestion(query: String, isFa: Boolean): String {
         val q = query.trim().take(40)
         return if (isFa) {
-            "«$q» روی گوشی پیدا نشد؛ می‌خوای توی YouTube Music یا YouTube جستجوش کنم؟"
+            "«$q» توی موزیک یا ویدیوهای گوشی پیدا نشد. می‌خوای توی YouTube Music، Spotify یا YouTube جستجوش کنم؟"
         } else {
-            "I didn't find '$q' locally. Want me to search it on YouTube Music or YouTube?"
+            "I couldn't find '$q' in your local music/videos. Want me to search YouTube Music, Spotify, or YouTube?"
         }
+    }
+
+    /**
+     * v9.0.0 Role 3 Vision-First trigger: engages screenshot + @x,y Vision Operator
+     * on visual/spatial UI questions or tricky icons, or when accessibility nodes are sparse (< 4).
+     */
+    val VISION_FIRST_KEYWORDS: List<String> = listOf(
+        "keyboard", "language", "icon", "button", "color", "colour", "corner",
+        "top", "bottom", "left", "right",
+        "زبان", "کیبورد", "آیکون", "گوشه", "چپ", "راست", "بالا", "پایین", "کجا"
+    )
+
+    fun shouldPreferVisionForGoal(goal: String, elementCount: Int): Boolean {
+        if (elementCount < 4) return true
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        return VISION_FIRST_KEYWORDS.any { g.contains(it) }
     }
 
     fun shouldProtectExistingComposeText(existingFieldText: String, goal: String): Boolean {
@@ -1819,8 +1836,9 @@ object UnifiedAgentBrain {
             val prompt = buildAutonomousStepPrompt(activeGoal, currentStep, maxSteps, history, screenJson, lastPackage)
             android.util.Log.d("UnifiedAgentBrain", "TokenSaver promptEst=${estimateTokens(prompt)} tokens, nodes=$nodeCount, pkg=$lastPackage")
 
-            // Vision-on-demand: skip screenshot when rich text context menu is open (Reply/Copy/Pin/Delete)
-            val wantsShot = shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
+            // v9.0.0 Vision-First trigger for visual/spatial UI goals & sparse screens (< 4 nodes)
+            val wantsShot = shouldPreferVisionForGoal(activeGoal, nodeCount) ||
+                shouldAttachPixelVision(nodeCount, lastPackage, goal, prevStepFailed = consecutiveFailures > 0, screenText = screenJson)
             val screenshotB64 = if (wantsShot) {
                 val b64 = JarvisAccessibilityService.instance?.captureScreenBase64Suspend()
                 if (!b64.isNullOrBlank()) {
@@ -1838,26 +1856,38 @@ object UnifiedAgentBrain {
             val humanStatus = if (currentStep == 0) "Checking screen..." else "Working..."
             DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, humanStatus)
 
+            // v9.0.0 4-Role Routing: resolve dedicated PLANNER (text) or SCREEN_VISION (screenshot) slot first
+            val activeRole = if (!screenshotB64.isNullOrBlank()) AgentRole.SCREEN_VISION else AgentRole.PLANNER
+            val roleSlots = AgentRoleConfig.loadAllSlots(context)
+            val roleCfg = AgentRoleConfig.resolveForContext(context, activeRole, baseCfg)
+            val hasDedicatedRoleKey = AgentRoleConfig.hasDedicatedSlot(activeRole, roleSlots)
+            JarvisDiagnostics.log("ROLE", "role=${activeRole.id} provider=${roleCfg.provider} model=${roleCfg.model}")
+
             // Build candidate chain across ALL healthy keys & ALL providers in ApiKeyPool
             ApiKeyPool.listKeys(context) // ensure persisted pool is loaded
             val ranked = ApiKeyPool.getRankedHealthyKeys()
-            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
+            val poolCandidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (ranked.isNotEmpty()) {
                 ranked.map { entry ->
                     val entryProv = DirectLlmClient.resolveProvider(entry.provider, entry.apiKey)
-                    val preferredModel = if (entryProv == baseCfg.provider && baseCfg.model.isNotBlank()) {
-                        baseCfg.model.trim().removePrefix("models/")
+                    val preferredModel = if (entryProv == roleCfg.provider && roleCfg.model.isNotBlank()) {
+                        roleCfg.model.trim().removePrefix("models/")
                     } else {
                         DirectLlmClient.defaultModelForProvider(entryProv)
                     }
-                    entry to baseCfg.copy(
+                    entry to roleCfg.copy(
                         provider = entryProv,
                         apiKey = entry.apiKey.trim(),
                         model = preferredModel,
-                        customBaseUrl = entry.baseUrl.ifBlank { baseCfg.customBaseUrl }
+                        customBaseUrl = entry.baseUrl.ifBlank { roleCfg.customBaseUrl }
                     )
                 }
             } else {
-                listOf(null to baseCfg)
+                listOf(null to roleCfg)
+            }
+            val candidates: List<Pair<ApiKeyPool.KeyEntry?, DirectLlmClient.LlmConfig>> = if (hasDedicatedRoleKey) {
+                listOf(null to roleCfg) + poolCandidates
+            } else {
+                poolCandidates
             }
 
             var result: DirectLlmClient.LlmResult? = null
