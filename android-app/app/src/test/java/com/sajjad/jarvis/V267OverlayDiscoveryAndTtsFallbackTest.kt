@@ -207,7 +207,7 @@ class V267OverlayDiscoveryAndTtsFallbackTest {
 
     @Test
     fun testBackgroundWakeWindowAndCommandParsingContract() {
-        assertEquals(8000L, ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
+        assertEquals(120_000L, ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
 
         val wakeOnly = ProVoiceEngine.parseWakeAndCommand("Jarvis")
         assertTrue(wakeOnly.isWake)

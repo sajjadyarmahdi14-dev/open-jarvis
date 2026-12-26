@@ -64,11 +64,11 @@ class ProVoiceEngine(
         const val SPEECH_ONSET_MUSIC_CHUNKS = 3 // 150ms when music is playing
         const val STANDBY_SILENCE_CUTOFF_MS = 420L
         const val STANDBY_MAX_DURATION_MS = 4500L
-        const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 8000L
+        const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 120_000L
         const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 650L
         const val ACTIVE_CONV_MAX_DURATION_MS = 12000L
         const val POST_SPEECH_COOLDOWN_MS = 100L
-        const val ACTIVE_CONV_WINDOW_MS = 8000L // 8s active conversation window
+        const val ACTIVE_CONV_WINDOW_MS = 120_000L // 2m active conversation window
 
         const val HARD_STALE_TTL_MS = 20000L
         const val ZERO_PCM_RECOVERY_MS = 1500L

@@ -1828,7 +1828,7 @@ class JarvisVoiceService : Service() {
         isProcessing = false
         proVoiceEngine?.triggerInstantTapToTalk()
         currentVadMode = VadMode.ACTIVE_COMMAND
-        awakeUntilTimestamp = System.currentTimeMillis() + 30000L
+        awakeUntilTimestamp = System.currentTimeMillis() + ProVoiceEngine.ACTIVE_CONV_WINDOW_MS
         isUtteranceActive = true
         utteranceAlreadyCommitted = false
         acousticState = AcousticState.LISTENING
@@ -3734,6 +3734,8 @@ class JarvisVoiceService : Service() {
         }
 
         UnifiedAgentBrain.abortRequested.set(false)
+        awakeUntilTimestamp = System.currentTimeMillis() + ProVoiceEngine.ACTIVE_CONV_WINDOW_MS
+        proVoiceEngine?.extendActiveConversation(ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
         val mode = NetworkMonitor.currentMode(applicationContext)
 
         AppLauncher.ensureIndexWarmedAsync(applicationContext)
@@ -3760,8 +3762,14 @@ class JarvisVoiceService : Service() {
         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
 
-        // v8.7.0 Zero-token "play <song>" music playback fast-path: NEVER fall through to fuzzy AppLauncher!
-        val playSongQuery = UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
+        // v8.7.0/v8.8.0 Zero-token "play <song>" fast-path: NEVER hijack MX Player/VLC or demonstrative "play this movie"!
+        val currentFgPkg = JarvisAccessibilityService.instance?.lastWindowPackage
+            ?: JarvisAccessibilityService.instance?.getForegroundAppRoot()?.packageName?.toString().orEmpty()
+        val playSongQuery = if (UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay(resolvedClean, currentFgPkg)) {
+            null
+        } else {
+            UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
+        }
         if (playSongQuery != null) {
             val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
             val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
@@ -3788,7 +3796,7 @@ class JarvisVoiceService : Service() {
             val ack = if (started) {
                 if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
             } else {
-                if (isFa) "برنامه پخش موسیقی برای $playSongQuery پیدا نشد." else "Couldn't launch a music player for $playSongQuery."
+                UnifiedAgentBrain.buildSongNotFoundQuestion(playSongQuery, isFa)
             }
             recordStandaloneSpoken(ack)
             DynamicIslandOverlay.show(

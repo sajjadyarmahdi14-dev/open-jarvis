@@ -1,0 +1,280 @@
+From 42018c8f0caea5a52f3c1d422514b1354f9474ff Mon Sep 17 00:00:00 2001
+From: OpenJarvis Developer <developer@openjarvis.local>
+Date: Fri, 25 Dec 2026 14:37:15 +0000
+Subject: [PATCH] feat(v8.8.0): protect existing compose text, expand EN/FA
+ send phrases, context-aware media play, smart ask, 2m awake window
+
+---
+ android-app/app/build.gradle.kts              |  4 +-
+ .../com/sajjad/jarvis/JarvisVoiceService.kt   | 16 +++--
+ .../java/com/sajjad/jarvis/ProVoiceEngine.kt  |  4 +-
+ .../com/sajjad/jarvis/UnifiedAgentBrain.kt    | 60 +++++++++++++++-
+ .../V267OverlayDiscoveryAndTtsFallbackTest.kt |  2 +-
+ .../jarvis/V880ContextPlayAndAwakeTest.kt     | 70 +++++++++++++++++++
+ 6 files changed, 144 insertions(+), 12 deletions(-)
+ create mode 100644 android-app/app/src/test/java/com/sajjad/jarvis/V880ContextPlayAndAwakeTest.kt
+
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index 58e2ce24..e4cb43ed 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 85
+-        versionName = "8.7.0"
++        versionCode = 86
++        versionName = "8.8.0"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+index ad172600..c3e48e59 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/JarvisVoiceService.kt
+@@ -1828,7 +1828,7 @@ class JarvisVoiceService : Service() {
+         isProcessing = false
+         proVoiceEngine?.triggerInstantTapToTalk()
+         currentVadMode = VadMode.ACTIVE_COMMAND
+-        awakeUntilTimestamp = System.currentTimeMillis() + 30000L
++        awakeUntilTimestamp = System.currentTimeMillis() + ProVoiceEngine.ACTIVE_CONV_WINDOW_MS
+         isUtteranceActive = true
+         utteranceAlreadyCommitted = false
+         acousticState = AcousticState.LISTENING
+@@ -3734,6 +3734,8 @@ class JarvisVoiceService : Service() {
+         }
+ 
+         UnifiedAgentBrain.abortRequested.set(false)
++        awakeUntilTimestamp = System.currentTimeMillis() + ProVoiceEngine.ACTIVE_CONV_WINDOW_MS
++        proVoiceEngine?.extendActiveConversation(ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
+         val mode = NetworkMonitor.currentMode(applicationContext)
+ 
+         AppLauncher.ensureIndexWarmedAsync(applicationContext)
+@@ -3760,8 +3762,14 @@ class JarvisVoiceService : Service() {
+         // v8.0.0 Resolve learned relationship aliases before routing (e.g. "message my boss" -> "message Ali")
+         val resolvedClean = JarvisUserMemory.resolveAliasesInGoal(clean)
+ 
+-        // v8.7.0 Zero-token "play <song>" music playback fast-path: NEVER fall through to fuzzy AppLauncher!
+-        val playSongQuery = UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
++        // v8.7.0/v8.8.0 Zero-token "play <song>" fast-path: NEVER hijack MX Player/VLC or demonstrative "play this movie"!
++        val currentFgPkg = JarvisAccessibilityService.instance?.lastWindowPackage
++            ?: JarvisAccessibilityService.instance?.getForegroundAppRoot()?.packageName?.toString().orEmpty()
++        val playSongQuery = if (UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay(resolvedClean, currentFgPkg)) {
++            null
++        } else {
++            UnifiedAgentBrain.parsePlaySongQuery(resolvedClean)
++        }
+         if (playSongQuery != null) {
+             val preferredMusicApp = JarvisUserMemory.getPreferredApp("music")
+             val mediaIntent = Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+@@ -3788,7 +3796,7 @@ class JarvisVoiceService : Service() {
+             val ack = if (started) {
+                 if (isFa) "در حال پخش $playSongQuery قربان." else "Playing $playSongQuery, sir."
+             } else {
+-                if (isFa) "برنامه پخش موسیقی برای $playSongQuery پیدا نشد." else "Couldn't launch a music player for $playSongQuery."
++                UnifiedAgentBrain.buildSongNotFoundQuestion(playSongQuery, isFa)
+             }
+             recordStandaloneSpoken(ack)
+             DynamicIslandOverlay.show(
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt b/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
+index d4f9d6e5..d783fc6a 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/ProVoiceEngine.kt
+@@ -64,11 +64,11 @@ class ProVoiceEngine(
+         const val SPEECH_ONSET_MUSIC_CHUNKS = 3 // 150ms when music is playing
+         const val STANDBY_SILENCE_CUTOFF_MS = 420L
+         const val STANDBY_MAX_DURATION_MS = 4500L
+-        const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 8000L
++        const val ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS = 120_000L
+         const val ACTIVE_CONV_SILENCE_CUTOFF_MS = 650L
+         const val ACTIVE_CONV_MAX_DURATION_MS = 12000L
+         const val POST_SPEECH_COOLDOWN_MS = 100L
+-        const val ACTIVE_CONV_WINDOW_MS = 8000L // 8s active conversation window
++        const val ACTIVE_CONV_WINDOW_MS = 120_000L // 2m active conversation window
+ 
+         const val HARD_STALE_TTL_MS = 20000L
+         const val ZERO_PCM_RECOVERY_MS = 1500L
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 24b9521b..c8004cfb 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -164,9 +164,52 @@ object UnifiedAgentBrain {
+             .replace(Regex("""(?i)^(?:the\s+)?(?:song|track|music|single)\s+"""), "")
+             .replace(Regex("""(?i)^a\s+song\s+(?:called\s+)?"""), "")
+             .trim()
++        val restLow = rest.lowercase(Locale.ROOT)
++        if (restLow in DEMONSTRATIVE_PLAY_TERMS || restLow.startsWith("this ") || restLow.startsWith("that ")) {
++            return null
++        }
+         return if (rest.length >= 2) rest else null
+     }
+ 
++    val LOCAL_MEDIA_PLAYER_HINTS = listOf(
++        "mxtech", "vlc", "miui.video", "videoplayer", "gallery", "photos", "player", "kmplayer", "mpv"
++    )
++    val DEMONSTRATIVE_PLAY_TERMS = setOf(
++        "this movie", "this video", "this song", "this track", "this one", "this",
++        "the movie", "the video", "it",
++        "این فیلم", "این ویدیو", "این آهنگ", "اینو", "این", "پلی کن", "پخشش کن"
++    )
++    private val EXPLICIT_TYPE_VERBS = listOf(
++        "type ", "write ", "replace ", "edit ", "say ", "reply ",
++        "بنویس", "تایپ", "جایگزین", "ریپلای", "ویرایش"
++    )
++
++    fun isDemonstrativeOrCurrentAppPlay(goal: String, foregroundPkg: String = ""): Boolean {
++        val g = goal.trim().lowercase(Locale.ROOT)
++        if (g.isEmpty()) return false
++        val pkgLow = foregroundPkg.trim().lowercase(Locale.ROOT)
++        val hasDemoPhrase = DEMONSTRATIVE_PLAY_TERMS.any { g.contains(it) }
++        if (hasDemoPhrase && (g.contains("play") || g.contains("پلی") || g.contains("پخش"))) return true
++        val inLocalPlayer = pkgLow.isNotEmpty() && LOCAL_MEDIA_PLAYER_HINTS.any { pkgLow.contains(it) }
++        val genericPlay = g in setOf("play", "play it", "play this", "پلی کن", "پخش کن", "پخشش کن")
++        return inLocalPlayer && (genericPlay || hasDemoPhrase)
++    }
++
++    fun buildSongNotFoundQuestion(query: String, isFa: Boolean): String {
++        val q = query.trim().take(40)
++        return if (isFa) {
++            "«$q» روی گوشی پیدا نشد؛ می‌خوای توی YouTube Music یا YouTube جستجوش کنم؟"
++        } else {
++            "I didn't find '$q' locally. Want me to search it on YouTube Music or YouTube?"
++        }
++    }
++
++    fun shouldProtectExistingComposeText(existingFieldText: String, goal: String): Boolean {
++        if (existingFieldText.trim().isEmpty()) return false
++        val g = goal.trim().lowercase(Locale.ROOT)
++        return EXPLICIT_TYPE_VERBS.none { g.contains(it) }
++    }
++
+     fun goalWantsLike(goal: String): Boolean {
+         val g = goal.trim().lowercase(Locale.ROOT)
+         if (g.isEmpty()) return false
+@@ -1949,10 +1992,19 @@ object UnifiedAgentBrain {
+                 return AgentDecision(reply = "Stopped.", action = "none", done = true)
+             }
+ 
+-            // v7.1.0 Already-Typed Smart Verification: if requested text is already in field, press Enter/Send instead of re-typing
++            // v8.8.0 Compose-box overwrite safety guard: NEVER overwrite existing draft text like "سلام" with misheard STT!
+             if (decision.action == "type" && decision.text.isNotBlank()) {
+                 val accNow = JarvisAccessibilityService.instance
+                 val currentFieldText = getFocusedOrSearchFieldText(accNow)
++                if (shouldProtectExistingComposeText(currentFieldText, activeGoal) &&
++                    !isTextAlreadyPresentInField(currentFieldText, decision.text)
++                ) {
++                    val protMsg = "Keeping existing text in message box."
++                    JarvisDiagnostics.log("SEND", "blocked_overwrite existingLen=${currentFieldText.length} goal='${activeGoal.take(24)}'")
++                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, protMsg)
++                    onProgress(protMsg, currentStep + 1, false)
++                    return decision.copy(action = "none", reply = protMsg, done = true)
++                }
+                 if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
+                     if (goalWantsSubmitOrEnter(activeGoal) || goalWantsVerifiedSubmit(activeGoal)) {
+                         val submitted = submitAndVerify(context, accNow, currentFieldText)
+@@ -2285,8 +2337,10 @@ object UnifiedAgentBrain {
+             .replace(Regex("""[.!?،؟]+$"""), "")
+             .trim()
+         return norm in setOf(
+-            "send", "send it", "send now", "send message", "press send", "hit send", "tap send", "submit", "submit it",
+-            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال"
++            "send", "send it", "send now", "send message", "send the message", "send this message", "send my message",
++            "press send", "hit send", "tap send", "submit", "submit it",
++            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال",
++            "پیام رو بفرست", "پیامو بفرست", "این پیام رو بفرست", "پیام را ارسال کن", "ارسال پیام"
+         )
+     }
+ 
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V267OverlayDiscoveryAndTtsFallbackTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V267OverlayDiscoveryAndTtsFallbackTest.kt
+index f3def7ff..4d3d0e99 100644
+--- a/android-app/app/src/test/java/com/sajjad/jarvis/V267OverlayDiscoveryAndTtsFallbackTest.kt
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V267OverlayDiscoveryAndTtsFallbackTest.kt
+@@ -207,7 +207,7 @@ class V267OverlayDiscoveryAndTtsFallbackTest {
+ 
+     @Test
+     fun testBackgroundWakeWindowAndCommandParsingContract() {
+-        assertEquals(8000L, ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
++        assertEquals(120_000L, ProVoiceEngine.ACTIVE_CONV_WINDOW_MS)
+ 
+         val wakeOnly = ProVoiceEngine.parseWakeAndCommand("Jarvis")
+         assertTrue(wakeOnly.isWake)
+diff --git a/android-app/app/src/test/java/com/sajjad/jarvis/V880ContextPlayAndAwakeTest.kt b/android-app/app/src/test/java/com/sajjad/jarvis/V880ContextPlayAndAwakeTest.kt
+new file mode 100644
+index 00000000..3db64085
+--- /dev/null
++++ b/android-app/app/src/test/java/com/sajjad/jarvis/V880ContextPlayAndAwakeTest.kt
+@@ -0,0 +1,70 @@
++package com.sajjad.jarvis
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++/**
++ * Pure-JVM regression tests for OpenJarvis v8.8.0:
++ * 1. Compose-box overwrite guard protects existing text ("سلام") unless explicit type/write verb.
++ * 2. Expanded EN & FA standalone send commands ("پیام رو بفرست", "پیامو بفرست", "send the message").
++ * 3. Context-aware play keeps "این فیلم رو پلی کن" inside MX Player/VLC and never triggers parsePlaySongQuery.
++ * 4. Smart song-not-found question instead of blind search fallback.
++ * 5. Extended active-conversation awake window (>= 120_000L).
++ */
++class V880ContextPlayAndAwakeTest {
++
++    @Test
++    fun composeOverwriteGuard_protectsExistingDraftUnlessExplicitTypingVerb() {
++        assertTrue(UnifiedAgentBrain.shouldProtectExistingComposeText("سلام", "pyramids"))
++        assertTrue(UnifiedAgentBrain.shouldProtectExistingComposeText("سلام", "پیام رو بفرست"))
++        assertFalse(UnifiedAgentBrain.shouldProtectExistingComposeText("سلام", "type hello"))
++        assertFalse(UnifiedAgentBrain.shouldProtectExistingComposeText("سلام", "replace with hi"))
++        assertFalse(UnifiedAgentBrain.shouldProtectExistingComposeText("سلام", "بنویس خداحافظ"))
++        assertFalse(UnifiedAgentBrain.shouldProtectExistingComposeText("", "pyramids"))
++    }
++
++    @Test
++    fun isStandaloneSendCommand_matchesExpandedNaturalEnAndFaPhrases() {
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("پیام رو بفرست"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("پیامو بفرست"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("این پیام رو بفرست"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("پیام را ارسال کن"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("ارسال پیام"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("send the message"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("send this message"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("send my message"))
++        assertTrue(UnifiedAgentBrain.isStandaloneSendCommand("جارویس پیام رو بفرست"))
++    }
++
++    @Test
++    fun contextAwarePlay_staysInLocalMediaPlayerAndRejectsDemonstratives() {
++        assertTrue(UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay("این فیلم رو پلی کن", "com.mxtech.videoplayer.ad"))
++        assertTrue(UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay("play this movie", "com.mxtech.videoplayer.ad"))
++        assertTrue(UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay("play", "org.videolan.vlc"))
++        assertFalse(UnifiedAgentBrain.isDemonstrativeOrCurrentAppPlay("play dreams", "com.miui.home"))
++
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("play this movie"))
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("play this video"))
++        assertNull(UnifiedAgentBrain.parsePlaySongQuery("play this"))
++        assertEquals("dreams", UnifiedAgentBrain.parsePlaySongQuery("jarvis play dreams"))
++    }
++
++    @Test
++    fun songNotFoundQuestion_asksPolitelyInEnAndFa() {
++        val en = UnifiedAgentBrain.buildSongNotFoundQuestion("dreams", isFa = false)
++        assertTrue(en.contains("dreams"))
++        assertTrue(en.contains("?"))
++        val fa = UnifiedAgentBrain.buildSongNotFoundQuestion("dreams", isFa = true)
++        assertTrue(fa.contains("dreams"))
++        assertTrue(fa.contains("؟"))
++    }
++
++    @Test
++    fun activeConversationTimeout_isAtLeastTwoMinutes() {
++        assertTrue(ProVoiceEngine.ACTIVE_CONV_WINDOW_MS >= 120_000L)
++        assertTrue(ProVoiceEngine.ACTIVE_CONV_NO_SPEECH_TIMEOUT_MS >= 120_000L)
++    }
++}
+-- 
+2.39.5
+

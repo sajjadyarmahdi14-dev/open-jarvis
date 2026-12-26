@@ -164,7 +164,50 @@ object UnifiedAgentBrain {
             .replace(Regex("""(?i)^(?:the\s+)?(?:song|track|music|single)\s+"""), "")
             .replace(Regex("""(?i)^a\s+song\s+(?:called\s+)?"""), "")
             .trim()
+        val restLow = rest.lowercase(Locale.ROOT)
+        if (restLow in DEMONSTRATIVE_PLAY_TERMS || restLow.startsWith("this ") || restLow.startsWith("that ")) {
+            return null
+        }
         return if (rest.length >= 2) rest else null
+    }
+
+    val LOCAL_MEDIA_PLAYER_HINTS = listOf(
+        "mxtech", "vlc", "miui.video", "videoplayer", "gallery", "photos", "player", "kmplayer", "mpv"
+    )
+    val DEMONSTRATIVE_PLAY_TERMS = setOf(
+        "this movie", "this video", "this song", "this track", "this one", "this",
+        "the movie", "the video", "it",
+        "این فیلم", "این ویدیو", "این آهنگ", "اینو", "این", "پلی کن", "پخشش کن"
+    )
+    private val EXPLICIT_TYPE_VERBS = listOf(
+        "type ", "write ", "replace ", "edit ", "say ", "reply ",
+        "بنویس", "تایپ", "جایگزین", "ریپلای", "ویرایش"
+    )
+
+    fun isDemonstrativeOrCurrentAppPlay(goal: String, foregroundPkg: String = ""): Boolean {
+        val g = goal.trim().lowercase(Locale.ROOT)
+        if (g.isEmpty()) return false
+        val pkgLow = foregroundPkg.trim().lowercase(Locale.ROOT)
+        val hasDemoPhrase = DEMONSTRATIVE_PLAY_TERMS.any { g.contains(it) }
+        if (hasDemoPhrase && (g.contains("play") || g.contains("پلی") || g.contains("پخش"))) return true
+        val inLocalPlayer = pkgLow.isNotEmpty() && LOCAL_MEDIA_PLAYER_HINTS.any { pkgLow.contains(it) }
+        val genericPlay = g in setOf("play", "play it", "play this", "پلی کن", "پخش کن", "پخشش کن")
+        return inLocalPlayer && (genericPlay || hasDemoPhrase)
+    }
+
+    fun buildSongNotFoundQuestion(query: String, isFa: Boolean): String {
+        val q = query.trim().take(40)
+        return if (isFa) {
+            "«$q» روی گوشی پیدا نشد؛ می‌خوای توی YouTube Music یا YouTube جستجوش کنم؟"
+        } else {
+            "I didn't find '$q' locally. Want me to search it on YouTube Music or YouTube?"
+        }
+    }
+
+    fun shouldProtectExistingComposeText(existingFieldText: String, goal: String): Boolean {
+        if (existingFieldText.trim().isEmpty()) return false
+        val g = goal.trim().lowercase(Locale.ROOT)
+        return EXPLICIT_TYPE_VERBS.none { g.contains(it) }
     }
 
     fun goalWantsLike(goal: String): Boolean {
@@ -1949,10 +1992,19 @@ object UnifiedAgentBrain {
                 return AgentDecision(reply = "Stopped.", action = "none", done = true)
             }
 
-            // v7.1.0 Already-Typed Smart Verification: if requested text is already in field, press Enter/Send instead of re-typing
+            // v8.8.0 Compose-box overwrite safety guard: NEVER overwrite existing draft text like "سلام" with misheard STT!
             if (decision.action == "type" && decision.text.isNotBlank()) {
                 val accNow = JarvisAccessibilityService.instance
                 val currentFieldText = getFocusedOrSearchFieldText(accNow)
+                if (shouldProtectExistingComposeText(currentFieldText, activeGoal) &&
+                    !isTextAlreadyPresentInField(currentFieldText, decision.text)
+                ) {
+                    val protMsg = "Keeping existing text in message box."
+                    JarvisDiagnostics.log("SEND", "blocked_overwrite existingLen=${currentFieldText.length} goal='${activeGoal.take(24)}'")
+                    DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, protMsg)
+                    onProgress(protMsg, currentStep + 1, false)
+                    return decision.copy(action = "none", reply = protMsg, done = true)
+                }
                 if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
                     if (goalWantsSubmitOrEnter(activeGoal) || goalWantsVerifiedSubmit(activeGoal)) {
                         val submitted = submitAndVerify(context, accNow, currentFieldText)
@@ -2285,8 +2337,10 @@ object UnifiedAgentBrain {
             .replace(Regex("""[.!?،؟]+$"""), "")
             .trim()
         return norm in setOf(
-            "send", "send it", "send now", "send message", "press send", "hit send", "tap send", "submit", "submit it",
-            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال"
+            "send", "send it", "send now", "send message", "send the message", "send this message", "send my message",
+            "press send", "hit send", "tap send", "submit", "submit it",
+            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال",
+            "پیام رو بفرست", "پیامو بفرست", "این پیام رو بفرست", "پیام را ارسال کن", "ارسال پیام"
         )
     }
 
