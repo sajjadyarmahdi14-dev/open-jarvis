@@ -210,8 +210,8 @@ class ProVoiceEngineVadTest {
         val noiseFloor = 85.0
         var stoppedCleanlyAt = -1L
 
-        // 8.5s of steady quiet noise below onset threshold (~163.8)
-        for (stepIdx in 0..170) {
+        // 120.5s of steady quiet noise below onset threshold (~163.8)
+        for (stepIdx in 0..2410) {
             val now = stepIdx * 50L
             val action = sm.step(
                 nowMs = now,
