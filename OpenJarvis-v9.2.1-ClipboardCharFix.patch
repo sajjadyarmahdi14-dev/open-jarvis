@@ -1,0 +1,29 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index f226f50c..bd18eea1 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 92
+-        versionName = "9.2.0"
++        versionCode = 93
++        versionName = "9.2.1"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 9a8964b3..e6ff0d40 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -868,8 +868,7 @@ object UnifiedAgentBrain {
+      */
+     fun shouldPreferClipboardPaste(text: String): Boolean {
+         if (text.length > 60) return true
+-        if (text.contains('
+-') || text.contains('')) return true
++        if (text.contains('\n') || text.contains('\r')) return true
+         return listOf("&&", "||", "|", ";", "{", "}", "$(", "=>", "sudo ", "git ", "python", "npm ", "curl ").any {
+             text.contains(it)
+         }

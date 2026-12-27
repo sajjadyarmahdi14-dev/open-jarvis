@@ -868,8 +868,7 @@ object UnifiedAgentBrain {
      */
     fun shouldPreferClipboardPaste(text: String): Boolean {
         if (text.length > 60) return true
-        if (text.contains('
-') || text.contains('')) return true
+        if (text.contains('\n') || text.contains('\r')) return true
         return listOf("&&", "||", "|", ";", "{", "}", "$(", "=>", "sudo ", "git ", "python", "npm ", "curl ").any {
             text.contains(it)
         }
