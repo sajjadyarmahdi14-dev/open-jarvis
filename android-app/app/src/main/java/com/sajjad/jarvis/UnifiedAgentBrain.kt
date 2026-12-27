@@ -1477,12 +1477,17 @@ object UnifiedAgentBrain {
                 acc.tapAtCoordinates(decision.x.toFloat(), decision.y.toFloat())
             }
             "tap_sequence" -> {
-                if (decision.tapSequence.isEmpty()) return false
+                if (acc == null || decision.tapSequence.isEmpty()) return false
                 var okAny = false
                 for (tStep in decision.tapSequence) {
                     if (abortRequested.get()) break
+                    GhostCursorOverlay.showTap(context, tStep.x.toFloat(), tStep.y.toFloat(), useAccessibilityOverlay = true)
                     if (acc.tapAtCoordinates(tStep.x.toFloat(), tStep.y.toFloat())) okAny = true
-                    delay(tStep.delayMs.coerceIn(60L, 1200L))
+                    try {
+                        Thread.sleep(tStep.delayMs.coerceIn(60L, 1200L))
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
                 okAny
             }
