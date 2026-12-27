@@ -43,6 +43,15 @@ object VisionEngine {
     const val MAX_VISION_DIMENSION = 480
     const val JPEG_QUALITY = 48
 
+    @Volatile var lastEncodedWidth: Int = 0
+        private set
+    @Volatile var lastEncodedHeight: Int = 0
+        private set
+    @Volatile var lastOriginalWidth: Int = 0
+        private set
+    @Volatile var lastOriginalHeight: Int = 0
+        private set
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -56,12 +65,18 @@ object VisionEngine {
         val height = bitmap.height
         val maxDim = Math.max(width, height)
 
+        lastOriginalWidth = width
+        lastOriginalHeight = height
         val scaledBitmap = if (maxDim > MAX_VISION_DIMENSION) {
             val scale = MAX_VISION_DIMENSION.toFloat() / maxDim
             val targetW = Math.round(width * scale)
             val targetH = Math.round(height * scale)
+            lastEncodedWidth = targetW
+            lastEncodedHeight = targetH
             Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
         } else {
+            lastEncodedWidth = width
+            lastEncodedHeight = height
             bitmap
         }
 

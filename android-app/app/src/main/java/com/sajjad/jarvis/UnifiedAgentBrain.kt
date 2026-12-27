@@ -834,6 +834,48 @@ object UnifiedAgentBrain {
     }
 
     /**
+     * v9.2.0 Ensures physical screen (width, height) matches the orientation of the captured screenshot.
+     * Prevents stale portrait displayMetrics (1080x2400) from mis-scaling landscape (2400x1080) Vision taps.
+     */
+    fun resolveOrientedScreenSize(
+        displayW: Int,
+        displayH: Int,
+        encodedW: Int,
+        encodedH: Int
+    ): Pair<Int, Int> {
+        val safeW = displayW.coerceAtLeast(1)
+        val safeH = displayH.coerceAtLeast(1)
+        if (encodedW <= 0 || encodedH <= 0) return safeW to safeH
+        val shotLandscape = encodedW > encodedH
+        val dispLandscape = safeW > safeH
+        return if (shotLandscape != dispLandscape) safeH to safeW else safeW to safeH
+    }
+
+    /**
+     * v9.2.0 Canvas / no-text-node / tap_sequence stall & premature-Back bypass:
+     * Never fire GLOBAL_ACTION_BACK ("Trying back...") on canvas/sparse screens or multi-tap sequences,
+     * which can exit piano/game/media apps or trigger fullscreen ads.
+     */
+    fun shouldBypassStallAndBack(action: String, nodeCount: Int, goal: String): Boolean {
+        if (action == "tap_sequence") return true
+        if (nodeCount < 6) return true
+        return isMultiStepGoal(goal) && action in setOf("tap", "tap_xy", "swipe")
+    }
+
+    /**
+     * v9.2.0 Termux / terminal / code-writing helper: prefer clipboard paste for multi-line text,
+     * shell commands, code punctuation, or long payloads (> 60 chars).
+     */
+    fun shouldPreferClipboardPaste(text: String): Boolean {
+        if (text.length > 60) return true
+        if (text.contains('
+') || text.contains('')) return true
+        return listOf("&&", "||", "|", ";", "{", "}", "$(", "=>", "sudo ", "git ", "python", "npm ", "curl ").any {
+            text.contains(it)
+        }
+    }
+
+    /**
      * v9.1.0 Multi-space coordinate scaler:
      * Handles 0..1 normalized floats, 0..1000 normalized coords (Gemini/Vision standard),
      * resized screenshot pixel space (e.g. 216x480 from VisionEngine), and real physical pixels.
@@ -1533,7 +1575,19 @@ object UnifiedAgentBrain {
                 val shouldSubmit = decision.label.equals("submit", ignoreCase = true) ||
                     decision.label.equals("enter", ignoreCase = true) ||
                     decision.label.equals("search", ignoreCase = true)
-                val typedOk = if (focusedNode != null) {
+                val typedOk = if (shouldPreferClipboardPaste(decision.text)) {
+                    try {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("OpenJarvis Command", decision.text))
+                    } catch (_: Throwable) {}
+                    if (focusedNode != null) {
+                        focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        val pasted = focusedNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                        if (pasted) true else acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
+                    } else {
+                        acc.typeText(decision.text, autoSend = shouldSubmit)
+                    }
+                } else if (focusedNode != null) {
                     focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                     acc.typeTextWithClipboardFallback(node = focusedNode, text = decision.text, submit = shouldSubmit)
                 } else {
@@ -1895,7 +1949,8 @@ object UnifiedAgentBrain {
             }
 
             // v8.4.0 429 quota protection: never re-query LLM on a byte-identical stuck/loading screen
-            if (shouldSkipUnchangedScreenLlmCall(currentLoopScreenSig, lastFailedScreenSig, consecutiveFailures)) {
+            val isCanvasOrSeq = nodeCount < 6 || lastExecutedActionKey.startsWith("tap_sequence")
+            if (!isCanvasOrSeq && shouldSkipUnchangedScreenLlmCall(currentLoopScreenSig, lastFailedScreenSig, consecutiveFailures)) {
                 val stuckMsg = "Screen didn't change — stopping."
                 DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, stuckMsg)
                 onProgress(stuckMsg, currentStep + 1, false)
@@ -2067,16 +2122,32 @@ object UnifiedAgentBrain {
             val resultOkText = finalRes.text
 
             val dm = context.resources.displayMetrics
-            val realW = dm.widthPixels.coerceAtLeast(1)
-            val realH = dm.heightPixels.coerceAtLeast(1)
-            val srcSize = if (!screenshotB64.isNullOrBlank()) computeVisionSourceSize(realW, realH) else (0 to 0)
-            val decision = parseResponse(
+            val hasShot = !screenshotB64.isNullOrBlank()
+            val encW = if (hasShot) VisionEngine.lastEncodedWidth else 0
+            val encH = if (hasShot) VisionEngine.lastEncodedHeight else 0
+            val (realW, realH) = if (hasShot) {
+                resolveOrientedScreenSize(dm.widthPixels, dm.heightPixels, encW, encH)
+            } else {
+                dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+            }
+            val srcSize = if (hasShot) {
+                if (encW > 0 && encH > 0) encW to encH else computeVisionSourceSize(realW, realH)
+            } else {
+                0 to 0
+            }
+            val rawDecision = parseResponse(
                 raw = resultOkText,
                 screenWidthPx = realW,
                 screenHeightPx = realH,
                 sourceWidthPx = srcSize.first,
                 sourceHeightPx = srcSize.second
             )
+            val decision = if (rawDecision.action == "type" && rawDecision.text.isNotBlank()) {
+                val cleanedBody = sanitizeMessageBodyBeforeType(rawDecision.text, activeGoal)
+                if (cleanedBody != rawDecision.text) rawDecision.copy(text = cleanedBody) else rawDecision
+            } else {
+                rawDecision
+            }
             lastDecision = decision
             val rawSafeReply = sanitizeDisplayAndSpeechText(decision.reply)
             val safeReply = rawSafeReply.ifBlank {
@@ -2109,21 +2180,35 @@ object UnifiedAgentBrain {
                 return AgentDecision(reply = "Stopped.", action = "none", done = true)
             }
 
-            // v8.8.0 Compose-box overwrite safety guard: NEVER overwrite existing draft text like "سلام" with misheard STT!
+            // v8.8.0/v9.1.3 Compose-box overwrite safety guard: protect existing drafts, AND if goal wants Send, immediately submit!
             if (decision.action == "type" && decision.text.isNotBlank()) {
                 val accNow = JarvisAccessibilityService.instance
                 val currentFieldText = getFocusedOrSearchFieldText(accNow)
+                val wantsSendNow = goalImpliesSend(activeGoal) || goalWantsVerifiedSubmit(activeGoal) || isStandaloneSendCommand(activeGoal)
                 if (shouldProtectExistingComposeText(currentFieldText, activeGoal) &&
                     !isTextAlreadyPresentInField(currentFieldText, decision.text)
                 ) {
-                    val protMsg = "Keeping existing text in message box."
+                    if (wantsSendNow) {
+                        JarvisDiagnostics.log("SEND", "guard_send_existing existingLen=${currentFieldText.length} goal='${activeGoal.take(24)}'")
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Sending...")
+                        val submitted = submitAndVerify(context, accNow, currentFieldText, cmdHint = activeGoal)
+                        val msg = if (submitted) "Sent!" else "Couldn't press Send"
+                        onProgress(msg, step + 1, submitted)
+                        if (submitted) {
+                            DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, msg)
+                            return decision.copy(action = "press_enter", reply = msg, done = true)
+                        }
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.ERROR, msg)
+                        return decision.copy(action = "none", reply = msg, done = false)
+                    }
+                    val protMsg = "Kept existing draft."
                     JarvisDiagnostics.log("SEND", "blocked_overwrite existingLen=${currentFieldText.length} goal='${activeGoal.take(24)}'")
                     DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.IDLE, protMsg)
                     onProgress(protMsg, currentStep + 1, false)
                     return decision.copy(action = "none", reply = protMsg, done = true)
                 }
                 if (isTextAlreadyPresentInField(currentFieldText, decision.text)) {
-                    if (goalWantsSubmitOrEnter(activeGoal) || goalWantsVerifiedSubmit(activeGoal)) {
+                    if (goalWantsSubmitOrEnter(activeGoal) || wantsSendNow) {
                         val submitted = submitAndVerify(context, accNow, currentFieldText)
                         history.add("${currentStep + 1}:ALREADY_TYPED -> submit ${if (submitted) "verified" else "unverified"}")
                         val msg = if (submitted) "Sent!" else "Typed, couldn't press Send"
@@ -2149,6 +2234,12 @@ object UnifiedAgentBrain {
                 duplicateActionHits++
                 if (screenSig == lastScreenSignature || duplicateActionHits >= 2) {
                     history.add("${currentStep + 1}:DUPLICATE_BLOCKED ${decision.action}")
+                    if (shouldBypassStallAndBack(decision.action, nodeCount, activeGoal)) {
+                        history.add("${currentStep + 1}:canvas_no_back")
+                        JarvisDiagnostics.log("AGENT", "canvas_no_back action=${decision.action} nodes=$nodeCount")
+                        DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.DONE, "Done")
+                        return decision.copy(reply = rawSafeReply, done = true)
+                    }
                     if (shouldAllowDuplicateFallback(duplicateActionHits, duplicateFallbackTried)) {
                         duplicateFallbackTried = true
                         DynamicIslandOverlay.show(context, DynamicIslandOverlay.IslandState.WORKING, "Trying back...")
@@ -2461,11 +2552,35 @@ object UnifiedAgentBrain {
             .replace(Regex("""[.!?،؟]+$"""), "")
             .trim()
         return norm in setOf(
-            "send", "send it", "send now", "send message", "send the message", "send this message", "send my message",
+            "send", "send it", "send it now", "send this", "send now",
+            "send message", "send the message", "send this message", "send my message",
             "press send", "hit send", "tap send", "submit", "submit it",
-            "بفرست", "بفرستش", "ارسال", "ارسال کن", "ارسالش کن", "دکمه ارسال",
+            "بفرست", "بفرستش", "بفرست دیگه", "اینو بفرست", "همینو بفرست",
+            "ارسال", "ارسال کن", "ارسالش کن", "ارسال شود", "دکمه ارسال",
             "پیام رو بفرست", "پیامو بفرست", "این پیام رو بفرست", "پیام را ارسال کن", "ارسال پیام"
         )
+    }
+
+    private val TRAILING_SEND_CLAUSE_RE = Regex(
+        """\s+(?:and\s+send(?:\s+it)?|then\s+send(?:\s+it)?|and|then|و\s+بفرست(?:ش)?|و\s+ارسال(?:ش)?\s*کن|و\s+سندش?\s*کن|و|بعد)\s*$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * v9.1.3 Strips dangling trailing connectors ("and", "and send", "و بفرست", "و") from message bodies
+     * on send-intent goals so "say hello and send it" types "hello" instead of "hello and".
+     */
+    fun sanitizeMessageBodyBeforeType(text: String, goal: String): String {
+        val raw = text.trim()
+        if (raw.isEmpty()) return raw
+        if (!goalImpliesSend(goal) && !goalWantsVerifiedSubmit(goal)) return raw
+        var cleaned = raw
+        repeat(2) {
+            val next = cleaned.replace(TRAILING_SEND_CLAUSE_RE, "").trim()
+            if (next.isEmpty() || next == cleaned) return cleaned
+            cleaned = next
+        }
+        return cleaned
     }
 
     val SILENT_UI_ACTIONS = setOf(
