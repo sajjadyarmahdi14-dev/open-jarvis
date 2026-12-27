@@ -1,0 +1,28 @@
+diff --git a/android-app/app/build.gradle.kts b/android-app/app/build.gradle.kts
+index a5627238..78697e08 100644
+--- a/android-app/app/build.gradle.kts
++++ b/android-app/app/build.gradle.kts
+@@ -11,8 +11,8 @@ android {
+         applicationId = "com.sajjad.jarvis"
+         minSdk = 24
+         targetSdk = 35
+-        versionCode = 89
+-        versionName = "9.1.1"
++        versionCode = 90
++        versionName = "9.1.2"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+index 858f5dbe..a769a269 100644
+--- a/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
++++ b/android-app/app/src/main/java/com/sajjad/jarvis/UnifiedAgentBrain.kt
+@@ -1731,7 +1731,7 @@ object UnifiedAgentBrain {
+     ): String = buildString {
+         val pkg = currentPackage.ifBlank { lastPackage }
+         val appName = friendlyAppLabel(pkg)
+-        append("Android UI agent. ONE JSON action. STAY in CURRENT app. Roles: PLANNER breaks multi-step goals down; VISION taps exact 0..1000 coords (coord_space:\"norm1000\") or tap_sequence for melodies/multi-taps; VOICE speaks short confirmations. UI items have @x,y. Check screen FIRST: if text already in field, submit; if goal done, done:true. NEVER return done:true after only open_app on multi-step goals, and NEVER stop after typing on send/reply/say/tell goals until submitted.\n")
++        append("Android UI agent. ONE JSON action. STAY in CURRENT app. PLANNER breaks multi-step goals; VISION uses norm1000 @x,y or tap_sequence. If already in field, submit; if goal done, done:true. Routine actions: reply:\"\" (no narration). NEVER return done:true after typing or only open_app on multi-step send/reply/say/tell goals.\n")
+         append("""JSON:{"reply":"","action":"tap|tap_sequence|tap_label|swipe|scroll|type|press_enter|open_app|open_camera|switch_camera|take_photo|back|home|none","done":false,"coord_space":"norm1000","x":0,"y":0,"tap_sequence":[],"text":"","label":"","dir":""}""")
+         append("\nAPP: $appName (${pkg.ifBlank { "unknown" }})\n")
+         if (maxSteps > 0) {
