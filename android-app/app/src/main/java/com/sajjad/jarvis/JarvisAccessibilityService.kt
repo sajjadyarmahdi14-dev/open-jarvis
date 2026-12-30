@@ -104,13 +104,37 @@ class JarvisAccessibilityService : AccessibilityService() {
                 combined.contains("آدرس")
         }
 
+        const val CONTENT_EVENT_DEBOUNCE_MS = 250L
+
+        /**
+         * Pure-JVM event throttle (v9.3.0): always allow window state changes immediately;
+         * debounce rapid TYPE_WINDOW_CONTENT_CHANGED bursts to prevent main-thread ANRs.
+         */
+        fun shouldProcessAccessibilityEvent(
+            isWindowStateChanged: Boolean,
+            nowMs: Long,
+            lastContentEventMs: Long,
+            minIntervalMs: Long = CONTENT_EVENT_DEBOUNCE_MS
+        ): Boolean {
+            if (isWindowStateChanged) return true
+            return lastContentEventMs <= 0L || (nowMs - lastContentEventMs) >= minIntervalMs
+        }
+
         fun isServiceRunning(): Boolean = instance != null
     }
 
+    @Volatile private var lastContentEventProcessedMs: Long = 0L
+
     override fun onServiceConnected() {
-        super.onServiceConnected()
-        instance = this
-        Log.i(TAG, "JarvisAccessibilityService connected and ready for deep automation.")
+        try {
+            super.onServiceConnected()
+            instance = this
+            Log.i(TAG, "JarvisAccessibilityService connected and ready for deep automation.")
+            JarvisDiagnostics.log("A11Y", "onServiceConnected OK")
+        } catch (t: Throwable) {
+            Log.e(TAG, "onServiceConnected error: ${t.message}", t)
+            JarvisDiagnostics.log("A11Y", "onServiceConnected error: ${t.javaClass.simpleName}")
+        }
         try {
             val filter = IntentFilter("com.sajjad.jarvis.EXECUTE_UI_ACTION")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -318,15 +342,22 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event != null && AlwaysOnScreenContext.isAlwaysOnEyeEnabled) {
+        if (event == null) return
+        try {
             val evtType = event.eventType
-            if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                evtType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+            val isStateChange = evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            val now = SystemClock.elapsedRealtime()
+            if (AlwaysOnScreenContext.isAlwaysOnEyeEnabled &&
+                (isStateChange || evtType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
             ) {
+                if (!shouldProcessAccessibilityEvent(isStateChange, now, lastContentEventProcessedMs)) {
+                    return
+                }
+                if (!isStateChange) lastContentEventProcessedMs = now
                 val pkg = event.packageName?.toString().orEmpty()
                 val cls = event.className?.toString().orEmpty()
                 if (pkg.isNotBlank() && pkg != packageName) {
-                    if (evtType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    if (isStateChange) {
                         lastWindowPackage = pkg
                         lastWindowId = event.windowId
                         lastWindowChangedAtMs = System.currentTimeMillis()
@@ -339,12 +370,13 @@ class JarvisAccessibilityService : AccessibilityService() {
                     )
                 }
             }
-        }
-        if (event == null) return
 
-        // Anti-Power-Off & Anti-QuickSettings Tamper Shield during Iron Man Lockdown
-        if (SecurityProtocolEngine.isLockdownActive) {
-            handleLockdownTamperShield(event)
+            // Anti-Power-Off & Anti-QuickSettings Tamper Shield during Iron Man Lockdown
+            if (SecurityProtocolEngine.isLockdownActive) {
+                handleLockdownTamperShield(event)
+            }
+        } catch (t: Throwable) {
+            JarvisDiagnostics.log("A11Y", "onAccessibilityEvent error: ${t.javaClass.simpleName}")
         }
     }
 
@@ -500,7 +532,10 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        Log.w(TAG, "JarvisAccessibilityService interrupted")
+        try {
+            Log.w(TAG, "JarvisAccessibilityService interrupted")
+            JarvisDiagnostics.log("A11Y", "onInterrupt")
+        } catch (_: Throwable) {}
     }
 
     override fun onUnbind(intent: Intent?): Boolean {

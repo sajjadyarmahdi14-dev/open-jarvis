@@ -43,7 +43,7 @@ object UnifiedAgentBrain {
     const val MAX_INDEXED_NODES = 42
     const val MIN_NODES_SKIP_VISION = 6
     const val MAX_HISTORY_LINES = 3
-    const val MIN_LLM_CALL_GAP_MS = 1500L
+    const val MIN_LLM_CALL_GAP_MS = 2500L
     const val COMPOUND_SETTLE_DELAY_MS = 420L
     const val APP_LOAD_WAIT_MAX_MS = 2500L
     const val APP_LOAD_POLL_INTERVAL_MS = 250L

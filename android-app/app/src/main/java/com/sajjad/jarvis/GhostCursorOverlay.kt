@@ -232,10 +232,17 @@ object GhostCursorOverlay {
             gravity = Gravity.TOP or Gravity.START
         }
         val view = GhostCursorView(context)
-        wm.addView(view, params)
-        activeView = view
-        activeWm = wm
-        return view
+        return try {
+            wm.addView(view, params)
+            activeView = view
+            activeWm = wm
+            view
+        } catch (t: Throwable) {
+            JarvisDiagnostics.log("OVERLAY", "GhostCursor addView failed: ${t.javaClass.simpleName}: ${t.message}")
+            activeView = null
+            activeWm = null
+            null
+        }
     }
 
     private class GhostCursorView(context: Context) : View(context) {

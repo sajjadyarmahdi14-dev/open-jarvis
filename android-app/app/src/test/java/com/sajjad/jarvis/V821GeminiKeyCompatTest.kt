@@ -20,8 +20,8 @@ class V821GeminiKeyCompatTest {
         assertEquals("gemini-2.5-flash", DirectLlmClient.defaultModelForProvider(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO))
         val fb = DirectLlmClient.fallbackChatModelsForProvider(DirectLlmClient.PROVIDER_GOOGLE_AI_STUDIO)
         assertTrue(fb.contains("gemini-2.5-flash"))
-        assertTrue(fb.contains("gemini-2.0-flash"))
-        assertTrue(fb.contains("gemini-1.5-flash"))
+        assertTrue(fb.contains("gemini-2.5-flash-lite"))
+        assertFalse(fb.contains("gemini-1.5-flash"))
     }
 
     @Test

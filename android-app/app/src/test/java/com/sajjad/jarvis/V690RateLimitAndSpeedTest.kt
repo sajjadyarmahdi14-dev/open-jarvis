@@ -38,8 +38,8 @@ class V690RateLimitAndSpeedTest {
     @Test
     fun rateLimitCooldownAndRetryAfter_isolatePerKeyAndModel() {
         DirectLlmClient.clearKeyModelCooldowns()
-        assertEquals(15_000L, DirectLlmClient.parseRetryAfterMs(null))
-        assertEquals(15_000L, DirectLlmClient.parseRetryAfterMs("invalid"))
+        assertEquals(45_000L, DirectLlmClient.parseRetryAfterMs(null))
+        assertEquals(45_000L, DirectLlmClient.parseRetryAfterMs("invalid"))
         assertEquals(25_000L, DirectLlmClient.parseRetryAfterMs("25"))
         assertEquals(60_000L, DirectLlmClient.parseRetryAfterMs("180"))
         assertEquals(1_000L, DirectLlmClient.parseRetryAfterMs("1"))
@@ -90,6 +90,6 @@ class V690RateLimitAndSpeedTest {
         assertEquals(1400L, NativeSpeechRecognizerManager.PERSIAN_COMPLETE_SILENCE_MS)
         assertEquals(1200L, NativeSpeechRecognizerManager.POSSIBLY_COMPLETE_SILENCE_MS)
         assertEquals(900L, NativeSpeechRecognizerManager.MIN_SPEECH_LENGTH_MS)
-        assertEquals(1500L, UnifiedAgentBrain.MIN_LLM_CALL_GAP_MS)
+        assertEquals(2500L, UnifiedAgentBrain.MIN_LLM_CALL_GAP_MS)
     }
 }

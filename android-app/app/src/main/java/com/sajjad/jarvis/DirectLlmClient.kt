@@ -95,7 +95,15 @@ object DirectLlmClient {
         val retryAfterMs: Long = 0L
     )
 
-    const val DEFAULT_MODEL_COOLDOWN_MS = 15_000L
+    const val DEFAULT_MODEL_COOLDOWN_MS = 45_000L
+    const val MIN_GLOBAL_PACING_GAP_MS = 2_000L
+    @Volatile private var lastGlobalCallStartMs: Long = 0L
+
+    fun shouldThrottleCall(
+        lastCallMs: Long,
+        nowMs: Long,
+        minGapMs: Long = MIN_GLOBAL_PACING_GAP_MS
+    ): Boolean = lastCallMs > 0L && (nowMs - lastCallMs) < minGapMs
     private val keyModelCooldowns = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private fun keyModelCooldownKey(apiKey: String, model: String): String {
@@ -109,7 +117,7 @@ object DirectLlmClient {
      */
     fun parseRetryAfterMs(headerValue: String?): Long {
         val secs = headerValue?.trim()?.toLongOrNull()
-        return if (secs != null && secs > 0L) (secs * 1000L).coerceIn(1_000L, 60_000L) else DEFAULT_MODEL_COOLDOWN_MS
+        return if (secs != null && secs > 0L) (secs * 1000L).coerceIn(1_000L, 90_000L) else DEFAULT_MODEL_COOLDOWN_MS
     }
 
     fun recordKeyModelCooldown(
@@ -260,7 +268,7 @@ object DirectLlmClient {
     }
 
     fun fallbackChatModelsForProvider(provider: String): List<String> = when (normalizeProviderId(provider)) {
-        PROVIDER_GOOGLE_AI_STUDIO -> listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+        PROVIDER_GOOGLE_AI_STUDIO -> listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
         PROVIDER_OPENROUTER -> listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free")
         PROVIDER_GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
         else -> listOf(DEFAULT_OPENROUTER_MODEL)
@@ -1067,7 +1075,28 @@ object DirectLlmClient {
             )
         }
 
+        if (isKeyModelCoolingDown(cleanKey, config.model)) {
+            JarvisDiagnostics.log("LLM", "Skipped cooling-down model $provider/${config.model}")
+            return LlmResult(
+                ok = false,
+                provider = provider,
+                model = config.model,
+                httpCode = 429,
+                errorMessage = "Model cooling down after 429"
+            )
+        }
+        val nowPacing = System.currentTimeMillis()
+        if (shouldThrottleCall(lastGlobalCallStartMs, nowPacing, MIN_GLOBAL_PACING_GAP_MS)) {
+            val waitMs = (MIN_GLOBAL_PACING_GAP_MS - (nowPacing - lastGlobalCallStartMs)).coerceIn(50L, MIN_GLOBAL_PACING_GAP_MS)
+            try { Thread.sleep(waitMs) } catch (_: InterruptedException) {}
+        }
+        lastGlobalCallStartMs = System.currentTimeMillis()
         val primary = executeVisionRequest(prompt, screenshotBase64Jpeg, provider, cleanKey, config)
+        if (primary.httpCode == 429) {
+            val cd = if (primary.retryAfterMs > 0L) primary.retryAfterMs else DEFAULT_MODEL_COOLDOWN_MS
+            recordKeyModelCooldown(cleanKey, config.model, cd)
+            JarvisDiagnostics.log("LLM", "429 cooldown ${cd}ms on $provider/${config.model}")
+        }
         if (primary.ok) return primary
 
         val hadImage = !screenshotBase64Jpeg.isNullOrBlank()
