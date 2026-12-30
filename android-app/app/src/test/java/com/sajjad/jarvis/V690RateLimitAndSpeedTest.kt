@@ -41,7 +41,7 @@ class V690RateLimitAndSpeedTest {
         assertEquals(45_000L, DirectLlmClient.parseRetryAfterMs(null))
         assertEquals(45_000L, DirectLlmClient.parseRetryAfterMs("invalid"))
         assertEquals(25_000L, DirectLlmClient.parseRetryAfterMs("25"))
-        assertEquals(60_000L, DirectLlmClient.parseRetryAfterMs("180"))
+        assertEquals(90_000L, DirectLlmClient.parseRetryAfterMs("180"))
         assertEquals(1_000L, DirectLlmClient.parseRetryAfterMs("1"))
 
         val now = 1_000_000L
